@@ -24,8 +24,9 @@ pub fn hold(ctx: &Ctx, item_name: &str) -> Result<()> {
     let style = &ctx.style;
     let item = ctx.vault.find_item(item_name)?;
     if item.state == State::Held {
-        return Err(Error::refused_str(laws::ITEM_STATE, &item.name)
-            .with_detail("it is already held"));
+        return Err(
+            Error::refused_str(laws::ITEM_STATE, &item.name).with_detail("it is already held")
+        );
     }
     if item.state == State::Closed {
         return Err(Error::refused_str(laws::ITEM_STATE, &item.name)
@@ -37,7 +38,10 @@ pub fn hold(ctx: &Ctx, item_name: &str) -> Result<()> {
     let held = ctx.vault.move_to(&item, State::Held)?;
     let indexed = index::set_status(&ctx.vault, &item.name, "held")?;
 
-    println!("{}", style.bold("held — still quarantined, still recoverable"));
+    println!(
+        "{}",
+        style.bold("held — still quarantined, still recoverable")
+    );
     detail(style, "item", &held.dir.display().to_string());
     detail(style, "manifest", &format!("outcome: {outcome}"));
     detail(
@@ -67,37 +71,43 @@ pub fn close(ctx: &Ctx, args: CloseArgs) -> Result<()> {
     // ---- Phase 1: validation, read-only ----------------------------------
     let item = ctx.vault.find_item(&args.item)?;
     if item.state == State::Closed {
-        return Err(Error::refused_str(laws::ITEM_STATE, &item.name)
-            .with_detail("it is already closed"));
+        return Err(
+            Error::refused_str(laws::ITEM_STATE, &item.name).with_detail("it is already closed")
+        );
     }
     // Refuse before reading anything else if the manifest is unreadable: an
     // item whose provenance cannot be read is never one we delete.
     let _manifest = Manifest::load(&item.manifest_path())?;
     let payload_empty = item.payload_is_empty()?;
 
-    let deleting = match args.outcome.as_deref() {
-        None => false,
-        Some("deleted") => true,
-        Some(other) => {
-            return Err(Error::refused_str(laws::ITEM_STATE, &item.name).with_detail(format!(
+    let deleting =
+        match args.outcome.as_deref() {
+            None => false,
+            Some("deleted") => true,
+            Some(other) => {
+                return Err(Error::refused_str(laws::ITEM_STATE, &item.name).with_detail(format!(
                 "--outcome {other} is not a thing; the only destructive outcome is `deleted`"
             )));
-        }
-    };
+            }
+        };
 
     if !deleting {
         if !payload_empty {
-            return Err(Error::refused_str(laws::CLOSE_NEEDS_EMPTY_PAYLOAD, &item.name)
-                .with_detail(
+            return Err(
+                Error::refused_str(laws::CLOSE_NEEDS_EMPTY_PAYLOAD, &item.name).with_detail(
                     "restore it first, or pass --outcome deleted --approved <attestation>",
-                ));
+                ),
+            );
         }
         return close_restored(ctx, &item);
     }
 
     let approval = args.approved.as_deref().map(str::trim).unwrap_or("");
     if approval.is_empty() {
-        return Err(Error::refused_str(laws::DELETION_NEEDS_APPROVAL, &item.name));
+        return Err(Error::refused_str(
+            laws::DELETION_NEEDS_APPROVAL,
+            &item.name,
+        ));
     }
     if approval.len() < MIN_APPROVAL_LEN || !approval.to_lowercase().contains("michel") {
         return Err(Error::refused_str(laws::APPROVAL_NAMES_MICHEL, &item.name).with_detail(
@@ -119,12 +129,8 @@ pub fn close(ctx: &Ctx, args: CloseArgs) -> Result<()> {
     // ---- Phase 2: the deletion, alone ------------------------------------
     // The sole destructive operation of this phase: the payload directory and
     // nothing else. MANIFEST.md is untouched and survives in closed/ forever.
-    std::fs::remove_dir_all(&payload).map_err(|e| {
-        Error::io(
-            format!("deleting the payload at {}", payload.display()),
-            e,
-        )
-    })?;
+    std::fs::remove_dir_all(&payload)
+        .map_err(|e| Error::io(format!("deleting the payload at {}", payload.display()), e))?;
 
     // ---- Phase 3: the record ---------------------------------------------
     let outcome = format!("deleted with Michel's approval {}", manifest::today());
@@ -141,7 +147,11 @@ pub fn close(ctx: &Ctx, args: CloseArgs) -> Result<()> {
         &format!(
             "moved to {}{}",
             closed.dir.display(),
-            if indexed { "" } else { " (no ledger row matched)" }
+            if indexed {
+                ""
+            } else {
+                " (no ledger row matched)"
+            }
         ),
     );
     println!(
@@ -172,7 +182,11 @@ fn close_restored(ctx: &Ctx, item: &crate::vault::Item) -> Result<()> {
         &format!(
             "moved to {}{}",
             closed.dir.display(),
-            if indexed { "" } else { " (no ledger row matched)" }
+            if indexed {
+                ""
+            } else {
+                " (no ledger row matched)"
+            }
         ),
     );
     Ok(())
@@ -199,6 +213,9 @@ mod tests {
         assert!(!approval_is_acceptable("   "));
         assert!(!approval_is_acceptable("approved"));
         assert!(!approval_is_acceptable("ok by the owner"));
-        assert!(!approval_is_acceptable("michel"), "too short to be an attestation");
+        assert!(
+            !approval_is_acceptable("michel"),
+            "too short to be an attestation"
+        );
     }
 }

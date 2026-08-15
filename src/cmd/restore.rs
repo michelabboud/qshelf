@@ -63,11 +63,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if let Some(parent) = destination.parent()
         && !parent.exists()
     {
-        return Err(Error::refused(laws::NEVER_OVERWRITE, &destination)
-            .with_detail(format!(
+        return Err(
+            Error::refused(laws::NEVER_OVERWRITE, &destination).with_detail(format!(
                 "the directory {} no longer exists — recreate it, or use --to",
                 parent.display()
-            )));
+            )),
+        );
     }
 
     println!("{}", style.bold("validation — read-only"));
@@ -92,6 +93,20 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     )?;
 
     // ---- Phase 3: the record ---------------------------------------------
+    // `closed/` holds manifests, not goods (QUARANTINE.md §5), so the payload
+    // directory goes with the payload. `remove_dir` refuses a non-empty
+    // directory, which is exactly the guarantee wanted here: if anything is
+    // left behind, it stays behind and stays visible.
+    if let Err(e) = std::fs::remove_dir(&payload)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!(
+            "{} {} is not empty after the restore and was left in place: {e}",
+            style.yellow("warning:"),
+            payload.display()
+        );
+    }
+
     let outcome = format!("restored {}", crate::manifest::today());
     Manifest::set_outcome(&item.manifest_path(), &outcome, None)?;
     let closed = ctx.vault.move_to(&item, State::Closed)?;

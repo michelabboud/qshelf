@@ -160,7 +160,11 @@ mod tests {
         assert_eq!(fmt_age(600), "10m");
         assert_eq!(fmt_age(3600 * 3 + 720), "3h 12m");
         assert_eq!(fmt_age(86_400 * 4 + 3600 * 3), "4d 3h");
-        assert_eq!(fmt_age(-500), "0s", "future mtimes must not print minus signs");
+        assert_eq!(
+            fmt_age(-500),
+            "0s",
+            "future mtimes must not print minus signs"
+        );
 
         assert_eq!(fmt_size(0), "0 B");
         assert_eq!(fmt_size(912), "912 B");

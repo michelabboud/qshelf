@@ -91,7 +91,12 @@ pub fn set_status(vault: &Vault, item: &str, status: &str) -> Result<bool> {
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(crate::error::Error::io(format!("reading {}", path.display()), e)),
+            Err(e) => {
+                return Err(crate::error::Error::io(
+                    format!("reading {}", path.display()),
+                    e,
+                ));
+            }
         };
 
         let needle = format!("{SEP}{item}{SEP}");
@@ -122,10 +127,13 @@ fn is_row(line: &str) -> bool {
     }
     let bytes = line.as_bytes();
     bytes.len() > 10
-        && bytes[..10]
-            .iter()
-            .enumerate()
-            .all(|(i, b)| if i == 4 || i == 7 { *b == b'-' } else { b.is_ascii_digit() })
+        && bytes[..10].iter().enumerate().all(|(i, b)| {
+            if i == 4 || i == 7 {
+                *b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        })
 }
 
 /// Replace the last `·`-separated field of a row.
@@ -194,9 +202,7 @@ mod tests {
 
     #[test]
     fn the_ledgers_own_header_is_not_counted_as_a_row() {
-        assert!(is_row(
-            "2026-08-15 · item_01 · /a/b · michel · inbox"
-        ));
+        assert!(is_row("2026-08-15 · item_01 · /a/b · michel · inbox"));
         assert!(!is_row(
             "*Format: `YYYY-MM-DD · <item-dir> · <original path> · <by> · STATUS(inbox|held)`*"
         ));

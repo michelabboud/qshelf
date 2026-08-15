@@ -126,7 +126,7 @@ impl fmt::Display for Error {
                 actual,
             } => write!(
                 f,
-                "integrity failure: {subject} — {} [law: {} · {}] expected sha256 {expected}, found {actual}",
+                "integrity failure: {subject} — {} [law: {} · {}] recorded {expected}, found {actual}",
                 law.statement, law.id, law.source
             ),
             Error::Io { context, source } => write!(f, "error: {context}: {source}"),
@@ -179,7 +179,7 @@ mod tests {
             actual: "bbb".into(),
         };
         assert_eq!(e.exit_code(), EXIT_INTEGRITY);
-        assert!(e.to_string().contains("expected sha256 aaa, found bbb"));
+        assert!(e.to_string().contains("recorded aaa, found bbb"));
     }
 
     #[test]

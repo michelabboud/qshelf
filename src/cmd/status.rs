@@ -47,7 +47,11 @@ pub fn run(ctx: &Ctx) -> Result<()> {
             }
         }
 
-        let count = format!("{:>3} item{}", items.len(), if items.len() == 1 { " " } else { "s" });
+        let count = format!(
+            "{:>3} item{}",
+            items.len(),
+            if items.len() == 1 { " " } else { "s" }
+        );
         let line = format!(
             "  {:<8} {count}   {:>10}",
             state.dir_name(),

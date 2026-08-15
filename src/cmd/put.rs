@@ -99,7 +99,11 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     )?;
 
     println!("{}", style.bold("record"));
-    detail(style, "manifest", &item.manifest_path().display().to_string());
+    detail(
+        style,
+        "manifest",
+        &item.manifest_path().display().to_string(),
+    );
     detail(style, "index", "appended · status inbox");
     detail(style, "fallback", &restore);
 

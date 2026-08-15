@@ -82,8 +82,7 @@ impl Item {
         if !payload.exists() {
             return Ok(true);
         }
-        let mut entries =
-            fs::read_dir(&payload).ctx(format!("reading {}", payload.display()))?;
+        let mut entries = fs::read_dir(&payload).ctx(format!("reading {}", payload.display()))?;
         Ok(entries.next().is_none())
     }
 }

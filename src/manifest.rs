@@ -62,7 +62,10 @@ impl Manifest {
         out.push_str("\n## Validation record (informational — never authorization)\n");
         out.push_str(&format!("- tool: {}\n", self.tool));
         out.push_str(&format!("- item: {}\n", self.item));
-        out.push_str(&format!("- task: {} · system: {}\n", self.task, self.system));
+        out.push_str(&format!(
+            "- task: {} · system: {}\n",
+            self.task, self.system
+        ));
         out.push_str(&format!("- git check-ignore: {}\n", self.git_check_ignore));
         out.push_str(&format!("- move: {}\n", self.move_kind));
         if let Some(approved) = &self.approved {
@@ -250,11 +253,7 @@ pub fn shell_quote(path: &Path) -> String {
 /// The `restore:` line in `QUARANTINE.md`'s own words: a literal `mv` with no
 /// globs, usable when the binary is absent.
 pub fn restore_command(payload_path: &Path, original: &Path) -> String {
-    format!(
-        "mv {} {}",
-        shell_quote(payload_path),
-        shell_quote(original)
-    )
+    format!("mv {} {}", shell_quote(payload_path), shell_quote(original))
 }
 
 /// The stamp used in `outcome:` lines.
@@ -276,8 +275,9 @@ mod tests {
             size: 956,
             mtime: "2026-08-09T05:05:56Z".into(),
             reason: "looked like\n test output, but the mtime says otherwise".into(),
-            restore: "mv /home/michel/.quarantine/inbox/i/payload/.env /home/michel/projects/x/.env"
-                .into(),
+            restore:
+                "mv /home/michel/.quarantine/inbox/i/payload/.env /home/michel/projects/x/.env"
+                    .into(),
             notified: "MANIFEST.md · close-out report".into(),
             outcome: String::new(),
             tool: "qshelf 0.1.0".into(),
@@ -340,7 +340,9 @@ mod tests {
 
     #[test]
     fn render_then_load_round_trips_the_fields_that_matter() {
-        let dir = std::env::current_dir().unwrap().join("target/manifest-tests");
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target/manifest-tests");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("MANIFEST.md");
@@ -358,7 +360,9 @@ mod tests {
 
     #[test]
     fn setting_an_outcome_preserves_every_other_line() {
-        let dir = std::env::current_dir().unwrap().join("target/manifest-outcome");
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target/manifest-outcome");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("MANIFEST.md");
@@ -371,11 +375,18 @@ mod tests {
         assert!(after.contains("- outcome: restored 2026-08-15"));
         assert!(after.contains("- original path: /home/michel/projects/x/.env"));
 
-        Manifest::set_outcome(&path, "deleted 2026-08-15", Some("Michel approved on 08-15"))
-            .unwrap();
+        Manifest::set_outcome(
+            &path,
+            "deleted 2026-08-15",
+            Some("Michel approved on 08-15"),
+        )
+        .unwrap();
         let after = std::fs::read_to_string(&path).unwrap();
         assert!(after.contains("> Michel approved on 08-15"));
-        assert!(!after.contains("- outcome: restored"), "outcome is replaced");
+        assert!(
+            !after.contains("- outcome: restored"),
+            "outcome is replaced"
+        );
     }
 
     #[test]

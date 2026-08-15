@@ -337,9 +337,7 @@ mod tests {
         // The hash is of the target *path*, never the target's content.
         assert_eq!(
             link.sha256.as_deref(),
-            Some(
-                sha256_bytes(dir.join("outside.txt").as_os_str().as_encoded_bytes()).as_str()
-            )
+            Some(sha256_bytes(dir.join("outside.txt").as_os_str().as_encoded_bytes()).as_str())
         );
         assert_eq!(total_size(&first), 6, "3 + 3 bytes of real file content");
     }

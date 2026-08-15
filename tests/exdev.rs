@@ -1,0 +1,145 @@
+//! The `EXDEV` fallback: a vault on a different filesystem from the target.
+//!
+//! Two ways in, both exercised:
+//!
+//! * **Really**, by putting the workspace on the repo's filesystem and the
+//!   vault on `/dev/shm` (tmpfs). `rename(2)` between them genuinely fails with
+//!   `EXDEV`, so the kernel — not a flag — selects the copy path.
+//! * **Forced**, via `QSHELF_FORCE_EXDEV=1`, which is deterministic and runs on
+//!   any machine including one with a single filesystem.
+//!
+//! If the real variant cannot run, it says so loudly rather than passing
+//! quietly: a skipped safety test that looks green is worse than a red one.
+
+mod common;
+
+use common::TestVault;
+
+#[test]
+fn a_real_cross_filesystem_put_copies_verifies_and_removes() {
+    let Some(vault) = TestVault::cross_device("exdev-real") else {
+        panic!(
+            "SKIPPED-AS-FAILURE: this machine gave the harness only one filesystem, so a real \
+             cross-device rename could not be provoked. The forced-EXDEV test still covers the \
+             copy path; re-run where /dev/shm and the repo are on different devices."
+        );
+    };
+
+    let contents = "cross-device payload";
+    let target = vault.write("payload.txt", contents);
+    let out = vault.run([
+        "put",
+        "payload.txt",
+        "--reason",
+        "crossing a filesystem boundary",
+    ]);
+    out.assert_ok().assert_never_leaks(contents);
+
+    // The kernel chose the fallback, and the tool said so.
+    assert!(
+        out.stdout.contains("EXDEV fallback"),
+        "expected the copy path to be reported:\n{}",
+        out.stdout
+    );
+
+    let item = vault.only_item("inbox");
+    assert!(
+        !target.exists(),
+        "the original is removed only after verification"
+    );
+    assert_eq!(
+        std::fs::read_to_string(vault.payload_path("inbox", &item, "payload.txt")).unwrap(),
+        contents
+    );
+    assert!(vault.manifest("inbox", &item).contains("EXDEV fallback"));
+
+    // And it can come back across the same boundary.
+    vault.run(["restore", &item]).assert_ok();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), contents);
+}
+
+#[test]
+fn the_forced_fallback_preserves_a_whole_tree_with_its_modes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let vault = TestVault::new("exdev-forced");
+    vault.write("tree/a.txt", "aaa");
+    vault.write("tree/nested/b.txt", "bbb");
+    std::fs::set_permissions(
+        vault.work.join("tree/a.txt"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("a.txt", vault.work.join("tree/link")).unwrap();
+
+    let out = vault
+        .qshelf()
+        .env("QSHELF_FORCE_EXDEV", "1")
+        .args(["put", "tree", "--reason", "forced copy path", "--dir"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("EXDEV fallback"));
+
+    let item = vault.only_item("inbox");
+    let payload = vault.payload_path("inbox", &item, "tree");
+    assert_eq!(
+        std::fs::read_to_string(payload.join("nested/b.txt")).unwrap(),
+        "bbb"
+    );
+    assert_eq!(
+        std::fs::metadata(payload.join("a.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600,
+        "modes must survive a copy"
+    );
+    assert!(
+        std::fs::symlink_metadata(payload.join("link"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "symlinks must be recreated, not dereferenced"
+    );
+    assert!(
+        !vault.work.join("tree").exists(),
+        "the original tree is gone"
+    );
+}
+
+#[test]
+fn a_forced_fallback_restore_also_verifies_on_the_way_back() {
+    let vault = TestVault::new("exdev-restore");
+    vault.write("a.txt", "there and back again");
+    vault
+        .qshelf()
+        .env("QSHELF_FORCE_EXDEV", "1")
+        .args(["put", "a.txt", "--reason", "forced"])
+        .output()
+        .unwrap();
+    let item = vault.only_item("inbox");
+
+    let out = vault
+        .qshelf()
+        .env("QSHELF_FORCE_EXDEV", "1")
+        .args(["restore", &item])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(vault.work.join("a.txt")).unwrap(),
+        "there and back again"
+    );
+}

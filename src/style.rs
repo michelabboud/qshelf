@@ -81,11 +81,7 @@ impl Style {
         out.push_str(&self.cyan(&top));
         out.push('\n');
         out.push_str(&self.row(WIDTH, &self.bold(title), title.chars().count()));
-        out.push_str(&self.row(
-            WIDTH,
-            &self.dim(subtitle),
-            subtitle.chars().count(),
-        ));
+        out.push_str(&self.row(WIDTH, &self.dim(subtitle), subtitle.chars().count()));
         out.push_str(&self.cyan(&bottom));
         out
     }

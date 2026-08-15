@@ -1,0 +1,187 @@
+//! `qshelf list`, `qshelf status`, `qshelf laws`, and the vault-layout
+//! assertion that runs on every invocation.
+
+mod common;
+
+use common::TestVault;
+
+#[test]
+fn status_creates_the_layout_on_a_cold_vault_and_touches_nothing_else() {
+    let vault = TestVault::new("status-cold");
+    let out = vault.run(["status"]);
+    out.assert_ok();
+
+    for dir in ["inbox", "held", "closed", "db"] {
+        assert!(vault.root.join(dir).is_dir(), "{dir} was not created");
+    }
+    assert!(vault.root.join("README.md").is_file());
+    assert!(vault.root.join("INDEX.md").is_file());
+    assert!(out.stdout.contains("nothing is set aside"));
+    // Plain output under NO_COLOR — no escapes anywhere.
+    assert!(
+        !out.stdout.contains('\u{1b}'),
+        "NO_COLOR output must be plain"
+    );
+}
+
+#[test]
+fn an_existing_readme_and_ledger_are_never_rewritten() {
+    let vault = TestVault::new("status-preserve");
+    std::fs::create_dir_all(&vault.root).unwrap();
+    std::fs::write(vault.root.join("README.md"), "# my own notes\nkeep me\n").unwrap();
+    std::fs::write(
+        vault.root.join("INDEX.md"),
+        "# Quarantine ledger\nhand-written history\n",
+    )
+    .unwrap();
+
+    vault.run(["status"]).assert_ok();
+
+    assert_eq!(
+        std::fs::read_to_string(vault.root.join("README.md")).unwrap(),
+        "# my own notes\nkeep me\n"
+    );
+    assert!(vault.index().contains("hand-written history"));
+
+    // A later put appends to the operator's ledger rather than replacing it.
+    vault.write("a.txt", "x");
+    vault.run(["put", "a.txt", "--reason", "x"]).assert_ok();
+    assert!(vault.index().contains("hand-written history"));
+    assert_eq!(vault.index_rows().len(), 1);
+}
+
+#[test]
+fn a_loose_vault_is_tightened_to_owner_only_with_a_warning() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let vault = TestVault::new("status-tighten");
+    std::fs::create_dir_all(vault.root.join("inbox")).unwrap();
+    std::fs::set_permissions(&vault.root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = vault.run(["status"]);
+    out.assert_ok();
+    assert!(
+        out.stderr.contains("tightened") && out.stderr.contains("0700"),
+        "the operator must be told: {}",
+        out.stderr
+    );
+    assert_eq!(
+        std::fs::metadata(&vault.root).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
+#[test]
+fn status_and_list_show_what_is_set_aside_without_showing_its_contents() {
+    let vault = TestVault::new("list-populated");
+    let secret = "PASSWORD=hunter2";
+    vault.write(".env", secret);
+    vault.write("keep.txt", "another one");
+    vault
+        .run([
+            "put",
+            ".env",
+            "--reason",
+            "doubtful provenance",
+            "--task",
+            "audit",
+        ])
+        .assert_ok();
+    vault
+        .run([
+            "put",
+            "keep.txt",
+            "--reason",
+            "still deciding",
+            "--task",
+            "audit",
+        ])
+        .assert_ok();
+    let held = vault.items("inbox")[1].clone();
+    vault.run(["hold", &held]).assert_ok();
+
+    let list = vault.run(["list"]);
+    list.assert_ok().assert_never_leaks(secret);
+    assert!(list.stdout.contains("inbox — 1 item"), "{}", list.stdout);
+    assert!(list.stdout.contains("doubtful provenance"));
+    assert!(
+        !list.stdout.contains("still deciding"),
+        "held items are not in inbox"
+    );
+
+    let held_list = vault.run(["list", "--held"]);
+    held_list.assert_ok();
+    assert!(
+        held_list.stdout.contains("still deciding"),
+        "{}",
+        held_list.stdout
+    );
+
+    let status = vault.run(["status"]);
+    status.assert_ok().assert_never_leaks(secret);
+    assert!(status.stdout.contains("oldest in inbox"));
+    assert!(
+        status.stdout.contains("ledger: 2 rows"),
+        "{}",
+        status.stdout
+    );
+}
+
+#[test]
+fn an_unreadable_manifest_is_shown_loudly_rather_than_hidden() {
+    let vault = TestVault::new("list-broken");
+    vault.write("a.txt", "x");
+    vault.run(["put", "a.txt", "--reason", "x"]).assert_ok();
+    let item = vault.only_item("inbox");
+    std::fs::write(
+        vault.item_dir("inbox", &item).join("MANIFEST.md"),
+        "corrupted",
+    )
+    .unwrap();
+
+    let out = vault.run(["list"]);
+    out.assert_ok();
+    assert!(out.stdout.contains(&item), "the item must still be listed");
+    assert!(
+        out.stdout.contains("manifest is unreadable"),
+        "the damage must be visible: {}",
+        out.stdout
+    );
+}
+
+#[test]
+fn the_laws_verb_works_without_a_usable_vault() {
+    let vault = TestVault::new("laws");
+    let out = vault
+        .qshelf()
+        .env("QSHELF_ROOT", "/proc/qshelf-cannot-exist")
+        .args(["laws"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for law in [
+        "not-in-tmp",
+        "never-overwrite",
+        "deletion-needs-approval",
+        "no-symlinks",
+    ] {
+        assert!(
+            stdout.contains(law),
+            "`{law}` missing from the laws listing"
+        );
+    }
+}
+
+#[test]
+fn an_unusable_vault_root_fails_cleanly_rather_than_panicking() {
+    let vault = TestVault::new("bad-root");
+    let out = vault
+        .qshelf()
+        .env("QSHELF_ROOT", "relative/path")
+        .args(["status"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("absolute path"));
+}

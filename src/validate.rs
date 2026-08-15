@@ -152,15 +152,18 @@ fn resolve(raw: &Path) -> Result<PathBuf> {
 
     let name = absolute
         .file_name()
-        .ok_or_else(|| Error::refused(laws::TARGET_MUST_EXIST, &absolute)
-            .with_detail("a target must name something, not just a directory path"))?
+        .ok_or_else(|| {
+            Error::refused(laws::TARGET_MUST_EXIST, &absolute)
+                .with_detail("a target must name something, not just a directory path")
+        })?
         .to_os_string();
     let parent = absolute
         .parent()
         .ok_or_else(|| Error::refused(laws::TARGET_MUST_EXIST, &absolute))?;
-    let parent = std::fs::canonicalize(parent)
-        .map_err(|_| Error::refused(laws::TARGET_MUST_EXIST, &absolute)
-            .with_detail("the containing directory does not exist"))?;
+    let parent = std::fs::canonicalize(parent).map_err(|_| {
+        Error::refused(laws::TARGET_MUST_EXIST, &absolute)
+            .with_detail("the containing directory does not exist")
+    })?;
     Ok(parent.join(name))
 }
 
@@ -303,7 +306,9 @@ mod tests {
 
     #[test]
     fn resolve_flattens_dot_dot_without_touching_a_symlinked_leaf() {
-        let dir = std::env::current_dir().unwrap().join("target/validate-tests");
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target/validate-tests");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("real.txt"), b"x").unwrap();
@@ -328,7 +333,9 @@ mod tests {
 
     #[test]
     fn advisories_flag_logs_secrets_and_empty_files() {
-        let dir = std::env::current_dir().unwrap().join("target/validate-notes");
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target/validate-notes");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 

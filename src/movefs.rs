@@ -128,7 +128,8 @@ pub fn copy_verify_remove(src: &Path, dest: &Path, expected: &[PayloadEntry]) ->
     }
 
     // Only now, and alone: the original.
-    let meta = fs::symlink_metadata(src).ctx(format!("stat {} before removing it", src.display()))?;
+    let meta =
+        fs::symlink_metadata(src).ctx(format!("stat {} before removing it", src.display()))?;
     if meta.is_dir() {
         fs::remove_dir_all(src).ctx(format!(
             "removing {} after its copy verified",
@@ -157,37 +158,30 @@ pub fn verify_entries(
     law: crate::laws::Law,
 ) -> Result<()> {
     if expected.len() != actual.len() {
-        return Err(Error::refused_str(
+        return Err(Error::Integrity {
             law,
-            format!(
-                "entry count differs: recorded {}, found {}",
-                expected.len(),
-                actual.len()
-            ),
-        ));
+            subject: "payload entry count".to_string(),
+            expected: format!("{} entries", expected.len()),
+            actual: format!("{} entries", actual.len()),
+        });
     }
     for (want, got) in expected.iter().zip(actual.iter()) {
         let (want_rel, got_rel) = (strip_root(&want.rel), strip_root(&got.rel));
         if want_rel != got_rel || want.kind != got.kind {
-            return Err(Error::refused_str(
+            return Err(Error::Integrity {
                 law,
-                format!(
-                    "entry differs: recorded {} ({}), found {} ({})",
-                    want.rel,
-                    want.kind.as_str(),
-                    got.rel,
-                    got.kind.as_str()
-                ),
-            ));
+                subject: format!("payload entry {}", want.rel),
+                expected: format!("{} ({})", want.rel, want.kind.as_str()),
+                actual: format!("{} ({})", got.rel, got.kind.as_str()),
+            });
         }
         if want.kind == EntryKind::File && want.size != got.size {
-            return Err(Error::refused_str(
+            return Err(Error::Integrity {
                 law,
-                format!(
-                    "size differs for {}: recorded {}, found {}",
-                    want.rel, want.size, got.size
-                ),
-            ));
+                subject: format!("payload entry {}", want.rel),
+                expected: format!("{} bytes", want.size),
+                actual: format!("{} bytes", got.size),
+            });
         }
         if want.sha256 != got.sha256 {
             return Err(Error::Integrity {
@@ -236,9 +230,9 @@ fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
             .collect();
         children.sort();
         for child in children {
-            let name = child.file_name().ok_or_else(|| {
-                Error::env(format!("{} has no file name", child.display()))
-            })?;
+            let name = child
+                .file_name()
+                .ok_or_else(|| Error::env(format!("{} has no file name", child.display())))?;
             copy_tree(&child, &dest.join(name))?;
         }
         fs::set_permissions(dest, fs::Permissions::from_mode(meta.permissions().mode()))
@@ -254,11 +248,7 @@ fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
         )));
     }
 
-    fs::copy(src, dest).ctx(format!(
-        "copying {} to {}",
-        src.display(),
-        dest.display()
-    ))?;
+    fs::copy(src, dest).ctx(format!("copying {} to {}", src.display(), dest.display()))?;
     let file = File::options()
         .write(true)
         .open(dest)
@@ -277,7 +267,9 @@ fn set_times(path: &Path, meta: &fs::Metadata) {
     let (Ok(accessed), Ok(modified)) = (meta.accessed(), meta.modified()) else {
         return;
     };
-    let times = fs::FileTimes::new().set_accessed(accessed).set_modified(modified);
+    let times = fs::FileTimes::new()
+        .set_accessed(accessed)
+        .set_modified(modified);
     if let Ok(file) = File::options().write(true).open(path) {
         let _ = file.set_times(times);
     }
@@ -351,19 +343,20 @@ mod tests {
         let expected = hash::describe(&src).unwrap();
 
         let dest = dir.join("dest-tree");
-        let kind = move_path(
-            &src,
-            &dest,
-            &expected,
-            MoveOptions { force_exdev: true },
-        )
-        .unwrap();
+        let kind = move_path(&src, &dest, &expected, MoveOptions { force_exdev: true }).unwrap();
 
         assert_eq!(kind, MoveKind::CopyVerify);
-        assert!(!src.exists(), "the original must be gone after verification");
+        assert!(
+            !src.exists(),
+            "the original must be gone after verification"
+        );
         assert_eq!(fs::read(dest.join("sub/b.txt")).unwrap(), b"bbb");
         assert_eq!(
-            fs::metadata(dest.join("a.txt")).unwrap().permissions().mode() & 0o777,
+            fs::metadata(dest.join("a.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o600,
             "modes must survive the copy"
         );
@@ -405,6 +398,11 @@ mod tests {
         }];
         let err = verify_entries(&expected, &actual, laws::COPY_VERIFY_FAILED).unwrap_err();
         assert_eq!(err.law().unwrap().id, laws::COPY_VERIFY_FAILED.id);
+        assert_eq!(
+            err.exit_code(),
+            crate::error::EXIT_INTEGRITY,
+            "a size disagreement is an integrity failure, not a refusal"
+        );
     }
 
     #[test]
