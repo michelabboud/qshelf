@@ -28,6 +28,12 @@ cargo install --path .
 run from the repository root. This builds the release binary and installs
 it as `qshelf` on your `$PATH` (typically `~/.cargo/bin/qshelf`).
 
+Building now needs a C compiler on `$PATH` (`cc` or equivalent): the derived
+ledger (see below) uses `rusqlite` with the `bundled` feature, which compiles
+its own vendored SQLite rather than depending on whatever `libsqlite3` a
+machine happens to have. That cost is paid once, at build time. Running the
+installed binary needs nothing extra — the SQLite it built is linked in.
+
 ## Where the vault lives
 
 By default the vault is `~/.quarantine`, exactly as `QUARANTINE.md` §2
@@ -139,7 +145,11 @@ Lists items in one state, `inbox/` by default. Reads each item's manifest
 directly rather than the ledger, because the manifest is the source of
 truth; a manifest that fails to parse is still shown, with a loud warning,
 because an item nobody can explain must stay visible rather than silently
-drop out of the listing.
+drop out of the listing. It also states its relationship to the derived
+index (see "The derived index" below): the count it prints is always the
+filesystem's, and if `ledger.db` disagrees it says so — "the derived index
+says N — it is stale; `qshelf reindex`" — rather than staying silent about
+the disagreement.
 
 No refusals — read-only.
 
@@ -202,7 +212,71 @@ assertion every invocation performs (creating missing state directories,
 tightening loose permissions) — this is the verb to run to check the vault
 is alive without risking a side effect.
 
+Since v0.2.0 it also prints two more lines:
+
+- **`index:`** — the derived index's state: `in step with the manifests`
+  (with its row count), `STALE` (a row count that disagrees with what is on
+  disk), `unreadable` (the file exists but could not be opened), or `none
+  yet` (no `ledger.db` at all). Absence names itself rather than staying
+  silent about it.
+- **`warn:`** — the warning channel in use, named once, e.g. `stderr only`
+  or `stderr only + telefox → dm:michel`. This line does not repeat itself
+  per operation; see "The warning channel" below for why.
+
+A captured run, against a scratch vault holding one item and a telefox
+backend configured:
+
+```
+$ qshelf status
+╭──────────────────────────────────────────────────────────────────╮
+│ qshelf 0.2.0 — quarantine vault                                  │
+│ /dev/shm/qshelf-guide2-demo/vault                                │
+╰──────────────────────────────────────────────────────────────────╯
+  state     items        on disk
+  inbox      1 item       1.1 KiB
+  held       0 items          0 B
+  closed     0 items          0 B
+  db         0 items          0 B
+  total      1 item       1.1 KiB
+
+  oldest in inbox: 2026-08-15_qshelf-guide_guide-demo_01 (14s old)
+                   old dev token left in repo root, unsure if still used
+  ledger: 1 row · /dev/shm/qshelf-guide2-demo/vault/INDEX.md
+  index: 1 row · in step with the manifests · /dev/shm/qshelf-guide2-demo/vault/ledger.db
+  warn: stderr only + telefox → dm:michel
+```
+
 No refusals.
+
+### `reindex`
+
+`qshelf reindex [--drop]`
+
+Rebuilds `ledger.db` from scratch, reading nothing but the manifests on disk.
+This is both the proof that the derived index is a build artifact and the
+repair path for it: reach for it when the file is deleted, corrupt,
+unreadable, stale (its row count disagrees with what `status` or `list`
+finds on disk), or written by a newer `qshelf` than the one currently
+installed — the ledger refuses to open a schema version ahead of its own
+rather than touch it. `--drop` deletes the existing file first instead of
+updating it in place; use it when the file itself is suspect (permissions,
+corruption) rather than merely stale. Either way the result is identical:
+every row rebuilt from `MANIFEST.md`, with nothing carried over from the old
+file. A captured run:
+
+```
+$ qshelf reindex --drop
+reindex — rebuilding the derived ledger
+  source    the manifests on disk (the truth)
+  target    /dev/shm/qshelf-guide2-demo/vault/ledger.db
+  dropped   the existing file was deleted first
+  rows      1 rebuilt from manifests
+1 items indexed · /dev/shm/qshelf-guide2-demo/vault/ledger.db
+```
+
+No refusals — a manifest that will not parse is reported as `unreadable` and
+skipped, not treated as a fatal error; the item stays in the vault and
+restorable by hand either way.
 
 ### `laws`
 
@@ -243,6 +317,162 @@ counted, and searched, but items only arrive there by hand. The tool has no
 database awareness whatsoever: point `put` at a `.sqlite` file and it will
 move that file like any other, with no idea whether a service has it open.
 Deciding that is your job, and §3 is where the procedure for it lives.
+
+## The warning channel
+
+Michel's four verbs are *"store, warn, restore and purge."* v0.1.0 built the
+first, third and fourth. v0.2.0 adds the second, on the same reasoning as the
+rest of the tool: a quarantine that does not announce itself is a silent
+failure. The file is safe, but nobody knows it moved, and the close-out
+report `QUARANTINE.md` §4 requires depends on somebody remembering to write
+it down.
+
+Three verbs announce themselves, on stderr, every time they act: `put`,
+`restore`, and `close --outcome deleted`. `hold` does not — it moves an item
+between two directories inside the vault, and nothing left the vault, so
+there is nothing to page anyone about.
+
+A line names the item, the original path, the size, a short hash, the reason
+and who acted — and **never contents**. That field list is fixed; it is not
+"whatever happened to be in scope" but a short list a reviewer can read at a
+glance. Three real lines, captured against a scratch vault:
+
+```
+qshelf put: 2026-08-15_qshelf-guide_guide-demo_01 · /dev/shm/qshelf-guide2-demo/work/.env · 36 B · sha256:1a58ef4d0f7c · by test-lane · reason: old dev token left in repo root, unsure if still used · state inbox · rename(2), atomic, same filesystem
+
+qshelf restore: 2026-08-15_qshelf-guide_guide-demo_02 · /dev/shm/qshelf-guide2-demo/work/second.txt · 29 B · sha256:4223193691de · by test-lane · reason: demonstrating the telefox-style backend for docs · restored to /dev/shm/qshelf-guide2-demo/work/second.txt
+
+qshelf close --outcome deleted: 2026-08-15_qshelf-guide_guide-demo_03 · /dev/shm/qshelf-guide2-demo/work/doomed.txt · 10 B · sha256:7f4784e3f124 · by test-lane · reason: demo for close --outcome deleted · PAYLOAD DELETED · approved: Michel approved this for the usage guide demo, 2026-08-15
+```
+
+The hash is shortened to twelve characters — long enough to correlate against
+the manifest, short enough that grepping the warning line for the full
+payload hash never works. The `.env` line above quarantined a file whose
+contents were `PASSWORD=hunter2`-shaped; that string appears nowhere above,
+because the event type carries only the fixed field list, never the payload.
+
+### Telefox is inert by default
+
+The backend Michel named for this is telefox — Telegram. It ships **disabled
+by default**, because at measurement time telefox has no CLI at all: its
+repository is a Rust library workspace whose only `main.rs` is a selftest
+tool, and its own README says the sending facade does not exist yet. Rather
+than guess a syntax and risk an integration that looks finished and silently
+fails — or one that works against a future CLI with different semantics —
+qshelf takes the invocation from the operator, as a template, and refuses to
+run it until one is supplied. See
+[`docs/reports/0003-telefox-fixture.md`](../reports/0003-telefox-fixture.md)
+for the measurement and what to do once the CLI exists.
+
+### One direction
+
+qshelf sends warnings and never receives anything back, and that is
+structural rather than a policy someone could quietly relax: there is no
+response type anywhere in the warning code, the child process's stdout and
+stderr are set to `Stdio::null` at spawn time so their bytes never arrive at
+all, and only the `ExitStatus` — an integer the kernel produces, not the
+child — is ever consulted. qshelf can delete files and runs unattended;
+inbound is not disabled here, it is unrepresentable. See
+[ADR 0005](../adr/0005-one-direction-warn.md) for the full reasoning.
+
+### A warning never blocks the operation
+
+A failed announcement is loud and changes nothing else — not the exit code,
+not the vault, not the operation that already succeeded. A captured failure,
+with `[warn.telefox] command` pointed at a binary that does not exist:
+
+```
+warning: the telefox → x warning channel failed: could not run `qshelf-no-such-binary`: No such file or directory (os error 2) — THE QUARANTINE ITSELF SUCCEEDED; announce it by hand (QUARANTINE.md §4)
+```
+
+The `put` that produced this line still exited 0 and the file still moved.
+An operator with a misconfigured backend must still be able to set a file
+aside.
+
+## Configuration
+
+`~/.quarantine/config.toml` is the vault's only configuration file, and it is
+never written by qshelf — it is the operator's to create. Absent config means
+stderr-only warnings, which is the shape every vault starts in.
+
+```toml
+[warn]
+backend = "stderr" | "telefox"   # only one of these two strings
+
+[warn.telefox]
+command = "telefox"              # executable, resolved on $PATH
+target  = "dm:michel"            # substituted for {target}
+args    = ["send", "--to", "{target}", "--stdin"]
+```
+
+`{target}` is substituted from the `target` field into any argument that
+contains it. `{message}` is substituted with the rendered warning line, if it
+appears in `args`. **If no argument contains `{message}`, the warning goes to
+the child's stdin instead** — which is also the better default, since `argv`
+is world-readable through `ps` on a shared machine, and a warning line
+carries file paths.
+
+To try a telefox-shaped backend without telefox installed, point `command` at
+`sh` with an `args` template that appends to a file — exactly what the test
+suite does:
+
+```toml
+[warn.telefox]
+command = "sh"
+target  = "dm:michel"
+args    = ["-c", "cat >> /path/to/sink.txt"]
+```
+
+### The parser accepts a small subset of TOML, deliberately
+
+The accepted grammar is comments, `[table]` and `[table.sub]` headers,
+`key = "string"`, and `key = ["a", "b"]` on one line. That is the whole
+config surface qshelf needs, and it was judged not worth pulling in a TOML
+crate beside the C compiler `rusqlite` already brings.
+
+The property that makes a hand-written parser defensible here is that it
+**refuses what it does not understand, by line number, rather than skipping
+it silently**. An operator who writes syntactically valid TOML this subset
+does not cover is told exactly where, at the top of the very next command —
+not handed a warning channel that quietly does something other than what the
+file says. A captured refusal, from `backend = stderr` (missing quotes):
+
+```
+$ qshelf status
+error: /path/to/vault/config.toml: line 2: `stderr` must be a quoted string — qshelf's config has no bare values, numbers, booleans or dates
+```
+
+Not supported, and refused rather than silently coerced or skipped: bare,
+numeric or boolean values; multi-line strings (`"""..."""`); multi-line
+arrays (an array must open and close on one line); arrays of tables
+(`[[warn]]`); and top-level keys outside any `[table]`. If the config surface
+ever needs to grow past this subset, the right move is to take a real TOML
+crate — not to grow this parser piecemeal.
+
+## The derived index
+
+`~/.quarantine/ledger.db` is a build artifact. **The markdown — the
+manifests and `INDEX.md` — is the truth.** SQLite exists beside them purely
+so "what did we quarantine from that repo last month, and how much is still
+held?" is a query instead of a directory walk read one manifest at a time.
+
+Three rules keep it from quietly becoming load-bearing, and every verb
+follows them:
+
+- **Every verb writes it**, after the manifest is already correct — but
+  **no verb reads it to decide anything.** `restore` and `close` load
+  `MANIFEST.md`; `list` walks the state directories. If the database ever
+  disagreed with a manifest, the manifest would be right by definition.
+- **A failed write never fails an operation.** A quarantine that succeeded is
+  never reported as failed because an index update could not be written; the
+  failure goes to stderr and the exit code is untouched.
+- **It is safe to delete at any time.** `qshelf reindex` rebuilds every row
+  from the manifests on disk, so losing this file costs nothing but the time
+  to rebuild it.
+
+See [ADR 0004](../adr/0004-derived-ledger.md) for the full reasoning,
+including why the database is not the primary record and what would have to
+change for that ever to be considered.
 
 ## Exit codes
 

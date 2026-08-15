@@ -49,7 +49,11 @@ pub fn run(ctx: &Ctx, drop_file: bool) -> Result<()> {
 
     println!(
         "{}",
-        style.green(&format!("{written} items indexed · {}", path.display()))
+        style.green(&format!(
+            "{written} item{} indexed · {}",
+            if written == 1 { "" } else { "s" },
+            path.display()
+        ))
     );
     Ok(())
 }
