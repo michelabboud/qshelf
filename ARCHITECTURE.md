@@ -32,7 +32,10 @@ src/
 ├── hash.rs        SHA-256 and deterministic payload description
 ├── timefmt.rs     UTC formatting, no calendar crate (ADR 0003)
 ├── style.rs       colour policy and the status banner
-└── cmd/           the verbs: put, list, restore, hold/close, status
+├── config.rs      ~/.quarantine/config.toml, a strict TOML subset
+├── warn.rs        the OUTBOUND-ONLY warning channel (ADR 0005)
+├── ledger.rs      the DERIVED SQLite index, rebuildable (ADR 0004)
+└── cmd/           the verbs: put, list, restore, hold/close, status, reindex
 ```
 
 Dependency direction is strictly downward: `cmd/` uses the mechanics, the
@@ -47,6 +50,7 @@ anything except two warnings that an operator must not miss.
 | `restore` | load manifest, re-hash payload, verify, check destination | `rename(2)` back | outcome, item → `closed/`, ledger status |
 | `hold` | state check | item dir → `held/` | outcome, ledger status |
 | `close --outcome deleted` | manifest readable, payload present, approval names Michel | `remove_dir_all(payload/)` | outcome + verbatim approval, item → `closed/`, ledger status |
+| `reindex` | walk the manifests | rebuild the derived index | — |
 | `list`, `status`, `laws` | everything | — | — |
 
 Creating the item directory happens *before* phase 2 and is not part of it:
@@ -80,6 +84,16 @@ allocation safe.
    cannot be read blocks deletion and is shown loudly by `list`.
 8. **Refusals cite their law and mutate nothing.** One line, one law id, one
    source reference, exit 2.
+9. **The derived index is never load-bearing.** Every verb writes `ledger.db`;
+   no verb reads it to decide anything. A failed index write cannot fail an
+   operation, and `qshelf reindex` reconstructs the whole file from the
+   manifests — proven by a test that snapshots the queries, deletes the file,
+   rebuilds, and compares. ([ADR 0004](docs/adr/0004-derived-ledger.md))
+10. **The warning channel cannot carry anything inwards.** No response type
+    exists in `warn.rs`; the backend's stdout and stderr are `Stdio::null`;
+    only an `ExitStatus` is consulted. A warn failure never blocks, rolls
+    back, or changes an exit code.
+    ([ADR 0005](docs/adr/0005-one-direction-warn.md))
 
 ## Concurrency model
 
@@ -119,6 +133,10 @@ means nothing between threads of one process.
 | Ledger row missing on a status update | Reported in the verb's output; the manifest already carries the outcome. |
 | Crash after an approved deletion but before the item reaches `closed/` | The manifest already records the outcome and the verbatim approval; the item sits in `inbox/` with an empty payload. `close <item>` finishes the move. Nothing is lost, because the payload was the thing being deliberately destroyed. |
 | Payload edited or corrupted in the vault | `restore` refuses with exit 3 rather than putting unverified bytes back. |
+| The derived index cannot be written | Reported on stderr; the operation succeeds and the exit code is unchanged. `status` then shows the index as stale. |
+| The derived index is corrupt or from a newer qshelf | Refused rather than touched; `reindex --drop` rebuilds it. No byte of payload is involved. |
+| The warning channel fails | A loud line saying THE QUARANTINE ITSELF SUCCEEDED. Exit code unchanged, vault unchanged. |
+| Two lanes act on one item | One wins. The losers are told what happened and where the item went, rather than handed an ENOENT. Nothing is merged, nothing is lost. |
 
 ## What it deliberately does not do
 
@@ -130,6 +148,13 @@ means nothing between threads of one process.
   by law.
 - **No `--force`.** A law with an off switch is a suggestion.
   `QSHELF_DENY_PREFIXES` adds refusals; nothing removes them.
+- **No inbound anything.** The warning channel is send-only by construction,
+  so qshelf can never be driven remotely through it. Remote control would need
+  a different mechanism, a different ADR, and its own security review — which
+  is the intended friction.
+- **No configuration beyond the warning channel.** `config.toml` has exactly
+  one section. The laws are not configurable, and the vault layout is not
+  either.
 - **No automatic expiry or cleanup.** Nothing in quarantine ages out. An item
   nobody can explain gets restored, not deleted.
 - **No multi-path `put`.** One target per invocation, by construction — Rule 32

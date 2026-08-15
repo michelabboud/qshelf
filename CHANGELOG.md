@@ -5,6 +5,96 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## [0.2.0] — 2026-08-15
+
+Michel's four verbs — *"store, warn, restore and purge"* — with **warn** added,
+and SQLite joining as a derived record while the markdown stays the truth.
+
+### Added
+
+- **The warning channel.** `put`, `restore` and `close --outcome deleted` each
+  emit one line naming the item, its original path, size, short hash, reason
+  and who acted. Never contents (Rule 29): the event type carries a fixed
+  field list, so what can leave the machine is a short list a reviewer can
+  read rather than "whatever was in scope". `hold` does not announce — nothing
+  left the vault.
+- **`~/.quarantine/config.toml`**, the vault's only configuration:
+  `[warn] backend = "stderr" | "telefox"`, with `[warn.telefox]` carrying
+  `command`, `target` and an `args` template. Absent config means stderr only.
+  The parser accepts a deliberately tiny TOML subset and **refuses what it does
+  not understand, by line number** — it never skips a construct silently.
+- **A telefox backend, disabled by default.** telefox has no CLI to measure:
+  the workspace is a library whose only `main.rs` is a selftest tool, and its
+  README says the facade does not exist yet
+  ([report 0003](docs/reports/0003-telefox-fixture.md) records the
+  measurement). Rather than guess a syntax, the invocation is an
+  operator-supplied argument template with `{target}` and `{message}`; with no
+  `{message}` the warning goes to the child's stdin, which is the better
+  default anyway since `argv` is world-readable in `ps`. Everything downstream
+  of the template is complete and tested against real stand-in processes.
+- **`ledger.db`, a derived SQLite index** written by every verb and read by
+  none of them, so it can never become load-bearing
+  ([ADR 0004](docs/adr/0004-derived-ledger.md)). Schema carries
+  `PRAGMA user_version` plus a DDL fingerprint test, so a schema that drifts
+  without a deliberate version bump fails the build.
+- **`qshelf reindex [--drop]`** — drops the database and rebuilds every row
+  from the manifests on disk. This is the verb that proves the database is a
+  build artifact: the test snapshots every query, deletes the file, rebuilds,
+  and asserts the answers are identical.
+- **`status` gained two lines**: `index:` (in step / stale / unreadable /
+  absent — absence names itself) and `warn:` (the channel, named once, never
+  nagged per operation).
+- **`list` states its relationship to the index** — it always walks the
+  filesystem, and says so when the index disagrees.
+
+### Fixed
+
+- **Two lanes racing on one item used to get "No such file or directory"**,
+  which reads like a bug in the tool. A loser is now told what happened, and
+  where the item went when that can be established. Widening this found two
+  real defects that only a multi-process test could surface:
+  - The atomic-write temp file was named `MANIFEST.md.tmp` with **no process
+    id**, so two lanes writing outcomes into the same manifest shared one temp
+    path — the first to `rename` consumed it and the second got a bare ENOENT
+    while its directory still existed. Temp names now carry the pid, in both
+    the manifest and the ledger writer.
+  - The explanation covered only the `rename`. A loser can also die in the
+    manifest write, or arrive at a destination the winner already occupies.
+    Both are explained now; "refusing to merge two items" is kept for the case
+    where *both* exist, which is a real hazard rather than a race.
+- **`config.toml` and `ledger.db` now count as vault markers**, so writing a
+  config before the first command no longer trips v0.1.0's vault-root guard.
+
+### Verified rather than changed
+
+- The **newline-in-a-name** defect was already fixed by v0.1.0's escaping
+  commit. What was missing was proof across the class, so v0.2.0 adds tests
+  for a leading-dash name, for newline + tab + pipe together, and for
+  non-UTF-8 bytes. The first two round-trip byte-identically; the third is
+  refused by law with the hand procedure named — the honest answer rather than
+  a silent rename.
+
+### Security
+
+- The warning channel is **outbound only, structurally**
+  ([ADR 0005](docs/adr/0005-one-direction-warn.md)): no response type exists in
+  the module, the child's stdout and stderr are `Stdio::null`, and only the
+  `ExitStatus` — an integer — is consulted. qshelf can delete files and runs
+  unattended; a channel that could carry a message *in* would be a channel
+  through which a compromised Telegram account could reach it. Inbound is not
+  disabled, it is unrepresentable.
+- A warn failure **never** blocks, rolls back, or changes an exit code.
+- `rusqlite 0.40.2` + `bundled` vetted against RustSec on release day: no live
+  advisories, vendored SQLite 3.53.2 (itself patched against the only 2026
+  CVEs against that line), and it does not raise the 1.89 MSRV floor.
+
+### Known limitations
+
+- The telefox backend is inert until an operator supplies an `args` template,
+  because the CLI it targets does not exist yet.
+- Building now requires a C compiler (the vendored SQLite). Running does not.
+- Database flows (`QUARANTINE.md` §3) remain a hand procedure. See ADR 0001.
+
 ## [0.1.0] — 2026-08-15
 
 First release. Born the same day as the `.env` deletion incident that motivated
@@ -149,4 +239,5 @@ has no `--force` escape, which is deliberate.
   `INDEX.md`. The vault is local by law, which keeps us clear of NFS `flock`
   unreliability.
 
+[0.2.0]: https://github.com/michelabboud/qshelf/releases/tag/v0.2.0
 [0.1.0]: https://github.com/michelabboud/qshelf/releases/tag/v0.1.0

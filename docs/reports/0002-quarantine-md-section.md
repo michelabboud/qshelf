@@ -1,6 +1,8 @@
 # Pending edit to `~/.claude/QUARANTINE.md` — "The mechanical way"
 
-**Status:** NOT APPLIED — blocked, needs Michel · **Date:** 2026-08-15
+**Status:** RESOLVED 2026-08-15 — the orchestrator applied the block, and the
+section is live in `~/.claude/QUARANTINE.md` §2. Kept as the record of a
+containment boundary that was reported rather than worked around.
 
 ## What happened
 

@@ -61,9 +61,13 @@ cargo install --path .
 qshelf status
 ```
 
-Requires Rust **1.89** or newer (`std::fs::File::lock` was stabilised there).
-Two dependencies, both vetted: `clap` and `sha2` — see
-[docs/reports/0001-dependency-vetting.md](docs/reports/0001-dependency-vetting.md).
+Requires Rust **1.89** or newer (`std::fs::File::lock` was stabilised there)
+and a C compiler at build time (the vendored SQLite). Nothing extra is needed
+at runtime.
+
+Three dependencies, each vetted: `clap` and `sha2`
+([report 0001](docs/reports/0001-dependency-vetting.md)), and `rusqlite`
+([report 0004](docs/reports/0004-rusqlite-vetting.md)).
 
 ## The verbs
 
@@ -74,7 +78,8 @@ Two dependencies, both vetted: `clap` and `sha2` — see
 | `restore <ITEM> [--to <PATH>]` | Verify the payload against its manifest and move it back. Never overwrites. |
 | `hold <ITEM>` | Reviewed, deliberately kept quarantined, still recoverable. |
 | `close <ITEM> --outcome deleted --approved <TEXT>` | The only verb that destroys anything. Refuses without an attestation naming Michel. |
-| `status` | The whole vault on one screen. |
+| `status` | The whole vault on one screen: counts, sizes, index state, warning channel. |
+| `reindex [--drop]` | Rebuild the derived SQLite index from the manifests. |
 | `laws` | Every rule the tool enforces, and where it is written down. |
 
 Full walkthrough: [docs/guides/usage.md](docs/guides/usage.md).
@@ -129,6 +134,67 @@ attestation clears the check trivially; the control that matters is that the
 words are preserved, in the manifest, for Michel to read afterwards. Treat it
 as a signature line, not a lock.
 
+## The warning channel
+
+Michel's four verbs are *store, warn, restore and purge*. A quarantine that
+does not announce itself is a silent failure — the file is safe, but the
+close-out report `QUARANTINE.md` §4 requires depends on somebody remembering.
+
+`put`, `restore` and `close --outcome deleted` each emit one line on **stderr**:
+
+```
+qshelf put: 2026-08-15_x_gate10_01 · /home/michel/projects/x/.env · 956 B ·
+sha256:64c496087e2a · by michel@wizai · reason: the mtime contradicts the story
+```
+
+Item, path, size, short hash, reason, who. **Never contents.**
+
+A second backend can be added beside stderr — never instead of it — in
+`~/.quarantine/config.toml`:
+
+```toml
+[warn]
+backend = "telefox"        # or "stderr" (the default)
+
+[warn.telefox]
+command = "telefox"
+target  = "dm:michel"
+args    = ["send", "--to", "{target}", "--stdin"]
+```
+
+`{target}` and `{message}` are substituted; with no `{message}`, the warning
+goes to the child's **stdin** (argv is world-readable in `ps`).
+
+**The telefox backend is inert until you supply that `args` template**, because
+telefox has no CLI yet — a library workspace whose README says the facade does
+not exist. qshelf will not guess a command line; see
+[docs/reports/0003-telefox-fixture.md](docs/reports/0003-telefox-fixture.md).
+
+**One direction, structurally.** qshelf sends and never receives: there is no
+response type in the warn module, the backend's stdout and stderr are
+`Stdio::null`, and only the exit status — an integer — is consulted. A tool
+that can delete files must not have a channel that could carry an instruction
+in. Inbound is not disabled; it is unrepresentable
+([ADR 0005](docs/adr/0005-one-direction-warn.md)).
+
+**A warning failure never blocks anything.** It prints loudly, says
+`THE QUARANTINE ITSELF SUCCEEDED`, and leaves the exit code alone.
+
+## The derived index
+
+`~/.quarantine/ledger.db` is a **build artifact, not a record**
+([ADR 0004](docs/adr/0004-derived-ledger.md)). The manifests and `INDEX.md`
+remain the truth — the documents you can read with `cat` in the worst hour.
+
+- Every verb writes a row; **no verb reads one to decide anything.**
+- A failed index write never fails an operation.
+- `qshelf reindex` rebuilds it entirely from the manifests. A test snapshots
+  every query, deletes the file, rebuilds, and asserts the answers are
+  identical — which is what stops any fact from living only in SQL.
+
+`qshelf status` says whether the index is in step, stale, unreadable, or
+absent. Delete it whenever you like; it costs nothing.
+
 ## Exit codes
 
 | code | meaning |
@@ -157,6 +223,8 @@ error to route around.
 ~/.quarantine/                 0700, outside every repo, never in /tmp
 ├── README.md                  orientation (qshelf writes one only if absent)
 ├── INDEX.md                   the ledger — one row per item, updated under flock
+├── config.toml                the operator's, optional — warning channel only
+├── ledger.db                  DERIVED index, rebuildable, safe to delete
 ├── inbox/                     ACTIVE quarantine, awaiting review at close-out
 │   └── 2026-08-15_repo_task_01/
 │       ├── MANIFEST.md        provenance, hash, reason, restore command, outcome
