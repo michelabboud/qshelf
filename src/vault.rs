@@ -1,0 +1,479 @@
+//! The vault: its layout, its states, and how items are named and found.
+//!
+//! The layout *is* the lifecycle (ADR 0001): an item's directory tells you its
+//! state, and changing state is a `rename(2)` of that directory. There is no
+//! status field anywhere that can disagree with where the bytes actually are.
+
+use std::fs::{self, DirBuilder};
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use crate::error::{Error, IoContext, Result};
+use crate::laws;
+
+/// Directory permissions for everything the vault owns: owner only.
+/// `QUARANTINE.md` §2 — "exists at `~/.quarantine/`, all `0700`".
+pub const VAULT_MODE: u32 = 0o700;
+
+/// Environment variable that relocates the vault. Exists so tests never touch
+/// the real vault, and so an operator can point at an alternative volume.
+pub const ROOT_ENV: &str = "QSHELF_ROOT";
+
+/// Colon-separated extra path prefixes that `put` must refuse. Additive only —
+/// it can never switch a built-in law off.
+pub const DENY_ENV: &str = "QSHELF_DENY_PREFIXES";
+
+/// The lifecycle states, which are exactly the vault's subdirectories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Inbox,
+    Held,
+    Closed,
+    Db,
+}
+
+impl State {
+    pub const ALL: [State; 4] = [State::Inbox, State::Held, State::Closed, State::Db];
+
+    pub fn dir_name(self) -> &'static str {
+        match self {
+            State::Inbox => "inbox",
+            State::Held => "held",
+            State::Closed => "closed",
+            State::Db => "db",
+        }
+    }
+
+    /// The word this state writes into the INDEX ledger.
+    pub fn index_status(self) -> &'static str {
+        match self {
+            State::Inbox => "inbox",
+            State::Held => "held",
+            // `closed` is not an INDEX status word: a closed item is either
+            // `restored` or `deleted`, and the verb that closes it says which.
+            State::Closed => "closed",
+            State::Db => "inbox",
+        }
+    }
+}
+
+/// A quarantine item: one directory, one manifest, one payload.
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub name: String,
+    pub state: State,
+    pub dir: PathBuf,
+}
+
+impl Item {
+    pub fn manifest_path(&self) -> PathBuf {
+        self.dir.join("MANIFEST.md")
+    }
+
+    pub fn payload_dir(&self) -> PathBuf {
+        self.dir.join("payload")
+    }
+
+    /// True when the payload directory is absent or contains nothing — the
+    /// shape of an item whose goods have been restored or approval-deleted.
+    pub fn payload_is_empty(&self) -> Result<bool> {
+        let payload = self.payload_dir();
+        if !payload.exists() {
+            return Ok(true);
+        }
+        let mut entries =
+            fs::read_dir(&payload).ctx(format!("reading {}", payload.display()))?;
+        Ok(entries.next().is_none())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Vault {
+    root: PathBuf,
+    /// Warnings raised while opening the vault (loose permissions tightened, a
+    /// root inside a git repository). Surfaced by the caller rather than
+    /// printed here, so library code stays quiet.
+    warnings: Vec<String>,
+}
+
+impl Vault {
+    /// Resolve the root, then assert the layout exists with the right modes.
+    ///
+    /// This runs on every invocation, including read-only ones: a vault that
+    /// half-exists is worse than one that does not exist, and the cost is four
+    /// `mkdir` calls that almost always no-op.
+    pub fn open() -> Result<Self> {
+        let root = Self::resolve_root()?;
+        let mut vault = Vault {
+            root,
+            warnings: Vec::new(),
+        };
+        vault.ensure_layout()?;
+        Ok(vault)
+    }
+
+    fn resolve_root() -> Result<PathBuf> {
+        if let Some(raw) = std::env::var_os(ROOT_ENV) {
+            let path = PathBuf::from(&raw);
+            if path.as_os_str().is_empty() {
+                return Err(Error::env(format!("{ROOT_ENV} is set but empty")));
+            }
+            if !path.is_absolute() {
+                return Err(Error::env(format!(
+                    "{ROOT_ENV} must be an absolute path (got {})",
+                    path.display()
+                )));
+            }
+            return Ok(path);
+        }
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| {
+                Error::env(format!(
+                    "HOME is unset, so the default vault path cannot be resolved — set {ROOT_ENV}"
+                ))
+            })?;
+        Ok(PathBuf::from(home).join(".quarantine"))
+    }
+
+    fn ensure_layout(&mut self) -> Result<()> {
+        self.ensure_dir(&self.root.clone())?;
+        for state in State::ALL {
+            self.ensure_dir(&self.root.join(state.dir_name()))?;
+        }
+
+        // README.md and INDEX.md are never rewritten if present — they may
+        // carry an operator's own notes and a ledger we must not touch.
+        let index = self.index_path();
+        if !index.exists() {
+            fs::write(&index, DEFAULT_INDEX).ctx(format!("creating {}", index.display()))?;
+            self.restrict_file(&index)?;
+        }
+        let readme = self.root.join("README.md");
+        if !readme.exists() {
+            fs::write(&readme, DEFAULT_README).ctx(format!("creating {}", readme.display()))?;
+            self.restrict_file(&readme)?;
+        }
+
+        if in_git_repo(&self.root) {
+            self.warnings.push(format!(
+                "vault root {} is inside a git repository — QUARANTINE.md §1 law 4 says the vault lives outside every repo",
+                self.root.display()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Create the directory 0700 if missing; tighten it if it exists with bits
+    /// set for anyone but the owner. Quarantined files are frequently secrets;
+    /// a group-readable vault is a leak waiting to happen.
+    fn ensure_dir(&mut self, path: &Path) -> Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() => {
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    fs::set_permissions(path, fs::Permissions::from_mode(VAULT_MODE))
+                        .ctx(format!("tightening {} to 0700", path.display()))?;
+                    self.warnings.push(format!(
+                        "tightened {} from {:04o} to 0700 (the vault is owner-only)",
+                        path.display(),
+                        mode
+                    ));
+                }
+                Ok(())
+            }
+            Ok(_) => Err(Error::env(format!(
+                "{} exists but is not a directory — the vault layout cannot be asserted",
+                path.display()
+            ))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => DirBuilder::new()
+                .recursive(true)
+                .mode(VAULT_MODE)
+                .create(path)
+                .ctx(format!("creating {} with mode 0700", path.display())),
+            Err(e) => Err(Error::io(format!("stat {}", path.display()), e)),
+        }
+    }
+
+    fn restrict_file(&self, path: &Path) -> Result<()> {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .ctx(format!("restricting {} to 0600", path.display()))
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    pub fn index_path(&self) -> PathBuf {
+        self.root.join("INDEX.md")
+    }
+
+    /// The lock file guarding INDEX.md. A dedicated file rather than INDEX.md
+    /// itself, because updating a status rewrites the ledger and a rewrite
+    /// swaps the inode a competing lock would be holding.
+    pub fn index_lock_path(&self) -> PathBuf {
+        self.root.join(".index.lock")
+    }
+
+    pub fn state_dir(&self, state: State) -> PathBuf {
+        self.root.join(state.dir_name())
+    }
+
+    /// Every item in a state, sorted by name (which sorts by date, then
+    /// system, then task, then sequence).
+    pub fn items_in(&self, state: State) -> Result<Vec<Item>> {
+        let dir = self.state_dir(state);
+        let mut items = Vec::new();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(items),
+            Err(e) => return Err(Error::io(format!("reading {}", dir.display()), e)),
+        };
+        for entry in entries {
+            let entry = entry.ctx(format!("reading an entry of {}", dir.display()))?;
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            items.push(Item {
+                name,
+                state,
+                dir: entry.path(),
+            });
+        }
+        items.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(items)
+    }
+
+    /// Find an item by directory name across every state.
+    ///
+    /// Accepts a bare name (`2026-08-15_repo_task_01`) or anything ending in
+    /// one, so an operator can paste a path straight out of a `list` line.
+    pub fn find_item(&self, needle: &str) -> Result<Item> {
+        let name = needle.trim_end_matches('/');
+        let name = Path::new(name)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| name.to_string());
+        for state in State::ALL {
+            let dir = self.state_dir(state).join(&name);
+            if dir.is_dir() {
+                return Ok(Item { name, state, dir });
+            }
+        }
+        Err(Error::refused_str(laws::ITEM_MUST_EXIST, name))
+    }
+
+    /// Claim a fresh item directory under `inbox/`.
+    ///
+    /// The sequence is the first two-digit number not already used by *any*
+    /// state — an item that moved to `held/` must not have its name reused, or
+    /// the INDEX ledger would have two rows meaning different things. The claim
+    /// itself is `mkdir`, which is atomic: two lanes racing for `_01` cannot
+    /// both win, and the loser simply takes `_02`.
+    pub fn allocate_item_dir(&self, date: &str, system: &str, task: &str) -> Result<Item> {
+        let prefix = format!("{date}_{system}_{task}_");
+        let mut taken = std::collections::HashSet::new();
+        for state in State::ALL {
+            for item in self.items_in(state)? {
+                if let Some(seq) = item.name.strip_prefix(&prefix) {
+                    taken.insert(seq.to_string());
+                }
+            }
+        }
+
+        for n in 1..=99_u32 {
+            let seq = format!("{n:02}");
+            if taken.contains(&seq) {
+                continue;
+            }
+            let name = format!("{prefix}{seq}");
+            let dir = self.state_dir(State::Inbox).join(&name);
+            match DirBuilder::new().mode(VAULT_MODE).create(&dir) {
+                Ok(()) => {
+                    DirBuilder::new()
+                        .mode(VAULT_MODE)
+                        .create(dir.join("payload"))
+                        .ctx(format!("creating {}/payload", dir.display()))?;
+                    return Ok(Item {
+                        name,
+                        state: State::Inbox,
+                        dir,
+                    });
+                }
+                // Lost the race for this sequence: take the next one.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(Error::io(format!("creating {}", dir.display()), e)),
+            }
+        }
+        Err(Error::env(format!(
+            "all 99 sequence numbers for {prefix}NN are taken — give this quarantine a distinct --task slug"
+        )))
+    }
+
+    /// Move an item directory into another state. This is the state change.
+    pub fn move_to(&self, item: &Item, state: State) -> Result<Item> {
+        let dest = self.state_dir(state).join(&item.name);
+        if dest.exists() {
+            return Err(Error::env(format!(
+                "{} already exists — refusing to merge two items",
+                dest.display()
+            )));
+        }
+        fs::rename(&item.dir, &dest).ctx(format!(
+            "moving {} to {}",
+            item.dir.display(),
+            dest.display()
+        ))?;
+        Ok(Item {
+            name: item.name.clone(),
+            state,
+            dir: dest,
+        })
+    }
+
+    /// Operator-supplied additional refusal prefixes.
+    pub fn extra_deny_prefixes() -> Vec<PathBuf> {
+        std::env::var_os(DENY_ENV)
+            .map(|raw| {
+                raw.to_string_lossy()
+                    .split(':')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// Is `path` (or any ancestor) a git working tree? Used only for warnings and
+/// for naming an item after its repository — never as authorization.
+pub fn in_git_repo(path: &Path) -> bool {
+    let mut current = Some(path);
+    while let Some(dir) = current {
+        if dir.join(".git").exists() {
+            return true;
+        }
+        current = dir.parent();
+    }
+    false
+}
+
+/// The nearest ancestor containing `.git`, i.e. the repository root.
+pub fn repo_root(path: &Path) -> Option<PathBuf> {
+    let mut current = Some(path);
+    while let Some(dir) = current {
+        if dir.join(".git").exists() {
+            return Some(dir.to_path_buf());
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+/// Reduce arbitrary text to a path-safe slug: lowercase, `[a-z0-9-]`, no
+/// runs of separators, bounded length. Item directory names are parsed by
+/// splitting on `_`, so slugs must never contain one.
+pub fn slugify(input: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = true; // suppresses a leading dash
+    for ch in input.chars() {
+        let mapped = if ch.is_ascii_alphanumeric() {
+            ch.to_ascii_lowercase()
+        } else {
+            '-'
+        };
+        if mapped == '-' {
+            if last_dash {
+                continue;
+            }
+            last_dash = true;
+        } else {
+            last_dash = false;
+        }
+        out.push(mapped);
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed
+    }
+}
+
+const DEFAULT_INDEX: &str = "\
+# Quarantine ledger
+*One line per item, append-only; update STATUS on review.*
+*Format: `YYYY-MM-DD · <item-dir> · <original path> · <by> · STATUS(inbox|held|restored|deleted)`*
+
+";
+
+const DEFAULT_README: &str = "\
+# ~/.quarantine — the fleet's set-aside vault
+
+Procedure and laws: `~/.claude/QUARANTINE.md` (referenced by global Rule 32).
+Everything here is 0700, outside every repo, and survives reboots.
+
+## Hierarchy = lifecycle
+
+    inbox/    active quarantine — awaiting review at task close-out
+    held/     reviewed and DELIBERATELY kept quarantined (still recoverable)
+    closed/   finished — manifests only, payload gone (restored, or deleted
+              with Michel's approval; the outcome is in the manifest)
+    db/       database dumps/copies (big-file zone, same lifecycle states
+              recorded in its manifests; live DBs are never MOVED here)
+
+State changes are directory moves. Nothing auto-expires. An item nobody can
+explain gets RESTORED, not deleted.
+
+## Item naming
+
+    YYYY-MM-DD_<system-or-repo>_<task-slug>_<seq>/
+    ├── MANIFEST.md          # provenance, hash, reason, restore command, outcome
+    └── payload/             # the moved goods
+
+## The ledger
+
+`INDEX.md` — append one line per item at quarantine time, update its status
+word on review. The manifests are the truth; the index is the map.
+
+*This file was created by `qshelf` because the vault had none. Edit freely —
+qshelf never rewrites it.*
+";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugs_are_path_safe_and_bounded() {
+        assert_eq!(slugify("Gate 10 review", "adhoc"), "gate-10-review");
+        assert_eq!(slugify("visual-forge-mcp", "adhoc"), "visual-forge-mcp");
+        assert_eq!(slugify("../../etc/passwd", "adhoc"), "etc-passwd");
+        assert_eq!(slugify("a__b", "adhoc"), "a-b", "underscores split names");
+        assert_eq!(slugify("", "adhoc"), "adhoc");
+        assert_eq!(slugify("///", "adhoc"), "adhoc");
+        assert!(slugify(&"x".repeat(200), "adhoc").len() <= 40);
+        let slug = slugify("Ünïcödé stuff", "adhoc");
+        assert!(
+            slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
+            "{slug}"
+        );
+    }
+
+    #[test]
+    fn states_map_to_their_directories() {
+        assert_eq!(State::Inbox.dir_name(), "inbox");
+        assert_eq!(State::Held.dir_name(), "held");
+        assert_eq!(State::Closed.dir_name(), "closed");
+        assert_eq!(State::Db.dir_name(), "db");
+    }
+}

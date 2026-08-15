@@ -1,0 +1,218 @@
+//! `INDEX.md` — the ledger, and the lock that keeps concurrent lanes honest.
+//!
+//! Several agents work on this machine at once, and two of them quarantining
+//! something in the same second must not produce one mangled ledger line. Every
+//! read-modify-write of INDEX.md therefore happens under an exclusive advisory
+//! lock (`flock` via `std::fs::File::lock`, stable since Rust 1.89 — no crate
+//! needed).
+//!
+//! The lock lives on a dedicated `.index.lock` file rather than on INDEX.md
+//! itself. Updating a status rewrites the ledger through a temp file and a
+//! `rename`, which swaps the inode — a competitor holding a lock on the *old*
+//! inode would think it owned a file nobody was writing to any more.
+
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+
+use crate::error::{IoContext, Result};
+use crate::vault::Vault;
+
+/// Field separator used by the ledger, per its own documented format.
+const SEP: &str = " · ";
+
+/// One ledger row.
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub date: String,
+    pub item: String,
+    pub original_path: String,
+    pub by: String,
+    pub status: String,
+}
+
+impl Entry {
+    pub fn render(&self) -> String {
+        format!(
+            "{}{SEP}{}{SEP}{}{SEP}{}{SEP}{}",
+            self.date, self.item, self.original_path, self.by, self.status
+        )
+    }
+}
+
+/// Hold an exclusive advisory lock for the duration of `f`.
+///
+/// The lock is released when the file handle drops, including on panic and on
+/// process death, so a crashed lane can never wedge the ledger.
+fn with_lock<T>(vault: &Vault, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let path = vault.index_lock_path();
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .ctx(format!("opening the ledger lock {}", path.display()))?;
+    lock.lock()
+        .ctx(format!("locking the ledger via {}", path.display()))?;
+    let result = f();
+    // Explicit unlock so the intent is visible; the drop would do it anyway.
+    let _ = lock.unlock();
+    result
+}
+
+/// Append one row. Serialised against every other writer.
+pub fn append(vault: &Vault, entry: &Entry) -> Result<()> {
+    let path = vault.index_path();
+    with_lock(vault, || {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ctx(format!("opening {} to append", path.display()))?;
+        // One write of one complete line: even without the lock this would be
+        // hard to interleave, and with it the ordering is total.
+        file.write_all(format!("{}\n", entry.render()).as_bytes())
+            .ctx(format!("appending to {}", path.display()))?;
+        file.sync_all()
+            .ctx(format!("flushing {}", path.display()))?;
+        Ok(())
+    })
+}
+
+/// Update the status word of an item's row.
+///
+/// Returns `false` when no row mentions the item — a real possibility for a
+/// vault whose ledger was edited by hand, and not an error: the manifest is the
+/// truth, the ledger is the map.
+pub fn set_status(vault: &Vault, item: &str, status: &str) -> Result<bool> {
+    let path = vault.index_path();
+    with_lock(vault, || {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(crate::error::Error::io(format!("reading {}", path.display()), e)),
+        };
+
+        let needle = format!("{SEP}{item}{SEP}");
+        let mut found = false;
+        let mut out = String::with_capacity(text.len());
+        for line in text.lines() {
+            if line.contains(&needle) {
+                found = true;
+                out.push_str(&replace_status(line, status));
+            } else {
+                out.push_str(line);
+            }
+            out.push('\n');
+        }
+        if !found {
+            return Ok(false);
+        }
+        write_atomically(&path, &out)?;
+        Ok(true)
+    })
+}
+
+/// A ledger row starts with `YYYY-MM-DD` and carries the separator. Prose in
+/// the ledger's header does not.
+fn is_row(line: &str) -> bool {
+    if !line.contains(SEP) {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    bytes.len() > 10
+        && bytes[..10]
+            .iter()
+            .enumerate()
+            .all(|(i, b)| if i == 4 || i == 7 { *b == b'-' } else { b.is_ascii_digit() })
+}
+
+/// Replace the last `·`-separated field of a row.
+fn replace_status(line: &str, status: &str) -> String {
+    match line.rfind(SEP) {
+        Some(at) => format!("{}{SEP}{status}", &line[..at]),
+        None => line.to_string(),
+    }
+}
+
+/// Write through a temp file and `rename`, so a ledger is never observed
+/// half-written — not even by a reader that ignores the lock.
+fn write_atomically(path: &Path, contents: &str) -> Result<()> {
+    let tmp = path.with_extension("md.tmp");
+    {
+        let mut file = File::create(&tmp).ctx(format!("creating {}", tmp.display()))?;
+        file.write_all(contents.as_bytes())
+            .ctx(format!("writing {}", tmp.display()))?;
+        file.sync_all().ctx(format!("flushing {}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, path).ctx(format!(
+        "replacing {} with {}",
+        path.display(),
+        tmp.display()
+    ))
+}
+
+/// Read every ledger row (used by `status` for a consistency cross-check).
+///
+/// The ledger's own header documents the row format and therefore contains the
+/// separator; a row is recognised by starting with a date, not by punctuation.
+pub fn rows(vault: &Vault) -> Result<Vec<String>> {
+    let path = vault.index_path();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(text
+            .lines()
+            .filter(|l| is_row(l))
+            .map(|l| l.to_string())
+            .collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(crate::error::Error::io(
+            format!("reading {}", path.display()),
+            e,
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_renders_in_the_ledgers_documented_format() {
+        let entry = Entry {
+            date: "2026-08-15".into(),
+            item: "2026-08-15_x_gate10_01".into(),
+            original_path: "/home/michel/projects/x/.env".into(),
+            by: "michel@wsl".into(),
+            status: "inbox".into(),
+        };
+        assert_eq!(
+            entry.render(),
+            "2026-08-15 · 2026-08-15_x_gate10_01 · /home/michel/projects/x/.env · michel@wsl · inbox"
+        );
+    }
+
+    #[test]
+    fn the_ledgers_own_header_is_not_counted_as_a_row() {
+        assert!(is_row(
+            "2026-08-15 · item_01 · /a/b · michel · inbox"
+        ));
+        assert!(!is_row(
+            "*Format: `YYYY-MM-DD · <item-dir> · <original path> · <by> · STATUS(inbox|held)`*"
+        ));
+        assert!(!is_row("# Quarantine ledger"));
+        assert!(!is_row(""));
+    }
+
+    #[test]
+    fn status_replacement_only_touches_the_last_field() {
+        let line = "2026-08-15 · item_01 · /a/b · michel · inbox";
+        assert_eq!(
+            replace_status(line, "held"),
+            "2026-08-15 · item_01 · /a/b · michel · held"
+        );
+        // A path containing the separator must not confuse the replacement.
+        let odd = "2026-08-15 · item_01 · /a · b · michel · inbox";
+        assert!(replace_status(odd, "restored").ends_with("michel · restored"));
+    }
+}

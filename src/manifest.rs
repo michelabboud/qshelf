@@ -1,0 +1,405 @@
+//! `MANIFEST.md` — provenance that travels with the file (`QUARANTINE.md` §1
+//! law 3).
+//!
+//! The head of the document is *exactly* the field list `QUARANTINE.md` §2
+//! prescribes, in that order, including the `restore:` line and the deliberately
+//! empty `outcome:`. A human following the hand procedure and a manifest written
+//! by this tool must be indistinguishable, because the hand procedure is the
+//! fallback wherever the binary is absent.
+//!
+//! Everything qshelf knows beyond that canonical set lives below it, under an
+//! explicit "Validation record" heading, so the canonical block is never
+//! diluted. The per-entry hash table for directory payloads lives there too.
+
+use std::path::Path;
+
+use crate::error::{Error, IoContext, Result};
+use crate::hash::{EntryKind, PayloadEntry};
+use crate::timefmt;
+
+/// The canonical fields, plus qshelf's validation record.
+#[derive(Debug, Clone)]
+pub struct Manifest {
+    pub when: String,
+    pub by: String,
+    pub original_path: String,
+    pub sha256: String,
+    pub size: u64,
+    pub mtime: String,
+    pub reason: String,
+    pub restore: String,
+    pub notified: String,
+    pub outcome: String,
+
+    // Validation record — informational, never authorization.
+    pub tool: String,
+    pub item: String,
+    pub task: String,
+    pub system: String,
+    pub git_check_ignore: String,
+    pub move_kind: String,
+    pub notes: Vec<String>,
+    pub approved: Option<String>,
+    pub entries: Vec<PayloadEntry>,
+}
+
+impl Manifest {
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        out.push_str("# Quarantine manifest\n");
+        out.push_str(&format!("- when: {}\n", self.when));
+        out.push_str(&format!("- by: {}\n", self.by));
+        out.push_str(&format!("- original path: {}\n", self.original_path));
+        out.push_str(&format!(
+            "- sha256: {}  · size: {}  · mtime: {}\n",
+            self.sha256, self.size, self.mtime
+        ));
+        out.push_str(&format!("- reason: {}\n", one_line(&self.reason)));
+        out.push_str(&format!("- restore: {}\n", self.restore));
+        out.push_str(&format!("- notified: {}\n", self.notified));
+        out.push_str(&format!("- outcome: {}\n", self.outcome));
+
+        out.push_str("\n## Validation record (informational — never authorization)\n");
+        out.push_str(&format!("- tool: {}\n", self.tool));
+        out.push_str(&format!("- item: {}\n", self.item));
+        out.push_str(&format!("- task: {} · system: {}\n", self.task, self.system));
+        out.push_str(&format!("- git check-ignore: {}\n", self.git_check_ignore));
+        out.push_str(&format!("- move: {}\n", self.move_kind));
+        if let Some(approved) = &self.approved {
+            out.push_str(&format!("- approved (verbatim): {}\n", one_line(approved)));
+        }
+        for note in &self.notes {
+            out.push_str(&format!("- note: {}\n", one_line(note)));
+        }
+
+        out.push_str("\n## Payload manifest\n\n");
+        out.push_str("| rel | kind | size | sha256 |\n|---|---|---|---|\n");
+        for entry in &self.entries {
+            out.push_str(&format!(
+                "| {} | {} | {} | {} |\n",
+                entry.rel,
+                entry.kind.as_str(),
+                entry.size,
+                entry.sha256.as_deref().unwrap_or("—")
+            ));
+        }
+        out
+    }
+
+    pub fn write_to(&self, path: &Path) -> Result<()> {
+        std::fs::write(path, self.render()).ctx(format!("writing {}", path.display()))?;
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .ctx(format!("restricting {} to 0600", path.display()))
+    }
+
+    /// Read a manifest back. Tolerant by design: a manifest an operator has
+    /// annotated by hand must still be readable, because the manifest is the
+    /// truth and the tool is only its clerk.
+    pub fn load(path: &Path) -> Result<Manifest> {
+        let text = std::fs::read_to_string(path).ctx(format!("reading {}", path.display()))?;
+        let mut manifest = Manifest {
+            when: String::new(),
+            by: String::new(),
+            original_path: String::new(),
+            sha256: String::new(),
+            size: 0,
+            mtime: String::new(),
+            reason: String::new(),
+            restore: String::new(),
+            notified: String::new(),
+            outcome: String::new(),
+            tool: String::new(),
+            item: String::new(),
+            task: String::new(),
+            system: String::new(),
+            git_check_ignore: String::new(),
+            move_kind: String::new(),
+            notes: Vec::new(),
+            approved: None,
+            entries: Vec::new(),
+        };
+
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(rest) = field(line, "when") {
+                manifest.when = rest.into();
+            } else if let Some(rest) = field(line, "by") {
+                manifest.by = rest.into();
+            } else if let Some(rest) = field(line, "original path") {
+                manifest.original_path = rest.into();
+            } else if let Some(rest) = field(line, "sha256") {
+                parse_hash_line(rest, &mut manifest);
+            } else if let Some(rest) = field(line, "reason") {
+                manifest.reason = rest.into();
+            } else if let Some(rest) = field(line, "restore") {
+                manifest.restore = rest.into();
+            } else if let Some(rest) = field(line, "notified") {
+                manifest.notified = rest.into();
+            } else if let Some(rest) = field(line, "outcome") {
+                manifest.outcome = rest.into();
+            } else if let Some(rest) = field(line, "item") {
+                manifest.item = rest.into();
+            } else if let Some(rest) = field(line, "note") {
+                manifest.notes.push(rest.into());
+            } else if let Some(rest) = field(line, "approved (verbatim)") {
+                manifest.approved = Some(rest.into());
+            } else if line.starts_with('|')
+                && let Some(entry) = parse_entry_row(line)
+            {
+                manifest.entries.push(entry);
+            }
+        }
+
+        if manifest.original_path.is_empty() {
+            return Err(Error::env(format!(
+                "{} has no `original path:` line — it is not a usable manifest",
+                path.display()
+            )));
+        }
+        Ok(manifest)
+    }
+
+    /// Record an outcome and rewrite the file, preserving everything else.
+    pub fn set_outcome(path: &Path, outcome: &str, approved: Option<&str>) -> Result<()> {
+        let text = std::fs::read_to_string(path).ctx(format!("reading {}", path.display()))?;
+        let mut out = String::with_capacity(text.len() + 128);
+        let mut wrote_outcome = false;
+        for line in text.lines() {
+            if line.trim_start().starts_with("- outcome:") {
+                out.push_str(&format!("- outcome: {outcome}\n"));
+                wrote_outcome = true;
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        if !wrote_outcome {
+            out.push_str(&format!("- outcome: {outcome}\n"));
+        }
+        if let Some(approved) = approved {
+            out.push_str(&format!(
+                "\n## Approval (recorded verbatim)\n\n> {}\n",
+                one_line(approved)
+            ));
+        }
+        std::fs::write(path, out).ctx(format!("writing {}", path.display()))
+    }
+}
+
+fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    line.strip_prefix(&format!("- {name}:"))
+        .map(|rest| rest.trim())
+}
+
+/// `- sha256: <hash>  · size: <n>  · mtime: <ts>`
+fn parse_hash_line(rest: &str, manifest: &mut Manifest) {
+    let mut parts = rest.split('·');
+    if let Some(hash) = parts.next() {
+        manifest.sha256 = hash.trim().to_string();
+    }
+    for part in parts {
+        let part = part.trim();
+        if let Some(size) = part.strip_prefix("size:") {
+            manifest.size = size.trim().parse().unwrap_or(0);
+        } else if let Some(mtime) = part.strip_prefix("mtime:") {
+            manifest.mtime = mtime.trim().to_string();
+        }
+    }
+}
+
+fn parse_entry_row(line: &str) -> Option<PayloadEntry> {
+    let cells: Vec<&str> = line
+        .trim_matches('|')
+        .split('|')
+        .map(|c| c.trim())
+        .collect();
+    if cells.len() != 4 || cells[0] == "rel" || cells[0].starts_with("---") {
+        return None;
+    }
+    let kind = EntryKind::parse(cells[1])?;
+    Some(PayloadEntry {
+        rel: cells[0].to_string(),
+        kind,
+        size: cells[2].parse().ok()?,
+        sha256: match cells[3] {
+            "—" | "" => None,
+            hash => Some(hash.to_string()),
+        },
+    })
+}
+
+/// Collapse newlines so a multi-line `--reason` cannot break the field format.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Quote a path for a shell command that a human will paste. Single quotes are
+/// literal in POSIX shells; an embedded quote is closed, escaped and reopened.
+pub fn shell_quote(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if !raw.is_empty()
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-/@+:=,".contains(c))
+    {
+        return raw.into_owned();
+    }
+    format!("'{}'", raw.replace('\'', r"'\''"))
+}
+
+/// The `restore:` line in `QUARANTINE.md`'s own words: a literal `mv` with no
+/// globs, usable when the binary is absent.
+pub fn restore_command(payload_path: &Path, original: &Path) -> String {
+    format!(
+        "mv {} {}",
+        shell_quote(payload_path),
+        shell_quote(original)
+    )
+}
+
+/// The stamp used in `outcome:` lines.
+pub fn today() -> String {
+    timefmt::fmt_date_utc(timefmt::now_unix())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn sample() -> Manifest {
+        Manifest {
+            when: "2026-08-15T12:04:56Z".into(),
+            by: "michel@wsl".into(),
+            original_path: "/home/michel/projects/x/.env".into(),
+            sha256: "a".repeat(64),
+            size: 956,
+            mtime: "2026-08-09T05:05:56Z".into(),
+            reason: "looked like\n test output, but the mtime says otherwise".into(),
+            restore: "mv /home/michel/.quarantine/inbox/i/payload/.env /home/michel/projects/x/.env"
+                .into(),
+            notified: "MANIFEST.md · close-out report".into(),
+            outcome: String::new(),
+            tool: "qshelf 0.1.0".into(),
+            item: "2026-08-15_x_gate10_01".into(),
+            task: "gate10".into(),
+            system: "x".into(),
+            git_check_ignore: "IGNORED by `.gitignore:3:.env` — informational only".into(),
+            move_kind: "rename(2)".into(),
+            notes: vec!["looks secret-bearing".into()],
+            approved: None,
+            entries: vec![PayloadEntry {
+                rel: ".env".into(),
+                kind: EntryKind::File,
+                size: 956,
+                sha256: Some("a".repeat(64)),
+            }],
+        }
+    }
+
+    #[test]
+    fn the_canonical_head_matches_quarantine_md_field_for_field() {
+        let rendered = sample().render();
+        let head: Vec<&str> = rendered.lines().take(9).collect();
+        assert_eq!(head[0], "# Quarantine manifest");
+        let names: Vec<&str> = head[1..]
+            .iter()
+            .map(|l| l.split(':').next().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "- when",
+                "- by",
+                "- original path",
+                "- sha256",
+                "- reason",
+                "- restore",
+                "- notified",
+                "- outcome",
+            ]
+        );
+        assert!(
+            rendered.contains("- outcome: \n"),
+            "a fresh manifest's outcome must be present and empty"
+        );
+    }
+
+    #[test]
+    fn a_multiline_reason_cannot_break_the_field_format() {
+        let rendered = sample().render();
+        let reason = rendered
+            .lines()
+            .find(|l| l.starts_with("- reason:"))
+            .unwrap();
+        assert_eq!(
+            reason,
+            "- reason: looked like test output, but the mtime says otherwise"
+        );
+    }
+
+    #[test]
+    fn render_then_load_round_trips_the_fields_that_matter() {
+        let dir = std::env::current_dir().unwrap().join("target/manifest-tests");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("MANIFEST.md");
+        let original = sample();
+        original.write_to(&path).unwrap();
+
+        let loaded = Manifest::load(&path).unwrap();
+        assert_eq!(loaded.original_path, original.original_path);
+        assert_eq!(loaded.sha256, original.sha256);
+        assert_eq!(loaded.size, 956);
+        assert_eq!(loaded.mtime, original.mtime);
+        assert_eq!(loaded.entries, original.entries);
+        assert_eq!(loaded.outcome, "");
+    }
+
+    #[test]
+    fn setting_an_outcome_preserves_every_other_line() {
+        let dir = std::env::current_dir().unwrap().join("target/manifest-outcome");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("MANIFEST.md");
+        sample().write_to(&path).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap().lines().count();
+
+        Manifest::set_outcome(&path, "restored 2026-08-15", None).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(after.lines().count(), before);
+        assert!(after.contains("- outcome: restored 2026-08-15"));
+        assert!(after.contains("- original path: /home/michel/projects/x/.env"));
+
+        Manifest::set_outcome(&path, "deleted 2026-08-15", Some("Michel approved on 08-15"))
+            .unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("> Michel approved on 08-15"));
+        assert!(!after.contains("- outcome: restored"), "outcome is replaced");
+    }
+
+    #[test]
+    fn a_manifest_without_an_original_path_is_rejected() {
+        let dir = std::env::current_dir().unwrap().join("target/manifest-bad");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("MANIFEST.md");
+        std::fs::write(&path, "# Quarantine manifest\n- when: now\n").unwrap();
+        assert!(Manifest::load(&path).is_err());
+    }
+
+    #[test]
+    fn shell_quoting_survives_hostile_file_names() {
+        assert_eq!(shell_quote(Path::new("/a/b_c-1.txt")), "/a/b_c-1.txt");
+        assert_eq!(shell_quote(Path::new("/a/b c.txt")), "'/a/b c.txt'");
+        assert_eq!(
+            shell_quote(Path::new("/a/it's; rm -rf /.txt")),
+            r"'/a/it'\''s; rm -rf /.txt'"
+        );
+        let cmd = restore_command(
+            &PathBuf::from("/vault/payload/a b"),
+            &PathBuf::from("/home/x/a b"),
+        );
+        assert_eq!(cmd, "mv '/vault/payload/a b' '/home/x/a b'");
+    }
+}
