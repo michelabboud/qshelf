@@ -118,6 +118,14 @@ pub fn move_path(
 }
 
 /// Refuse if the path no longer names the inode validation pinned.
+///
+/// **The residual window, named so the next reader knows it is known.** This
+/// checks by pathname and the caller then acts by pathname, so a replacement
+/// landing in between is not caught. POSIX offers no "rename this inode", and
+/// the `renameat`-relative upgrade is deferred (ARCHITECTURE, threat model,
+/// consequence 1): cooperating lanes cannot reach the window — they hold the
+/// ledger flock and claim item directories with atomic `mkdir` — and an actor
+/// deliberately racing its own uid is out of model.
 fn verify_source_identity(src: &Path, pinned: FileIdentity) -> Result<()> {
     let now = fsident::FileIdentity::of(src)
         .map_err(|e| Error::io(format!("re-checking the identity of {}", src.display()), e))?;
@@ -246,7 +254,18 @@ pub fn copy_verify_remove(
 
     // Only now, and alone: the original. Identity is checked one last time, as
     // close to the removal as it can be placed.
-    verify_source_identity(src, pinned)?;
+    //
+    // H5: from HERE the copy is PUBLISHED, so a failure must not read as
+    // "nothing happened". v0.2.1 let this one escape as an ordinary
+    // `source-swapped` refusal saying "nothing was moved or removed", which
+    // was false — the copy was already in the vault.
+    verify_source_identity(src, pinned).map_err(|e| Error::Published {
+        dest: dest.display().to_string(),
+        source: src.display().to_string(),
+        detail: format!(
+            "the source changed identity after publication, so it was NOT removed: {e}"
+        ),
+    })?;
     let meta =
         fs::symlink_metadata(src).ctx(format!("stat {} before removing it", src.display()))?;
     let removal = if meta.is_dir() {
@@ -374,6 +393,23 @@ fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
         fs::set_permissions(dest, fs::Permissions::from_mode(meta.permissions().mode()))
             .ctx(format!("restoring the mode of {}", dest.display()))?;
         set_times(dest, &meta);
+        // H3: fsync EVERY created directory, not just the outer parent. On a
+        // filesystem that needs a directory fsync to make an entry durable, a
+        // power loss after the source was removed could otherwise leave the
+        // published tree missing entries whose files were themselves synced.
+        //
+        // This is the second time this line has been written: round 2 added it
+        // and round 2's own rewrite of the file branch below silently removed
+        // it again, while two rounds of documents claimed it. Recorded here
+        // because the failure mode was a patch that did not land, not a design
+        // anyone argued against.
+        //
+        // Honest limit: durability cannot be falsified without power-loss
+        // hardware, so this has no red proof and never will. What can be
+        // checked is that the call is in the bytes — it is, on this line.
+        if let Ok(handle) = File::open(dest) {
+            let _ = handle.sync_all();
+        }
         return Ok(());
     }
 
@@ -435,13 +471,6 @@ fn sync_parent(path: &Path) {
     }
 }
 
-/// Remove a partial copy. Errors are reported to stderr rather than replacing
-/// the original error, which is always the more interesting one.
-/// A short unguessable component for a staging name. Not cryptographic — it
-/// only has to make the name unpredictable to a *bystander*, so that "this
-/// path exists" can never be mistaken for "this path is mine". A malicious
-/// same-user process is out of model (see ARCHITECTURE's threat model); it
-/// does not need to guess a name to delete a file.
 /// Remove a staging tree AND the wrapper directory this process created for
 /// it. Only ever called on a path this process made, at a name nobody could
 /// have predicted — never on a path merely found.
@@ -452,6 +481,11 @@ fn discard_staging(staging: &Path) {
     }
 }
 
+/// A short unguessable component for a staging name. Not cryptographic — it
+/// only has to make the name unpredictable to a *bystander*, so that "this
+/// path exists" can never be mistaken for "this path is mine". A malicious
+/// same-user process is out of model (see ARCHITECTURE's threat model); it
+/// does not need to guess a name to delete a file.
 fn staging_nonce() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()
@@ -464,6 +498,8 @@ fn staging_nonce() -> String {
     format!("{:08x}{:08x}", nanos, addr as u32)
 }
 
+/// Remove a partial copy. Errors are reported to stderr rather than replacing
+/// the original error, which is always the more interesting one.
 fn remove_partial(dest: &Path) {
     let outcome = match fs::symlink_metadata(dest) {
         Ok(meta) if meta.is_dir() => fs::remove_dir_all(dest),
@@ -487,16 +523,41 @@ fn remove_partial(dest: &Path) {
 pub fn delete_payload(auth: crate::validate::DeletionAuthorization) -> Result<()> {
     let payload = auth.payload().to_path_buf();
 
-    /// Test hook: rewrite the payload between the authorization and the
-    /// deletion, so the window this re-check exists for can be injected
-    /// deterministically. Documented rather than hidden; it can only make the
-    /// tool refuse more.
+    /// Test hook: rewrite ONE FILE INSIDE THE PAYLOAD that is about to be
+    /// destroyed, so the window the re-check below exists for can be injected
+    /// deterministically.
+    ///
+    /// **Bounded, and the bound is the point.** The value must be a single
+    /// file-name component; it is resolved against the payload directory, and
+    /// anything else — an absolute path, a `..`, a nested path — is ignored.
+    /// v0.2.1 shipped this as an unconditional truncating write to whatever
+    /// path the variable named, with the result discarded: measured destroying
+    /// an unrelated file well outside the vault while the close still exited
+    /// 0. A stale `export`, a wrapper script or a CI harness is enough to
+    /// reach that, and environment accidents are explicitly IN the threat
+    /// model — so it is fixed rather than documented.
+    ///
+    /// Deliberately not `#[cfg(debug_assertions)]`: the integration tests spawn
+    /// the built binary, so `cargo test --release` would silently lose the R7
+    /// proof. A bounded hook that can only ever dirty a payload already
+    /// scheduled for destruction is the smaller cost.
     const SWAP_HOOK: &str = "QSHELF_TEST_SWAP_BEFORE_DELETE";
-    if let Some(target) = std::env::var_os(SWAP_HOOK) {
-        let _ = fs::write(
-            std::path::PathBuf::from(target),
-            b"swapped between authorization and deletion",
-        );
+    if let Some(raw) = std::env::var_os(SWAP_HOOK) {
+        let name = std::path::PathBuf::from(raw);
+        // BOUNDED: a single file-name component, resolved against the payload
+        // directory that is about to be destroyed. Anything else — an absolute
+        // path, a `..`, a nested path — is ignored.
+        if name.file_name() == Some(name.as_os_str())
+            && let Err(e) = fs::write(
+                payload.join(&name),
+                b"swapped between authorization and deletion",
+            )
+        {
+            return Err(Error::io(
+                format!("the test hook could not rewrite {}", name.display()),
+                e,
+            ));
+        }
     }
 
     // R7: re-verify IMMEDIATELY before destroying. The authorization proved

@@ -1,9 +1,9 @@
 # Progress
 
-**Current version:** 0.2.1 (2026-08-15) · **Status:** committed on `main`,
-**untagged** — three rounds now: v0.2.0 was reviewed FIX ROUND, its fix set was
-verified ANOTHER ROUND, and this is the convergence round. Tagging follows the
-next verify pass.
+**Current version:** 0.2.1 (2026-08-15) · **Status:** **released and tagged
+`v0.2.1`.** Four rounds, each gated by two independent instruments — one
+reading, one executing. The last round closed a blocker both found, and two
+claims that were in the documents but not in the bytes.
 
 ## Where it stands
 
@@ -48,9 +48,18 @@ only a multi-process test could reach.
 
 ## Verification
 
-Gates run on 0.2.1 round 3, all clean: `cargo fmt --check`, `cargo clippy
---all-targets -- -D warnings`, `cargo test` (**187 tests**, 15 binaries),
-`cargo audit` (60 crates).
+Gates run on 0.2.1 at release, all clean: `cargo fmt --check`, `cargo clippy
+--all-targets -- -D warnings`, `cargo test` (**191 tests**, 15 binaries),
+`cargo audit` (60 crates). Round-3 and ledger suites repeated 10× each.
+
+**Round 4 (release) closed the last blocker both instruments found** — a test
+hook that shipped as an unconditional arbitrary-path truncating write, measured
+destroying an unrelated file while the command exited 0 — plus two claims that
+lived in the documents and not in the bytes: the per-directory `EXDEV` fsync
+(added in round 2, silently removed by round 2's own rewrite, documented by
+both rounds) and the `renameat`-relative destructive step in the threat model.
+The first is now implemented; the second is now described as the deferral it
+actually is.
 
 **Round 3 adopted a law worth keeping: every fix ships with a test proven RED
 against the pre-fix code.** It exists because two of round 2's defects were
@@ -109,13 +118,19 @@ next version, for Michel to pick from.
    scrape.
 8. **A `restore --dry-run`** that verifies the payload and reports what would
    happen without moving anything.
-9. **L6 (deferred, tracked):** `movefs::copy_tree` and `hash::disk_size` are
+9. **The Q4 dirfd upgrade (deferred, tracked, documented at its three sites):**
+   take the destructive steps `renameat`/`unlinkat`-relative to a held parent
+   descriptor. Closes the residual path-relookup half of the POSIX window;
+   needs a fd-relative reimplementation of recursive removal. Fable endorsed
+   the deferral with evidence; the remaining window is adversary-only.
+10. **L6 (deferred, tracked):** `movefs::copy_tree` and `hash::disk_size` are
    still recursive where `hash::walk` was deliberately made iterative. A
    consistency defect against the codebase's own stated reasoning; it needs a
    pathological depth to bite, and `disk_size` runs in `status`/`list`.
 
 ## History
 
+- **2026-08-15** — v0.2.1 released: four rounds, eight instrument passes.
 - **2026-08-15** — v0.2.0: warn, config, the derived ledger, `reindex`, and the
   two debts from v0.1.0's close-out paid. Untagged pending external review.
 - **2026-08-15** — repository born; v0.1.0 designed, implemented, tested,

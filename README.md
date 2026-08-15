@@ -237,7 +237,7 @@ error to route around.
 | `QSHELF_IDENTITY` | Who is acting, recorded in manifests and the ledger. Defaults to `user@host`; `--by` overrides. |
 | `QSHELF_DENY_PREFIXES` | Colon-separated extra prefixes to refuse. **Additive only** — it can never switch a built-in law off. |
 | `QSHELF_FORCE_EXDEV` | Set to `1` to force the cross-filesystem copy path. Test and diagnostic hook; it can only make the tool more careful. |
-| `QSHELF_TEST_SWAP_BEFORE_DELETE` | Test hook: rewrite a payload between its deletion authorization and the deletion, to exercise the re-check. It can only make the tool refuse more. |
+| `QSHELF_TEST_SWAP_BEFORE_DELETE` | Test hook, **bounded**: a single file *name*, resolved against the payload directory that `close --outcome deleted` is about to destroy. It rewrites that one file so the pre-deletion re-check can be exercised; a value containing a path separator, a `..`, or an absolute path is ignored. The only file it can touch is one already scheduled for destruction, and touching it makes the deletion refuse. |
 | `NO_COLOR` | Standard. Colour is also disabled when stdout is not a TTY, or with `--no-color`. |
 
 ## Where the bytes go

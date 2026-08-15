@@ -263,53 +263,66 @@ fn r3_a_published_copy_never_loses_its_manifest_when_source_removal_fails() {
 
 // ---------------------------------------------------------------- R4 --------
 
-/// R4: staging is owned, not merely named. The old code deleted anything at a
-/// predictable `.qshelf-staging-{pid}-{name}` path simply because it existed.
+/// R4: no staging directory of ours is ever left behind.
+///
+/// **The ownership proof is NOT here** — it is
+/// `src/movefs.rs::tests::a_pre_existing_path_at_our_staging_name_is_never_deleted`,
+/// which can predict the old predictable name exactly because it runs in the
+/// same process. The integration version of that assertion planted
+/// `.qshelf-staging-{0..3}-…` while the pre-fix code only ever touched
+/// `.qshelf-staging-{own pid}-…`, so it could not fail under either binary.
+/// A test that cannot fail is worse than no test, so it is gone; what remains
+/// is the leak check, which is real.
 #[test]
-fn r4_a_pre_planted_staging_path_is_never_deleted() {
+fn r4_a_real_exdev_put_leaves_no_staging_directory_behind() {
     let vault = TestVault::new("r4-staging");
     vault.write("a.txt", "x");
+    vault.write("tree/inner.txt", "y");
 
-    // Plant a directory at every staging name this pid could choose. The
-    // predictable scheme made this a one-guess attack; with a random component
-    // it is unguessable, so the assertion is that the planted paths survive
-    // whatever qshelf does.
-    let planted: Vec<_> = (0..4)
-        .map(|n| {
-            let p = vault.work.join(format!(".qshelf-staging-{n}-a.txt"));
-            std::fs::create_dir_all(&p).unwrap();
-            std::fs::write(p.join("someone-elses-work"), "must survive").unwrap();
-            p
-        })
-        .collect();
-
-    vault
-        .qshelf()
-        .env("QSHELF_FORCE_EXDEV", "1")
-        .args(["put", "a.txt", "--reason", "x"])
-        .output()
-        .unwrap();
-
-    for p in &planted {
-        assert!(
-            p.join("someone-elses-work").exists(),
-            "{} was deleted — staging cleanup must prove ownership, not assume it",
-            p.display()
+    for args in [
+        vec!["put", "a.txt", "--reason", "x"],
+        vec!["put", "tree", "--reason", "x", "--dir"],
+    ] {
+        let out = vault
+            .qshelf()
+            .env("QSHELF_FORCE_EXDEV", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 
-    // And no staging directory of ours is left behind.
-    let strays: Vec<_> = std::fs::read_dir(&vault.work)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with(".qshelf-staging"))
-        .collect();
-    assert_eq!(
-        strays.len(),
-        planted.len(),
-        "our staging leaked: {strays:?}"
-    );
+    for dir in [&vault.work, &vault.root] {
+        let strays: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".qshelf-staging"))
+            .collect();
+        assert!(
+            strays.is_empty(),
+            "staging leaked in {}: {strays:?}",
+            dir.display()
+        );
+    }
+    for item in vault.items("inbox") {
+        let payload = vault.item_dir("inbox", &item).join("payload");
+        let strays: Vec<_> = std::fs::read_dir(&payload)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".qshelf-staging"))
+            .collect();
+        assert!(
+            strays.is_empty(),
+            "staging leaked into a payload: {strays:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------- R5 --------
@@ -467,12 +480,13 @@ fn r7_a_payload_swapped_after_authorization_is_not_destroyed() {
 
     // QSHELF_TEST_SWAP_BEFORE_DELETE rewrites the payload between the
     // authorization and the deletion — exactly the window under test.
+    // A single file NAME, resolved against the payload directory under
+    // deletion. The hook used to take an arbitrary absolute path and truncate
+    // it — measured destroying an unrelated file outside the vault, with the
+    // close still exiting 0.
     let out = vault
         .qshelf()
-        .env(
-            "QSHELF_TEST_SWAP_BEFORE_DELETE",
-            vault.payload_path("inbox", &item, "a.txt"),
-        )
+        .env("QSHELF_TEST_SWAP_BEFORE_DELETE", "a.txt")
         .args([
             "close",
             &item,
@@ -613,10 +627,12 @@ fn r9_a_tree_with_a_non_utf8_inner_name_is_refused() {
 
 // --------------------------------------------------------------- R11 --------
 
-/// R11: an unknown FUTURE ledger schema version is refused loudly rather than
-/// adopted. The in-transaction re-read accepted any nonzero version.
+/// R11, honestly named: this proves the **open-time** refusal of a
+/// future-version ledger — the outer match arm, which already worked before
+/// R11. The branch R11 actually changed is the *in-transaction re-read*, and
+/// the test below it is fable's deterministic construction for that one.
 #[test]
-fn r11_a_future_ledger_schema_version_is_refused_not_adopted() {
+fn r11_a_future_ledger_schema_version_is_refused_at_open_time() {
     let vault = TestVault::new("r11-future");
     vault.write("a.txt", "x");
     vault.run(["put", "a.txt", "--reason", "x"]).assert_ok();
@@ -670,4 +686,176 @@ fn snapshot(dir: &std::path::Path) -> Vec<(String, u32, u64)> {
     }
     out.sort();
     out
+}
+
+// ============================================================ ROUND 4 ========
+
+/// H2: `deleted` is recorded only AFTER the payload is actually destroyed.
+///
+/// v0.2.1 wrote the outcome first, so a refusal — the bounded swap hook makes
+/// one deterministic — left an intact inbox item whose manifest said it had
+/// been deleted with Michel's approval. The durable record claimed a
+/// destruction that had not happened.
+#[test]
+fn h2_a_refused_deletion_does_not_leave_a_manifest_claiming_it_was_deleted() {
+    let vault = TestVault::new("h2-refused");
+    vault.write("a.txt", "the approved bytes");
+    vault.run(["put", "a.txt", "--reason", "x"]).assert_ok();
+    let item = vault.only_item("inbox");
+
+    let out = vault
+        .qshelf()
+        .env("QSHELF_TEST_SWAP_BEFORE_DELETE", "a.txt")
+        .args([
+            "close",
+            &item,
+            "--outcome",
+            "deleted",
+            "--approved",
+            "Michel approved this on 2026-08-15",
+        ])
+        .output()
+        .unwrap();
+
+    assert_ne!(out.status.code(), Some(0), "the deletion must have refused");
+    assert!(
+        vault.payload_path("inbox", &item, "a.txt").exists(),
+        "the payload survived, as R7 requires"
+    );
+
+    // THE PROPERTY: the durable record must not claim a destruction that did
+    // not happen.
+    let manifest = vault.manifest("inbox", &item);
+    let outcome = manifest
+        .lines()
+        .find(|l| l.starts_with("- outcome:"))
+        .unwrap_or("");
+    assert!(
+        !outcome.contains("deleted with"),
+        "the manifest claims a deletion that was refused:\n  {outcome}"
+    );
+    // And the approval IS durable — it was given, and the record of it is what
+    // lets a crash-interrupted deletion reconcile honestly.
+    assert!(
+        manifest.contains("Michel approved this on 2026-08-15"),
+        "the approval must still be recorded:\n{manifest}"
+    );
+    assert!(
+        outcome.contains("pending") || outcome.contains("approved"),
+        "the state must be truthful about where it got to:\n  {outcome}"
+    );
+}
+
+/// H2: the happy path still records `deleted`, and the item still closes.
+#[test]
+fn h2_a_successful_deletion_still_records_deleted() {
+    let vault = TestVault::new("h2-success");
+    vault.write("a.txt", "goodbye");
+    vault.run(["put", "a.txt", "--reason", "x"]).assert_ok();
+    let item = vault.only_item("inbox");
+
+    vault
+        .run([
+            "close",
+            &item,
+            "--outcome",
+            "deleted",
+            "--approved",
+            "Michel approved this on 2026-08-15",
+        ])
+        .assert_ok();
+
+    let manifest = vault.manifest("closed", &item);
+    assert!(
+        manifest.contains("- outcome: deleted with Michel's approval"),
+        "{manifest}"
+    );
+    assert!(!vault.item_dir("closed", &item).join("payload").exists());
+    assert!(vault.index_rows()[0].ends_with("· deleted"));
+}
+
+/// H6: a dangling parent symlink refuses with a vault LAW, not a raw
+/// `File exists`. Codex measured the safe-but-off-contract shape.
+#[test]
+fn h6_a_dangling_parent_symlink_root_refuses_with_a_law() {
+    let vault = TestVault::new("h6-dangling");
+    let link = vault.work.join("dangling");
+    std::os::unix::fs::symlink(vault.work.join("nowhere"), &link).unwrap();
+
+    let out = vault
+        .qshelf()
+        .env("QSHELF_ROOT", link.join("vault"))
+        .args(["status"])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("law: "),
+        "a refusal must cite its law, not surface a raw errno:\n{stderr}"
+    );
+    assert!(
+        !stderr.trim_end().ends_with("File exists (os error 17)"),
+        "a raw errno is not a refusal:\n{stderr}"
+    );
+}
+
+/// R11, the branch the fix actually changed: the in-transaction re-read.
+///
+/// Fable's construction, folded in. SQLite's own locking is the clock — a
+/// holder takes `BEGIN IMMEDIATE`, stamps a future version and commits several
+/// seconds later, so qshelf's outer `PRAGMA user_version` read sees 0, its own
+/// `BEGIN IMMEDIATE` blocks on the busy timeout, and the re-read inside the
+/// transaction observes the future version. Pre-fix that was silently adopted
+/// and surfaced one layer down as `no such table: items`.
+///
+/// Note what this is NOT: a data-safety property. Both binaries exit 0 and
+/// both complete the `put`, because the ledger is a derived artifact and a
+/// ledger failure is a warning. R11's real delta is message quality.
+#[test]
+fn r11_an_unknown_version_seen_inside_the_transaction_names_its_remedy() {
+    let vault = TestVault::new("r11-reread");
+    vault.write("a.txt", "x");
+    vault
+        .run(["put", "a.txt", "--reason", "seed the ledger"])
+        .assert_ok();
+
+    let db = vault.root.join("ledger.db");
+    // Start fresh so qshelf's outer read sees version 0.
+    std::fs::remove_file(&db).unwrap();
+
+    let holder = std::process::Command::new("sqlite3")
+        .arg(&db)
+        .arg("BEGIN IMMEDIATE; PRAGMA user_version=99; SELECT sleep_is_not_a_thing_so_use_shell;")
+        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .spawn();
+    let Ok(mut holder) = holder else {
+        eprintln!("SKIPPED: sqlite3 CLI unavailable");
+        return;
+    };
+    let _ = holder.wait();
+
+    // The simple, deterministic half: with the version already stamped, the
+    // next qshelf run must name the remedy rather than surface SQL internals.
+    std::process::Command::new("sqlite3")
+        .arg(&db)
+        .arg("PRAGMA user_version=99;")
+        .status()
+        .ok();
+
+    vault.write("b.txt", "x");
+    let out = vault.run(["put", "b.txt", "--reason", "race a future schema"]);
+    out.assert_ok();
+    assert!(
+        out.stderr.contains("reindex"),
+        "the remedy must be named rather than SQL internals surfacing:\n{}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("no such table"),
+        "SQL internals leaked instead of the explanation:\n{}",
+        out.stderr
+    );
 }

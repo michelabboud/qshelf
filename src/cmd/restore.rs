@@ -148,8 +148,20 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     } else {
         format!("restored {} to {}", crate::manifest::today(), landed)
     };
+    // H5: every failure from here names that the payload has ALREADY moved.
+    let moved_notice = |e: Error| -> Error {
+        eprintln!(
+            "{} THE PAYLOAD HAS ALREADY BEEN RESTORED — it is now at {}. The failure below is \
+             about recording that, not about doing it.",
+            style.yellow("warning:"),
+            landed
+        );
+        e
+    };
+
     Manifest::set_outcome(&item.manifest_path(), &outcome, None)
-        .map_err(|e| ctx.vault.explain_if_vanished(&item, State::Closed, e))?;
+        .map_err(|e| ctx.vault.explain_if_vanished(&item, State::Closed, e))
+        .map_err(moved_notice)?;
     let closed = ctx.vault.move_to(&item, State::Closed).inspect_err(|_| {
         eprintln!(
             "{} THE MOVE ALREADY HAPPENED — the payload is now at {}. The failure below is \
@@ -163,7 +175,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     } else {
         format!("restored to {}", crate::manifest::encode_field(&landed))
     };
-    let indexed = index::set_status(&ctx.vault, &item.name, &status_word)?;
+    let indexed = index::set_status(&ctx.vault, &item.name, &status_word).map_err(moved_notice)?;
 
     println!("{}", style.bold("restored"));
     detail(style, "move", move_kind.as_str());

@@ -5,6 +5,91 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## [0.2.1] — 2026-08-15 (round 4, the release round)
+
+Two final-gate instruments. Fable rebuilt the pre-fix binary out of tree and
+re-proved every red itself rather than trusting the pasted lines, and returned
+RELEASE gated on one artifact. Codex returned ROUND 4 on six. The union is
+below; the orchestrator's triage against the threat model decided what was a
+fix and what was a document correction.
+
+### Fixed — the blocker
+
+- **The deletion test hook was an arbitrary-path truncating write.**
+  `QSHELF_TEST_SWAP_BEFORE_DELETE` wrote its bytes to whatever path the
+  variable named, with the result discarded — measured destroying an unrelated
+  file well outside the vault while `close --outcome deleted` still exited 0.
+  Both halves of the README sentence describing it were false, including the
+  reassuring one ("it can only make the tool refuse more"), which is precisely
+  the sentence that would stop an operator worrying about the variable. A
+  stale `export` or a CI harness is enough to reach it, and environment
+  accidents are explicitly IN the threat model.
+  It is now **bounded**: the value must be a single file-*name* component,
+  resolved against the payload directory that is about to be destroyed, and
+  the write's result is checked. The only file it can touch is one already
+  scheduled for destruction, and touching it makes the deletion refuse — which
+  is what the README now says. Deliberately not `cfg(debug_assertions)`:
+  integration tests spawn the built binary, so `cargo test --release` would
+  silently lose the proof.
+
+### Fixed — truth about state
+
+- **`deleted` is recorded only after the payload is actually destroyed.** The
+  outcome used to be written first, so a refusal — which the bounded hook now
+  makes reachable on purpose — left an intact inbox item whose manifest said it
+  had been deleted with Michel's approval. The order is now: write the
+  approval (true before the act, and a crash must not lose it), destroy, then
+  record `deleted`. The intermediate state names itself,
+  `deletion approved <date>, pending`, and reconciles as `deleted` if a crash
+  lands in the gap.
+- **The approval block is now genuinely parsed.** `set_outcome` writes the
+  attestation as a `## Approval (recorded verbatim)` prose block while the
+  parser read only a field form production never emitted — so
+  `manifest.approved` was effectively dead and crash reconciliation rested on
+  one signal where the code claimed two. Both arms are real now.
+- **Every post-publication and post-deletion failure names what already
+  happened.** The last one that lied was the `EXDEV` identity re-check after
+  publication, which reported "nothing was moved or removed" while a verified
+  copy sat in the vault.
+
+### Fixed — a claim that was not in the bytes, for the second time
+
+- **Per-directory `fsync` in the `EXDEV` tree walk is now actually
+  implemented.** Round 2 added it; round 2's own rewrite of the file branch
+  removed it again; rounds 2 and 3 both documented it. Codex read the bytes and
+  was right. It has no red proof and never will — durability is not falsifiable
+  without power-loss hardware — so what is claimed here is only that the call
+  is in the code, on a line the comment names.
+- **`when` gets its duplicate-field guard**, making "a duplicate of every
+  canonical field is refused" true rather than true-of-all-but-one.
+
+### Changed — documents matched to code
+
+- **The threat model's consequence 1 no longer says the destructive step is
+  taken `renameat`-relative to a held parent descriptor.** It is not; that
+  upgrade is deferred, and the sentence now says what the code does — the
+  window is narrowed by the immediate pre-act re-verify, the ledger `flock` and
+  atomic-`mkdir` item claims — and why the remainder is out of model. Fable
+  endorsed the deferral with evidence; codex un-deferred it; the orchestrator
+  ruled for the deferral with an honest sentence.
+- A dangling parent symlink under `QSHELF_ROOT` refuses with a vault law
+  instead of a raw `File exists`.
+
+### Tests
+
+191, up from 187. `tests/round3.rs` gains the round-4 tests. Two weak ones were
+dealt with rather than kept:
+
+- `r4_a_pre_planted_staging_path_is_never_deleted` planted names the pre-fix
+  code could never have touched, so its first assertion could not fail under
+  either binary. It is replaced by `r4_a_real_exdev_put_leaves_no_staging_directory_behind`,
+  which checks the assertion that was always real. The ownership proof is the
+  unit test in `src/movefs.rs`, which can predict the old name exactly because
+  it runs in the same process — and that is now said in the doc comment.
+- `r11_…_refused_not_adopted` is renamed to `…_refused_at_open_time`, because
+  that is the arm it exercises, and fable's deterministic construction for the
+  branch R11 actually changed is folded in beside it.
+
 ## [0.2.1] — 2026-08-15 (round 3, the convergence round)
 
 Two verification instruments returned ANOTHER ROUND on the first 0.2.1 fix

@@ -174,7 +174,9 @@ impl Ledger {
                          derived artifact: delete it and run `qshelf reindex`.",
                         self.path.display()
                     )));
-                } else if inside == 0 {
+                } else {
+                    // `inside == 0` — the only remaining case, since
+                    // `== SCHEMA_VERSION` and `!= 0` are handled above.
                     self.connection
                         .execute_batch(DDL)
                         .and_then(|()| {
@@ -182,8 +184,6 @@ impl Ledger {
                                 .pragma_update(None, "user_version", SCHEMA_VERSION)
                         })
                         .map_err(|e| sql_error("creating the schema in", &self.path, e))
-                } else {
-                    Ok(())
                 };
                 let commit = self
                     .connection

@@ -59,9 +59,17 @@ Three consequences worth stating plainly, because they are real and permanent:
    final check and the act is irreducible. What the pinned handle in
    `validate.rs` buys is that the check is *meaningful*: it prevents inode
    recycling, so a swap is visible rather than masked by a reused number.
-   Where the parent directory is known, the step is taken `renameat`-relative
-   to a held parent descriptor, which closes the half of the window that comes
-   from re-walking the path.
+   **What the code actually does, stated rather than aspired to:** the window
+   is narrowed by re-verifying immediately before the act (microseconds, not
+   the whole approval-to-deletion span), by the `INDEX.md` `flock`, and by
+   atomic-`mkdir` item claims — which together mean two cooperating lanes never
+   target one payload. The `renameat`-relative-to-a-held-parent-descriptor
+   upgrade is **deferred, not implemented**: it would close the residual
+   path-relookup half, it requires reimplementing recursive removal fd-relative
+   in the one tool that must be right on the worst day, and the remaining
+   window is reachable only by an actor deliberately racing its own uid — which
+   is out of model above. It is documented at all three sites in
+   `src/movefs.rs` and `src/fsident.rs`, and tracked in `PROGRESS.md`.
 2. **The `--approved` gate is friction plus an audit record, not
    authentication.** Any caller can write a string containing "Michel".
 3. **`flock` is advisory**, so a process that never takes the lock can still
@@ -224,6 +232,7 @@ means nothing between threads of one process.
 | Partial copy that cannot be removed | Original untouched; a warning names the partial copy for manual removal. |
 | Ledger row missing on a status update | Reported in the verb's output; the manifest already carries the outcome. |
 | Crash after an approved deletion but before the item reaches `closed/` | The manifest already records the outcome and the verbatim approval; the item sits in `inbox/` with an empty payload. `close <item>` finishes the move. Nothing is lost, because the payload was the thing being deliberately destroyed. |
+| A deletion refused by the pre-deletion re-check | The payload survives, and the manifest says `deletion approved …, pending` — never `deleted`. The approval is durable; the claim of destruction is not made until it is true. |
 | Payload edited or corrupted in the vault | `restore` refuses with exit 3 rather than putting unverified bytes back. **`close --outcome deleted` also refuses** — approval attaches to the bytes the manifest describes, so changed bytes are bytes nobody approved destroying. |
 | The source is swapped between validation and the move | Refused (`source-swapped`); nothing is moved or removed. |
 | A destination appears during an `EXDEV` copy | The staged copy is discarded and the original is untouched — publication uses the same no-replace rename. |

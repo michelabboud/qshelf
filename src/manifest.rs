@@ -146,8 +146,9 @@ impl Manifest {
             entries: Vec::new(),
         };
 
-        // R5: a duplicate of ANY canonical field is refused, not just
-        // `original path`. First-wins is how the identity injection landed,
+        // R5: a duplicate of EVERY canonical field is refused, not just
+        // `original path` — `when` was the one that slipped through the round-3
+        // pass and made the claim false for exactly one field. First-wins is how the identity injection landed,
         // and the reason it landed on that field was that it was the only one
         // guarded — not that it was the only one reachable.
         let mut seen: std::collections::BTreeSet<&'static str> = std::collections::BTreeSet::new();
@@ -157,10 +158,15 @@ impl Manifest {
                 *duplicate = Some(name);
             }
         };
+        let mut in_approval_block = false;
         for line in text.lines() {
             let line = line.trim();
+            if line.starts_with("## ") {
+                in_approval_block = line.starts_with("## Approval");
+            }
             if let Some(rest) = field(line, "when") {
-                manifest.when = rest.into();
+                once("when", &mut duplicate);
+                manifest.when = decode_field(rest);
             } else if let Some(rest) = field(line, "by") {
                 once("by", &mut duplicate);
                 manifest.by = decode_field(rest);
@@ -194,7 +200,16 @@ impl Manifest {
             } else if let Some(rest) = field(line, "note") {
                 manifest.notes.push(rest.into());
             } else if let Some(rest) = field(line, "approved (verbatim)") {
-                manifest.approved = Some(rest.into());
+                manifest.approved = Some(decode_field(rest));
+            } else if let Some(rest) = line.strip_prefix("> ") {
+                // The `## Approval (recorded verbatim)` block, which is what
+                // `set_outcome` actually writes. Round 3 parsed only the field
+                // form that production never emits, so `manifest.approved` was
+                // effectively dead and reconciliation rested on one signal
+                // instead of two. Now both arms are real.
+                if in_approval_block {
+                    manifest.approved = Some(decode_field(rest));
+                }
             } else if line.starts_with('|')
                 && let Some(entry) = parse_entry_row(line)
             {

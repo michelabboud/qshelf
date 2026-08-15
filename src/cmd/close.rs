@@ -155,15 +155,29 @@ pub fn close(ctx: &Ctx, args: CloseArgs) -> Result<()> {
     detail(style, "verified", &verification);
     detail(style, "approved", approval);
 
-    // ---- Phase 2: the record, THEN the deletion --------------------------
-    // The outcome and the verbatim approval are written first. An approval is
-    // a statement of authorisation and is true before the act; if the process
-    // dies between the two steps, the worst case is a manifest describing a
-    // deletion that has not happened yet, which `close` can finish. Deleting
-    // first risks the opposite — bytes destroyed with no record of who
-    // authorised it — and that record is the entire point of QUARANTINE.md §5.
-    let outcome = format!("deleted with Michel's approval {}", manifest::today());
-    Manifest::set_outcome(&item.manifest_path(), &outcome, Some(approval))
+    // ---- Phase 2: the approval, THEN the deletion, THEN the outcome ------
+    //
+    // Three steps, in this order, because two different failures have to stay
+    // truthful at once:
+    //
+    // 1. The APPROVAL is written first. It is a statement of authorisation and
+    //    is true before the act; a crash between it and the deletion must not
+    //    lose the record of who authorised what (round 2's Q2).
+    // 2. The payload is destroyed.
+    // 3. Only THEN is the outcome recorded as `deleted`. v0.2.1 wrote that in
+    //    step 1, so a refusal — the pre-deletion re-check makes one reachable —
+    //    left an intact inbox item whose manifest said it had been deleted with
+    //    Michel's approval. A durable record must not claim a destruction that
+    //    did not happen.
+    //
+    // The intermediate state names itself: `deletion approved <date>, pending`.
+    // A crash there leaves an empty payload plus an approval, which is exactly
+    // what `close_restored` reconciles as `deleted (reconciled …)`.
+    let pending = format!(
+        "deletion approved {}, pending — the payload was still present when this was written",
+        manifest::today()
+    );
+    Manifest::set_outcome(&item.manifest_path(), &pending, Some(approval))
         .map_err(|e| ctx.vault.explain_if_vanished(&item, State::Closed, e))?;
     Manifest::append_note(&item.manifest_path(), &verification)
         .map_err(|e| ctx.vault.explain_if_vanished(&item, State::Closed, e))?;
@@ -172,9 +186,33 @@ pub fn close(ctx: &Ctx, args: CloseArgs) -> Result<()> {
     // nothing else. MANIFEST.md is untouched and survives in closed/ forever.
     crate::movefs::delete_payload(deletion)?;
 
+    let outcome = format!("deleted with Michel's approval {}", manifest::today());
+    Manifest::set_outcome(&item.manifest_path(), &outcome, None).inspect_err(|_| {
+        eprintln!(
+            "{} THE PAYLOAD IS ALREADY DELETED — the failure below is about recording that, \
+             not about doing it. The manifest still carries the approval, and `qshelf close {}` \
+             reconciles the item.",
+            style.yellow("warning:"),
+            item.name
+        );
+    })?;
+
     // ---- Phase 3: the state change ---------------------------------------
-    let closed = ctx.vault.move_to(&item, State::Closed)?;
-    let indexed = index::set_status(&ctx.vault, &item.name, "deleted")?;
+    // H5: the payload is GONE from here; a failure is about recording that.
+    let deleted_notice = |e: Error| -> Error {
+        eprintln!(
+            "{} THE PAYLOAD IS ALREADY DELETED — the failure below is about recording it. The \
+             manifest carries the approval and the outcome; `qshelf close {}` finishes the move.",
+            style.yellow("warning:"),
+            item.name
+        );
+        e
+    };
+    let closed = ctx
+        .vault
+        .move_to(&item, State::Closed)
+        .map_err(deleted_notice)?;
+    let indexed = index::set_status(&ctx.vault, &item.name, "deleted").map_err(deleted_notice)?;
 
     println!("{}", style.bold("deleted"));
     detail(style, "payload", "removed");

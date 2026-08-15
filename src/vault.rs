@@ -201,6 +201,22 @@ impl Vault {
                 .with_detail(format!("it is inside the repository at {}", repo.display())));
         }
 
+        // A dangling parent symlink reaches `create_dir_all` and surfaces a raw
+        // `File exists (os error 17)`. Safe, but off-contract: this codebase's
+        // rule is that a refusal cites the law it enforces.
+        if let Some(parent) = canonical.parent()
+            && std::fs::symlink_metadata(parent).is_ok()
+            && !parent.exists()
+        {
+            return Err(
+                Error::refused(laws::VAULT_ROOT_UNSAFE, &self.root).with_detail(format!(
+                    "its parent {} is a symlink pointing at nothing — qshelf will not create a \
+                     vault through a broken link",
+                    parent.display()
+                )),
+            );
+        }
+
         let entries = match fs::read_dir(&self.root) {
             // Absent: we are about to create it, which is fine.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
