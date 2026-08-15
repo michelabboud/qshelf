@@ -238,8 +238,11 @@ deliberately kept, still fully recoverable. `closed/` holds manifests, not
 goods — the payload is gone either because it was restored or because it
 was deleted with approval, and the manifest's `outcome` line says which.
 `db/` is the same lifecycle for database dumps and copies (see
-`QUARANTINE.md` §3); `qshelf` never moves a live database, only a file that
-is already a dump or backup.
+`QUARANTINE.md` §3). No `qshelf` verb writes into `db/` — it is listed,
+counted, and searched, but items only arrive there by hand. The tool has no
+database awareness whatsoever: point `put` at a `.sqlite` file and it will
+move that file like any other, with no idea whether a service has it open.
+Deciding that is your job, and §3 is where the procedure for it lives.
 
 ## Exit codes
 
