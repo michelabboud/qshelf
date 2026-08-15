@@ -1,0 +1,20 @@
+# Architecture decision records
+
+Every decision here passed at least one of the tests in global Rule 10: two or
+more viable options with real trade-offs, expensive to reverse, a new
+contributor would ask "why is it done this way?", or it rejects the obvious
+choice. Decisions with one reasonable answer are not recorded.
+
+ADRs are **never edited or deleted** — a decision that changes is superseded by
+a new one, and the old record stays as history.
+
+| # | Title | Status | Date |
+|---|---|---|---|
+| [0001](0001-vault-layout-as-lifecycle.md) | The vault layout IS the lifecycle, and v1 handles files only | Accepted | 2026-08-15 |
+| [0002](0002-validation-before-mutation-is-a-type.md) | Validation-before-mutation is enforced by the type system | Accepted | 2026-08-15 |
+| [0003](0003-two-dependencies-and-hand-rolled-utc.md) | Two dependencies, and a hand-rolled UTC formatter | Accepted | 2026-08-15 |
+
+## Format
+
+Numbered `NNNN-slug.md`, with Context / Decision / Alternatives rejected (and
+why) / Consequences / Status. Written at decision time, not at close-out.

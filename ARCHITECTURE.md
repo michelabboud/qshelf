@@ -1,0 +1,141 @@
+# Architecture
+
+`qshelf` is a small, single-process, stateless CLI. It has no daemon, no
+database, no network access, and no configuration file. Everything it knows is
+either on the command line, in the environment, or in the vault directory it is
+looking at.
+
+This document describes the shape and, more importantly, the invariants. For
+the reasoning behind the shape, read the ADRs in [docs/adr/](docs/adr/).
+
+## The one-paragraph version
+
+A verb resolves its inputs, runs a **read-only validation phase** whose result
+is a value, performs **one mutating operation** using that value, and then
+**records** what happened. Validation cannot mutate and mutation cannot skip
+validation, because the mover needs data only a completed validation produces.
+That is global Rule 32 expressed as a type dependency rather than as a habit.
+
+## Module map
+
+```
+src/
+├── main.rs        CLI surface (clap), dispatch, exit codes. No decisions.
+├── lib.rs         module tree and the crate-level invariant
+├── laws.rs        the rules, as data — every refusal cites exactly one
+├── error.rs       Error enum, Display, exit codes (2 refusal, 3 integrity)
+├── vault.rs       root resolution, layout assertion, states, item naming
+├── validate.rs    PHASE 1 — read-only inspection, and every refusal
+├── movefs.rs      PHASE 2 — rename(2), and the EXDEV copy-verify fallback
+├── manifest.rs    MANIFEST.md, in QUARANTINE.md's own field order
+├── index.rs       INDEX.md, under an advisory flock
+├── hash.rs        SHA-256 and deterministic payload description
+├── timefmt.rs     UTC formatting, no calendar crate (ADR 0003)
+├── style.rs       colour policy and the status banner
+└── cmd/           the verbs: put, list, restore, hold/close, status
+```
+
+Dependency direction is strictly downward: `cmd/` uses the mechanics, the
+mechanics use `hash`/`timefmt`/`error`/`laws`, and nothing below `cmd/` prints
+anything except two warnings that an operator must not miss.
+
+## The three phases, per verb
+
+| verb | phase 1 (read-only) | phase 2 (the sole mutation) | phase 3 (record) |
+|---|---|---|---|
+| `put` | stat, hash, `git check-ignore`, every location law | `rename(2)`, or copy-verify-remove on `EXDEV` | manifest, ledger append |
+| `restore` | load manifest, re-hash payload, verify, check destination | `rename(2)` back | outcome, item → `closed/`, ledger status |
+| `hold` | state check | item dir → `held/` | outcome, ledger status |
+| `close --outcome deleted` | manifest readable, payload present, approval names Michel | `remove_dir_all(payload/)` | outcome + verbatim approval, item → `closed/`, ledger status |
+| `list`, `status`, `laws` | everything | — | — |
+
+Creating the item directory happens *before* phase 2 and is not part of it:
+`mkdir` destroys nothing, and its atomicity is what makes concurrent sequence
+allocation safe.
+
+## Invariants
+
+1. **No mutation before an evaluated validation.** Enforced structurally:
+   `validate_put` takes no write handle and returns a `Validation`;
+   `movefs::move_path` requires the entry list only a `Validation` carries.
+   ([ADR 0002](docs/adr/0002-validation-before-mutation-is-a-type.md))
+2. **The destructive step is alone.** Each phase-2 cell above is one call.
+3. **Move, never copy-then-delete.** The `EXDEV` fallback is the sole
+   exception, and it removes the original only after the copy has been
+   re-hashed and matched. Failure leaves "nothing happened", never "half".
+4. **Nothing is ever overwritten.** `move_path` refuses an occupied
+   destination; `restore` refuses when something now sits where the original
+   was; `ensure_layout` never rewrites an existing `README.md` or `INDEX.md`.
+5. **Contents are never printed.** Name, path, size, hash — everywhere,
+   including manifests (Rule 29). The vault is `0700`; a looser one is
+   tightened, with a warning.
+6. **The directory is the state.** No cached or duplicated item state exists.
+   ([ADR 0001](docs/adr/0001-vault-layout-as-lifecycle.md))
+7. **The manifest is the truth; the ledger is the map.** A ledger row that does
+   not match is a cosmetic defect, reported and not fatal. A manifest that
+   cannot be read blocks deletion and is shown loudly by `list`.
+8. **Refusals cite their law and mutate nothing.** One line, one law id, one
+   source reference, exit 2.
+
+## Concurrency model
+
+Several lanes work on this machine at once, so two `qshelf` processes racing is
+the expected case rather than the exotic one.
+
+- **The ledger** is guarded by an exclusive advisory lock
+  (`std::fs::File::lock`, i.e. `flock`) taken on a dedicated `.index.lock`
+  file — *not* on `INDEX.md` itself, because a status update rewrites the
+  ledger through a temp file and a `rename`, which swaps the inode a competitor
+  would be holding. The lock is released on drop, including on panic and
+  process death, so a crashed lane cannot wedge the vault.
+- **Item names** are claimed with `mkdir`. `allocate_item_dir` computes the
+  first free sequence across *all* states, then attempts creation; an
+  `AlreadyExists` means another lane won that number, and the loser takes the
+  next one. No lock is needed because the kernel already serialises `mkdir`.
+- **Nothing else is shared.** Two lanes operating on different items never
+  contend; two lanes operating on the *same* item is an operator error that
+  `rename` makes safe (the second `hold` finds nothing to move and says so).
+
+Both properties are tested with real processes rather than threads
+(`tests/concurrency.rs`), because `flock` is held per open file description and
+means nothing between threads of one process.
+
+## Failure shapes
+
+| when it fails | what is left |
+|---|---|
+| Any refusal | Nothing touched. Exit 2. |
+| Crash between the move and the manifest write | An item directory with a payload and no manifest. `list` shows it loudly; the payload is restorable by hand. |
+| `EXDEV` copy that does not verify | Original untouched, partial copy removed, exit 3. |
+| Partial copy that cannot be removed | Original untouched; a warning names the partial copy for manual removal. |
+| Ledger row missing on a status update | Reported in the verb's output; the manifest already carries the outcome. |
+| Payload edited or corrupted in the vault | `restore` refuses with exit 3 rather than putting unverified bytes back. |
+
+## What it deliberately does not do
+
+- **No database flows.** `QUARANTINE.md` §3 (PostgreSQL renames, `sqlite3
+  .backup`, Redis `COPY`, config-line commenting) stays a hand procedure in
+  v1. `db/` exists in the layout and is listed and counted, but no verb writes
+  there. ([ADR 0001](docs/adr/0001-vault-layout-as-lifecycle.md))
+- **No network, no telemetry, no datastore.** Rule 27, and the vault is private
+  by law.
+- **No `--force`.** A law with an off switch is a suggestion.
+  `QSHELF_DENY_PREFIXES` adds refusals; nothing removes them.
+- **No automatic expiry or cleanup.** Nothing in quarantine ages out. An item
+  nobody can explain gets restored, not deleted.
+- **No multi-path `put`.** One target per invocation, by construction — Rule 32
+  wants an explicit literal target, and a verb that accepts a list is a verb
+  that accepts a glob expansion.
+
+## Testing shape
+
+- **Unit tests** live beside the code they test: calendar vectors, hash vectors,
+  shell quoting, ledger row parsing, the approval predicate, the copy-verify
+  abort.
+- **Integration tests** drive the real binary through a harness
+  (`tests/common/mod.rs`) that owns a uniquely named base directory and never
+  touches anything outside it. Bases live under `/dev/shm`, not `/tmp` — which
+  `qshelf` refuses by law — and that choice also provides a genuine
+  cross-device `EXDEV` test, since `/dev/shm` and the repository are on
+  different filesystems.
+- **Concurrency tests** spawn real processes.
