@@ -65,9 +65,10 @@ Requires Rust **1.89** or newer (`std::fs::File::lock` was stabilised there)
 and a C compiler at build time (the vendored SQLite). Nothing extra is needed
 at runtime.
 
-Three dependencies, each vetted: `clap` and `sha2`
-([report 0001](docs/reports/0001-dependency-vetting.md)), and `rusqlite`
-([report 0004](docs/reports/0004-rusqlite-vetting.md)).
+Four dependencies, each vetted: `clap` and `sha2`
+([report 0001](docs/reports/0001-dependency-vetting.md)), `rusqlite`
+([report 0004](docs/reports/0004-rusqlite-vetting.md)), and `libc` — taken in
+v0.2.1 for `renameat2(RENAME_NOREPLACE)`, and already present transitively.
 
 ## The verbs
 
@@ -105,6 +106,15 @@ at the destination. `qshelf close` refuses to delete without approval.
 
 ## The guarantees
 
+- **Nothing is ever overwritten — by the kernel, not by a check.** Destinations
+  are taken with `renameat2(RENAME_NOREPLACE)`, which makes "is it free?" and
+  the rename one indivisible act. Where a filesystem lacks it, qshelf falls
+  back to an `O_EXCL` claim held open and re-verified, and *says which method
+  it used* rather than claiming a guarantee it did not get.
+- **The file that was validated is the file that moves.** The target is held
+  open from validation, so its inode cannot be recycled, and its identity is
+  re-checked immediately before the move and before any removal. A swapped
+  source is refused (`source-swapped`).
 - **Move, never copy-then-delete.** `rename(2)` is atomic and keeps the
   original bytes, mtime and mode. The single exception is a vault on a
   different filesystem (`EXDEV`), where the copy is flushed, re-hashed and
@@ -127,6 +137,11 @@ at the destination. `qshelf close` refuses to delete without approval.
 - **`QSHELF_ROOT` is not blindly obeyed.** Since the layout assertion tightens
   the root to `0700` on every run, a root that is neither absent, empty, nor
   recognisably a vault is refused rather than adopted.
+
+**A malformed `config.toml` never blocks a verb.** It degrades to stderr-only
+warnings with a loud, line-numbered explanation, and `put`, `restore` and the
+rest carry on (ADR 0006). A notification setting must not be able to stand
+between an operator and their own files.
 
 **What the approval gate is, and is not.** `--approved` is friction plus a
 verbatim audit record — not authentication. An agent writing its own
@@ -211,7 +226,7 @@ error to route around.
 
 | variable | effect |
 |---|---|
-| `QSHELF_ROOT` | Vault root. Defaults to `~/.quarantine`. Absolute paths only, and refused unless absent, empty, or already a vault. Exists for tests and alternative volumes. |
+| `QSHELF_ROOT` | Vault root. Defaults to `~/.quarantine`. Absolute paths only. **Refused** if it is under `/tmp`, inside a git repository, `/`, `$HOME`, or a non-empty directory that is not recognisably a vault (a `.qshelf-vault` sentinel, or a complete pre-0.2.1 layout). Exists for tests and alternative volumes. |
 | `QSHELF_IDENTITY` | Who is acting, recorded in manifests and the ledger. Defaults to `user@host`; `--by` overrides. |
 | `QSHELF_DENY_PREFIXES` | Colon-separated extra prefixes to refuse. **Additive only** — it can never switch a built-in law off. |
 | `QSHELF_FORCE_EXDEV` | Set to `1` to force the cross-filesystem copy path. Test and diagnostic hook; it can only make the tool more careful. |
@@ -223,6 +238,7 @@ error to route around.
 ~/.quarantine/                 0700, outside every repo, never in /tmp
 ├── README.md                  orientation (qshelf writes one only if absent)
 ├── INDEX.md                   the ledger — one row per item, updated under flock
+├── .qshelf-vault              the sentinel that says this IS a vault
 ├── config.toml                the operator's, optional — warning channel only
 ├── ledger.db                  DERIVED index, rebuildable, safe to delete
 ├── inbox/                     ACTIVE quarantine, awaiting review at close-out

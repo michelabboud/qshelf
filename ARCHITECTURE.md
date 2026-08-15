@@ -65,21 +65,36 @@ allocation safe.
 
 ## Invariants
 
-1. **No mutation before an evaluated validation.** Enforced structurally:
-   `validate_put` takes no write handle and returns a `Validation`;
-   `movefs::move_path` requires the entry list only a `Validation` carries.
+1. **No mutation before an evaluated validation.** Enforced structurally, and
+   since v0.2.1 genuinely so: `validate::MoveAuthorization` and
+   `DeletionAuthorization` have private fields, so they cannot be constructed
+   outside that module, and `movefs::move_path` / `movefs::delete_payload`
+   consume them **by value**.
+   **The honest limit:** `put`'s authorisation comes from a `Validation` and is
+   fully type-enforced. `restore`'s comes from `validate::authorize_restore`,
+   which performs the manifest comparison *inside itself* — so the check cannot
+   be skipped by its caller — but cannot prove its entry list came from an
+   inspection. That is weaker, it has exactly one caller, and it is said here
+   rather than rounded up.
    ([ADR 0002](docs/adr/0002-validation-before-mutation-is-a-type.md))
 2. **The destructive step is alone.** Each phase-2 cell above is one call.
 3. **Move, never copy-then-delete.** The `EXDEV` fallback is the sole
    exception, and it removes the original only after the copy has been
    re-hashed and matched. Failure leaves "nothing happened", never "half".
-4. **Nothing is ever overwritten.** `move_path` *claims* its destination
-   atomically — `O_EXCL` for a file, `mkdir` for a directory — rather than
-   checking and hoping, because `rename(2)` silently replaces an existing
-   destination and a preceding `stat` is therefore not a guarantee. `restore`
-   refuses when something now sits where the original was; `ensure_layout`
-   never rewrites an existing `README.md` or `INDEX.md`, and never adopts a
-   root that is not recognisably a vault.
+4. **Nothing is ever overwritten**, and since v0.2.1 the guarantee comes from
+   the kernel: `renameat2(RENAME_NOREPLACE)` performs the free-space check and
+   the rename as one indivisible act. Where a filesystem lacks it the fallback
+   is an `O_EXCL` claim held **open** and re-verified — narrower than a
+   stat-and-hope, not atomic, and reported as such rather than glossed.
+   `restore` refuses when something now sits where the original was;
+   `ensure_layout` never rewrites an existing `README.md` or `INDEX.md`, and
+   adopts a non-empty root only on a versioned sentinel.
+4a. **The validated file is the file that moves.** The target is held open from
+   validation onward, so its inode cannot be recycled, and identity is
+   re-checked immediately before the move and before any `EXDEV` removal. Note
+   the reason for the open handle rather than a remembered dev+inode pair: a
+   delete-then-create in the same directory very often reuses the freed inode,
+   so remembered numbers alone would call an impostor the same file.
 5. **Contents are never printed.** Name, path, size, hash — everywhere,
    including manifests (Rule 29). The vault is `0700`; a looser one is
    tightened, with a warning.
@@ -90,6 +105,9 @@ allocation safe.
    cannot be read blocks deletion and is shown loudly by `list`.
 8. **Refusals cite their law and mutate nothing.** One line, one law id, one
    source reference, exit 2.
+8a. **Optional configuration can never block a core operation.** A malformed
+    `config.toml` degrades to defaults with a loud warning; every verb
+    proceeds. ([ADR 0006](docs/adr/0006-hand-rolled-config-that-degrades.md))
 9. **The derived index is never load-bearing.** Every verb writes `ledger.db`;
    no verb reads it to decide anything. A failed index write cannot fail an
    operation, and `qshelf reindex` reconstructs the whole file from the

@@ -5,6 +5,143 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## [0.2.1] — 2026-08-15
+
+**A fix round.** Two independent reviews of v0.2.0 — one reading the code, one
+executing it — both returned FIX ROUND, between them 5 critical findings and 3
+measured blockers. Every one was re-derived against the code before being
+acted on. v0.2.0 was never tagged and should not be used.
+
+### Fixed — data loss and safety
+
+- **A `/tmp`-rooted or repository-contained vault is now REFUSED, not warned**
+  (`vault-root-in-tmp`, `vault-root-in-repo`). A successful `put` into either
+  removes the source and leaves its only copy where a reboot — or a
+  `git clean` — eats it. v0.2.0 refused to *take* a file from `/tmp` while
+  happily *putting* one there, which is the worse direction.
+- **Vault adoption needs a versioned `.qshelf-vault` sentinel.** v0.2.0 treated
+  any single generic name (`config.toml`, `db/`, `ledger.db`) as proof of a
+  vault, so pointing `QSHELF_ROOT` at an application directory let even the
+  read-only `status` verb chmod it to 0700, create five entries in it, and add
+  qshelf's DDL to a SQLite file that was not ours. **Migration:** a complete
+  pre-0.2.1 layout (`INDEX.md` plus all four state directories) is still
+  accepted and upgraded in place — refusing those would have taken every
+  existing vault offline, including `restore`.
+- **`close --outcome deleted` now REFUSES on any integrity failure** (exit 3,
+  nothing deleted). v0.2.0 turned a hash mismatch or an unreadable payload into
+  warning text and deleted anyway. Approval attaches to the bytes a manifest
+  describes, not to a directory name: a payload that changed after the approval
+  contains bytes nobody approved destroying.
+- **No-replace is now the kernel's guarantee**, via
+  `renameat2(RENAME_NOREPLACE)`. The old claim-then-`rename` had a window in
+  which anything created at the destination was silently replaced — by the verb
+  whose entire purpose is not destroying things. Filesystems without the
+  primitive get a documented fallback (an `O_EXCL` claim held **open** and
+  re-verified), and the tool reports which method it used rather than claiming
+  a guarantee it did not get.
+- **The `EXDEV` path stages inside the destination directory** and publishes
+  with the same no-replace rename. v0.2.0 released its claim and then rebuilt
+  the destination with an overwriting copy, reopening the hole the claim
+  existed to close.
+- **Source identity is pinned through the destructive step.** Validation opens
+  the target and holds the handle; the mover re-verifies device and inode
+  immediately before acting, and again before an `EXDEV` removal. Worth
+  recording *why* the handle is held rather than the numbers merely remembered:
+  a delete-then-create in the same directory very often recycles the inode, so
+  remembered numbers alone would call an impostor "the same file". The kernel
+  cannot recycle an inode a descriptor still holds.
+- **Every directory in an `EXDEV`-copied tree is fsynced**, not just the outer
+  parent, so a power loss after the source is removed cannot leave the copy
+  missing entries.
+- **Cleanup order inverted so provenance dies last.** A late move failure used
+  to delete `MANIFEST.md` before failing to remove a non-empty payload,
+  stranding bytes in the vault that nothing on disk could explain.
+
+### Fixed — laws that could be evaded
+
+- **`restore --to` runs `put`'s own resolver before the laws.** A `..`
+  component or a symlinked parent walked straight through every location law,
+  which compared paths textually — measured landing a payload inside the vault
+  root and under the operator's own deny prefix, while the item was marked
+  `restored`. One shared function now, not a second copy of the checks.
+- **Manifest field injection is closed.** Every field goes through
+  `encode_field` — v0.2.0 encoded the paths but not `--by`, so an identity
+  containing a newline injected an earlier `original path:` line, and the
+  parser's first-occurrence rule made the injected one win, redirecting
+  `restore`. A second occurrence is now refused outright rather than resolved
+  by a rule an attacker can predict.
+
+### Fixed — availability and truth
+
+- **A malformed `config.toml` no longer blocks anything** (ADR 0006). It
+  degrades to stderr-only warnings with a loud, line-numbered explanation, and
+  every verb proceeds. v0.2.0 exited 1 on `put`, `restore`, `list` and
+  `status` — a file whose only job is choosing where warning lines go could
+  lock an operator out of recovery, and the tool that would have explained the
+  problem was the one refusing to run.
+- **The config parser rejects duplicate keys, duplicate tables and unknown
+  tables**, by line number. `[warning]` instead of `[warn]` used to be ignored
+  in full, silently disabling the channel the operator thought they had.
+- **A hung warning backend can no longer pin the lane.** The wait is bounded
+  (`[warn.telefox] timeout_secs`, default 10) and the child is killed on
+  expiry. ADR 0005's "a warning never blocks" was true of failures and of the
+  exit code but not of wall-clock.
+- **`{message}` in an argument template is now a config error.** stdin is the
+  only message channel, because argv is readable by every process through `ps`
+  and a warning line carries paths and the operator's reason. stdin write
+  failures now surface as a failed warning instead of being ignored.
+- **`restore --to` records the real destination** in the manifest and the
+  ledger. Previously the only mention of where a payload went was one ephemeral
+  stderr line, making a legitimate alternative restore unauditable.
+- **Failures after the payload has moved say so**, loudly, before the error:
+  `THE MOVE ALREADY HAPPENED`. An agent keying on the exit code would otherwise
+  conclude the quarantine failed while the file had in fact moved.
+- **An interrupted approved deletion reconciles as `deleted`**, not `restored`.
+  The manifest's approval block distinguishes the two situations that both
+  leave an empty payload; recording the destructive one as a restore wrote a
+  falsehood into the audit trail.
+- **The ledger's schema race is fixed** (`busy_timeout` + `BEGIN IMMEDIATE`
+  with a re-read inside the transaction). Measured before: 12 concurrent lanes,
+  12 items on disk, 7 rows in the index. Now 12.
+
+### Changed — the Rule 32 claim is now true
+
+`MoveAuthorization` and `DeletionAuthorization` have private fields, so they
+cannot be constructed outside `validate`, and `movefs::move_path` and
+`movefs::delete_payload` consume them **by value**. v0.2.0's `move_path` took
+`&[PayloadEntry]` — a public struct with public fields — so
+`move_path(&s, &d, &[], opts)` compiled, and the ordering held only because
+there happened to be two call sites. "Delete without verifying" is no longer an
+expressible program.
+
+The honest limit, stated here as well as in the code: `restore`'s authorisation
+is a constructor that performs the verification *inside itself* rather than one
+that can prove its inputs came from an inspection. That is weaker than `put`'s
+guarantee, it has exactly one caller, and ARCHITECTURE.md says so.
+
+### Documentation
+
+- **ADR 0006** records the config ruling: keep the hand-rolled parser, harden
+  it, and make rejection harmless — with the reasoning that degrade-not-abort
+  removes the parser's danger, so the case for a dependency is much weaker than
+  it looks.
+- The approval gate is described as friction plus an audit record — not
+  authentication — everywhere it appears, including `qshelf --help` and
+  `qshelf close --help`.
+
+### Added
+
+- `libc`, a direct dependency for `renameat2`. It was already in the tree
+  transitively, so this adds no build cost.
+- `[warn.telefox] timeout_secs`.
+
+### Tests
+
+172, up from 141. `tests/fix_round.rs` carries one test per finding and passes
+**hostile** input rather than asserting that a check was called — the review
+found that the test written to close the `restore --to` finding proved the call
+and not the property, and both documented bypasses were green against it.
+
 ## [0.2.0] — 2026-08-15
 
 Michel's four verbs — *"store, warn, restore and purge"* — with **warn** added,
@@ -239,5 +376,6 @@ has no `--force` escape, which is deliberate.
   `INDEX.md`. The vault is local by law, which keeps us clear of NFS `flock`
   unreliability.
 
+[0.2.1]: https://github.com/michelabboud/qshelf/releases/tag/v0.2.1
 [0.2.0]: https://github.com/michelabboud/qshelf/releases/tag/v0.2.0
 [0.1.0]: https://github.com/michelabboud/qshelf/releases/tag/v0.1.0

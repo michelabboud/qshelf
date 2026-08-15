@@ -15,6 +15,7 @@ a new one, and the old record stays as history.
 | [0003](0003-two-dependencies-and-hand-rolled-utc.md) | Two dependencies, and a hand-rolled UTC formatter | Accepted | 2026-08-15 |
 | [0004](0004-derived-ledger.md) | SQLite joins as a derived record; markdown stays the truth | Accepted | 2026-08-15 |
 | [0005](0005-one-direction-warn.md) | The warning channel is outbound only, and inbound is unrepresentable | Accepted | 2026-08-15 |
+| [0006](0006-hand-rolled-config-that-degrades.md) | Keep the hand-rolled config parser, and make rejection harmless | Accepted | 2026-08-15 |
 
 ## Format
 
