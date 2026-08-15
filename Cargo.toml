@@ -1,0 +1,24 @@
+[package]
+name = "qshelf"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+authors = ["Michel Abboud <29182417+michelabboud@users.noreply.github.com>"]
+description = "Quarantine files instead of deleting them — the mechanics of the fleet's set-aside procedure"
+license-file = "LICENSE"
+publish = false
+repository = "https://github.com/michelabboud/qshelf"
+readme = "README.md"
+
+[dependencies]
+# Argument parsing. Vetted 2026-08-15 — see docs/reports/0001-dependency-vetting.md.
+clap = { version = "4.6.6", features = ["derive"] }
+# SHA-256 for payload integrity. Same report.
+sha2 = "0.11.0"
+
+[profile.release]
+# A safety tool must not silently wrap an integer or skip a bounds check just
+# because it was built for speed.
+overflow-checks = true
+debug-assertions = false
+strip = "debuginfo"
