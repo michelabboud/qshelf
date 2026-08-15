@@ -136,15 +136,32 @@ fn reindex_reconstructs_the_database_exactly_from_the_manifests() {
     );
 
     // Every query answers identically.
+    //
+    // `age` is normalised out of the comparison, and it matters that this is
+    // stated rather than quietly done: an item's age is read from the clock, so
+    // it legitimately differs between the two snapshots. Comparing it would
+    // make this test fail for reasons that have nothing to do with the
+    // property under test — which it did, intermittently, before v0.2.1.
+    // Everything the REBUILD could get wrong is still compared byte for byte.
     let status_after = vault.run(["status"]);
     status_after.assert_ok();
     assert_eq!(
-        status_before.stdout, status_after.stdout,
+        stable(&status_before.stdout),
+        stable(&status_after.stdout),
         "status must be identical after a rebuild"
     );
-    assert_eq!(inbox_before.stdout, vault.run(["list"]).stdout);
-    assert_eq!(held_before.stdout, vault.run(["list", "--held"]).stdout);
-    assert_eq!(closed_before.stdout, vault.run(["list", "--closed"]).stdout);
+    assert_eq!(
+        stable(&inbox_before.stdout),
+        stable(&vault.run(["list"]).stdout)
+    );
+    assert_eq!(
+        stable(&held_before.stdout),
+        stable(&vault.run(["list", "--held"]).stdout)
+    );
+    assert_eq!(
+        stable(&closed_before.stdout),
+        stable(&vault.run(["list", "--closed"]).stdout)
+    );
 }
 
 #[test]
@@ -281,4 +298,25 @@ fn an_unreadable_manifest_is_named_by_reindex_rather_than_skipped_silently() {
         "the readable ones are still indexed: {}",
         out.stdout
     );
+}
+
+/// Strip the clock-dependent parts of an output, so a comparison tests the
+/// rebuild rather than the passage of time. Only `age`/`old` are removed;
+/// every other column — origin, size, reason, outcome, counts — is compared.
+fn stable(output: &str) -> String {
+    output
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("age ") {
+                "  age <normalised>".to_string()
+            } else if let Some(at) = line.find(" old)") {
+                let head = line[..at].rfind('(').map(|i| &line[..i]).unwrap_or(line);
+                format!("{head}(<normalised> old)")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
