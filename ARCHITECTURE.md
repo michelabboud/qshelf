@@ -63,8 +63,10 @@ allocation safe.
 3. **Move, never copy-then-delete.** The `EXDEV` fallback is the sole
    exception, and it removes the original only after the copy has been
    re-hashed and matched. Failure leaves "nothing happened", never "half".
-4. **Nothing is ever overwritten.** `move_path` refuses an occupied
-   destination; `restore` refuses when something now sits where the original
+4. **Nothing is ever overwritten.** `move_path` *claims* its destination
+   atomically (`O_EXCL` for a file, `mkdir` for a directory) rather than
+   checking and hoping — `rename(2)` silently replaces an existing
+   destination, so a preceding `stat` is not a guarantee; `restore` refuses when something now sits where the original
    was; `ensure_layout` never rewrites an existing `README.md` or `INDEX.md`.
 5. **Contents are never printed.** Name, path, size, hash — everywhere,
    including manifests (Rule 29). The vault is `0700`; a looser one is
@@ -107,6 +109,8 @@ means nothing between threads of one process.
 | Any refusal | Nothing touched. Exit 2. |
 | Crash between the move and the manifest write | An item directory with a payload and no manifest. `list` shows it loudly; the payload is restorable by hand. |
 | `EXDEV` copy that does not verify | Original untouched, partial copy removed, exit 3. |
+| Source changed during an `EXDEV` copy | Detected before removal (`source-changed`); original untouched, copy removed, exit 3. |
+| Removal fails after a verified `EXDEV` copy | An explicit message naming both paths, rather than a bare I/O error that reads as "nothing happened". |
 | Partial copy that cannot be removed | Original untouched; a warning names the partial copy for manual removal. |
 | Ledger row missing on a status update | Reported in the verb's output; the manifest already carries the outcome. |
 | Crash after an approved deletion but before the item reaches `closed/` | The manifest already records the outcome and the verbatim approval; the item sits in `inbox/` with an empty payload. `close <item>` finishes the move. Nothing is lost, because the payload was the thing being deliberately destroyed. |

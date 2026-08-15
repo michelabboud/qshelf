@@ -53,6 +53,17 @@ it, and implements `~/.claude/QUARANTINE.md` for files and directory trees.
 
 Defects found and fixed during development, recorded per Rule 21:
 
+- A file name containing a newline, a tab or a `|` could be quarantined but
+  never restored: the raw character split the manifest field or the payload
+  table row, so the manifest loaded with zero entries and `restore` refused
+  its own record. Structured fields are now escaped rather than such names
+  being refused — a name that hostile is exactly the kind of thing most likely
+  to want quarantining — and the `restore:` fallback command uses ANSI-C
+  quoting so it stays both one line and correct.
+- A symlink planted in a state directory was treated as an item by `is_dir()`,
+  which follows links, so the deleting verb could have followed one out of the
+  vault. Item lookup now uses `symlink_metadata`.
+- A `put` whose move failed left a claimed but empty item directory behind.
 - A restored item kept an empty `payload/` directory in `closed/`;
   `QUARANTINE.md` §5 says `closed/` holds manifests only. The directory is now
   removed with `remove_dir`, which refuses a non-empty directory — so anything
@@ -66,6 +77,57 @@ Defects found and fixed during development, recorded per Rule 21:
 - `status` counted the ledger's own format-documentation line as a ledger row,
   because that line contains the row separator. Rows are now recognised by
   starting with a date.
+
+### Hardened after adversarial review
+
+An independent review pass (opus, no shell — every finding reasoned and then
+re-derived against the code before acting) produced twelve fixes, each with a
+regression test in `tests/review_regressions.rs` or beside the code:
+
+- **The `EXDEV` copy path removed the source without re-checking it.** A copy
+  of a large tree takes minutes; anything written into the source during them
+  existed in no copy and was deleted with it. The source is now re-described
+  and compared before removal, under the `source-changed` law.
+- **`never-overwrite` was a `stat` followed by `rename(2)`, which silently
+  replaces its destination.** The destination is now claimed atomically —
+  `O_EXCL` for a file, `mkdir` for a directory — so the guarantee no longer
+  depends on winning a race.
+- **`put` wrote the manifest after the move.** On a full disk — the likeliest
+  failure for a vault, and one where `rename` succeeds because renames need no
+  space — that left a payload whose origin was recorded nowhere. The manifest
+  is written first, marked pending, and completed after.
+- **`close --outcome deleted` destroyed the payload before recording the
+  approval.** The outcome and verbatim attestation are now written first, and
+  `close` additionally records whether the payload still matched its manifest
+  at the moment it was destroyed.
+- **The transcript exclusion evaporated when `HOME` was unset** (how agents
+  routinely run) or when a component of the home path was a symlink. It now
+  matches on path components.
+- **`restore --to` obeyed no location laws**, so a payload could be handed
+  back into `/tmp` or into the vault. It now runs the same checks as `put`.
+- **`QSHELF_ROOT` was trusted absolutely.** Since the layout assertion chmods
+  the root to `0700` on every invocation including `status`, a mistyped
+  `QSHELF_ROOT=/home` would have locked every other user out of their home
+  directory. A root is now adopted only if it is absent, empty, or
+  recognisably a vault (`vault-root-unsafe`).
+- **`..` resolved to the vault root as an item name**, because
+  `Path::file_name()` returns `None` for it (`item-name-invalid`).
+- **A non-UTF-8 file name was recorded lossily**, which would have restored the
+  payload to a different path from the one it came from. Now refused
+  (`name-must-be-utf8`); the hand procedure still works, since `mv` does not
+  care what the bytes mean.
+- **Manifests are now written atomically at `0600` and fsynced**, as the ledger
+  already was. The truth should not be written more carelessly than the map.
+- **`set_status` rewrote the trailing field of any line containing the item
+  name**, including hand-written ledger notes.
+- **Item allocation now runs under the ledger lock.**
+
+Two review observations are accepted as designed rather than changed, and are
+recorded here so they are not mistaken for oversights: the `--approved`
+predicate is friction plus a verbatim audit record, not authentication (an
+agent writing its own attestation clears it trivially — the control is that
+the text is preserved for Michel to read); and a failed payload verification
+has no `--force` escape, which is deliberate.
 
 ### Security
 

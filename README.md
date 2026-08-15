@@ -119,6 +119,15 @@ at the destination. `qshelf close` refuses to delete without approval.
   is atomic, so two lanes racing for the same sequence number cannot both win.
 - **Nothing auto-expires.** An item nobody can explain gets restored, not
   deleted.
+- **`QSHELF_ROOT` is not blindly obeyed.** Since the layout assertion tightens
+  the root to `0700` on every run, a root that is neither absent, empty, nor
+  recognisably a vault is refused rather than adopted.
+
+**What the approval gate is, and is not.** `--approved` is friction plus a
+verbatim audit record — not authentication. An agent writing its own
+attestation clears the check trivially; the control that matters is that the
+words are preserved, in the manifest, for Michel to read afterwards. Treat it
+as a signature line, not a lock.
 
 ## Exit codes
 
@@ -136,7 +145,7 @@ error to route around.
 
 | variable | effect |
 |---|---|
-| `QSHELF_ROOT` | Vault root. Defaults to `~/.quarantine`. Absolute paths only. Exists for tests and alternative volumes. |
+| `QSHELF_ROOT` | Vault root. Defaults to `~/.quarantine`. Absolute paths only, and refused unless absent, empty, or already a vault. Exists for tests and alternative volumes. |
 | `QSHELF_IDENTITY` | Who is acting, recorded in manifests and the ledger. Defaults to `user@host`; `--by` overrides. |
 | `QSHELF_DENY_PREFIXES` | Colon-separated extra prefixes to refuse. **Additive only** — it can never switch a built-in law off. |
 | `QSHELF_FORCE_EXDEV` | Set to `1` to force the cross-filesystem copy path. Test and diagnostic hook; it can only make the tool more careful. |
