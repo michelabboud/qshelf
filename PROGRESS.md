@@ -1,7 +1,8 @@
 # Progress
 
-**Current version:** 0.2.0 (2026-08-15) · **Status:** committed on `main`,
-**untagged** — v0.2.0 tags only after the external two-instrument review.
+**Current version:** 0.2.1 (2026-08-15) · **Status:** committed on `main`,
+**untagged** — the two-instrument review returned FIX ROUND on v0.2.0; those
+fixes are v0.2.1, and tagging follows the verify pass.
 
 ## Where it stands
 
@@ -34,12 +35,26 @@ only a multi-process test could reach.
 | `~/.quarantine/config.toml` | done, strict TOML subset that refuses what it cannot parse |
 | Derived SQLite ledger + `reindex` | done, rebuild-identity proven by test |
 | Same-item race explanations | done, 6 processes, 20 repeats |
+| No-replace via `renameat2(RENAME_NOREPLACE)` | done, with a reported fallback |
+| Source identity pinned through the destructive step | done |
+| Vault-root safety (sentinel, /tmp, repo) | done, with a legacy upgrade path |
+| Config degrades, never blocks a verb | done (ADR 0006) |
+| Warn timeout | done, default 10s, configurable |
 | Database flows (`QUARANTINE.md` §3) | **not started** — deliberate, see ADR 0001 |
 
 ## Verification
 
-Gates run on 0.2.0, all clean: `cargo fmt --check`, `cargo clippy
---all-targets -- -D warnings`, `cargo test` (**141 tests**), `cargo audit`.
+Gates run on 0.2.1, all clean: `cargo fmt --check`, `cargo clippy
+--all-targets -- -D warnings`, `cargo test` (**172 tests**, 14 binaries),
+`cargo audit` (60 crates).
+
+**v0.2.0 was reviewed by two independent instruments and both returned FIX
+ROUND** — 5 critical findings from reading, 3 measured blockers from executing.
+All 14 deduped items are fixed in v0.2.1, each with a regression test in
+`tests/fix_round.rs` that passes hostile input rather than asserting a check
+was called. The CHANGELOG lists every one.
+
+Previously, on 0.2.0: `cargo test` (141 tests).
 
 Previously, on 0.1.0: `cargo fmt --check`, `cargo clippy
 --all-targets -- -D warnings`, `cargo test`, `cargo audit`. **98 tests** — 48
