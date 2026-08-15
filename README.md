@@ -51,8 +51,11 @@ The division of labour is deliberate:
   the `--reason` that says why.
 - **Mechanics live here** — validation, hashing, the atomic move, the manifest,
   the ledger, the lock.
-- **Final deletion stays with Michel** — `close --outcome deleted` refuses
-  without a written attestation naming him, recorded verbatim.
+- **Deletion takes a written attestation naming Michel**, recorded verbatim —
+  `close --outcome deleted` refuses without one. Say what that is precisely:
+  it is friction plus an audit record, **not** authentication. Any caller can
+  write the string; what it buys is that the words are preserved for him to
+  read, and that destroying something needs a deliberate sentence.
 
 ## Install
 
@@ -67,8 +70,11 @@ at runtime.
 
 Four dependencies, each vetted: `clap` and `sha2`
 ([report 0001](docs/reports/0001-dependency-vetting.md)), `rusqlite`
-([report 0004](docs/reports/0004-rusqlite-vetting.md)), and `libc` — taken in
-v0.2.1 for `renameat2(RENAME_NOREPLACE)`, and already present transitively.
+([report 0004](docs/reports/0004-rusqlite-vetting.md)) and `libc`
+([report 0005](docs/reports/0005-libc-vetting.md)).
+
+**Supported platform: Linux.** Other Unixes compile and fall back to a
+documented, non-atomic no-replace path; they are untested.
 
 ## The verbs
 
@@ -177,8 +183,9 @@ target  = "dm:michel"
 args    = ["send", "--to", "{target}", "--stdin"]
 ```
 
-`{target}` and `{message}` are substituted; with no `{message}`, the warning
-goes to the child's **stdin** (argv is world-readable in `ps`).
+`{target}` is substituted. The warning itself always goes to the child's
+**stdin** and never to argv, which is world-readable through `ps` — a template
+containing `{message}` is a configuration error.
 
 **The telefox backend is inert until you supply that `args` template**, because
 telefox has no CLI yet — a library workspace whose README says the facade does
@@ -230,6 +237,7 @@ error to route around.
 | `QSHELF_IDENTITY` | Who is acting, recorded in manifests and the ledger. Defaults to `user@host`; `--by` overrides. |
 | `QSHELF_DENY_PREFIXES` | Colon-separated extra prefixes to refuse. **Additive only** — it can never switch a built-in law off. |
 | `QSHELF_FORCE_EXDEV` | Set to `1` to force the cross-filesystem copy path. Test and diagnostic hook; it can only make the tool more careful. |
+| `QSHELF_TEST_SWAP_BEFORE_DELETE` | Test hook: rewrite a payload between its deletion authorization and the deletion, to exercise the re-check. It can only make the tool refuse more. |
 | `NO_COLOR` | Standard. Colour is also disabled when stdout is not a TTY, or with `--no-color`. |
 
 ## Where the bytes go

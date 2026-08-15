@@ -41,14 +41,16 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     // move happened, the records did not — produced the one message this
     // codebase works hardest never to hand out.
     if !payload.exists() {
-        return Err(Error::refused_str(laws::ITEM_STATE, &item.name).with_detail(format!(
-            "its payload directory {} is gone. That is the documented shape of a run \
+        return Err(
+            Error::refused_str(laws::ITEM_STATE, &item.name).with_detail(format!(
+                "its payload directory {} is gone. That is the documented shape of a run \
              interrupted after the move: the goods are elsewhere and the records are \
              incomplete. `qshelf close {}` reconciles the item; the manifest says where \
              the payload came from",
-            payload.display(),
-            item.name
-        )));
+                payload.display(),
+                item.name
+            )),
+        );
     }
     let actual = hash::describe_payload_dir(&payload)?;
     if actual.is_empty() {

@@ -161,7 +161,20 @@ impl Ledger {
                     .connection
                     .query_row("PRAGMA user_version", [], |row| row.get(0))
                     .map_err(|e| sql_error("reading user_version of", &self.path, e))?;
-                let result = if inside == 0 {
+                // R11: only a KNOWN version is accepted. The old `inside != 0`
+                // treated any nonzero value as "another lane created it",
+                // including a version from a qshelf that does not exist yet.
+                let result = if inside == SCHEMA_VERSION {
+                    Ok(())
+                } else if inside != 0 {
+                    let _ = self.connection.execute_batch("ROLLBACK");
+                    return Err(Error::env(format!(
+                        "{} was created with schema version {inside} while this run was \
+                         starting, and this qshelf speaks {SCHEMA_VERSION}. The ledger is a \
+                         derived artifact: delete it and run `qshelf reindex`.",
+                        self.path.display()
+                    )));
+                } else if inside == 0 {
                     self.connection
                         .execute_batch(DDL)
                         .and_then(|()| {

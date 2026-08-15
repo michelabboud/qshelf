@@ -188,8 +188,8 @@ impl Vault {
         // lexical check whenever the root did not exist yet — which is the
         // normal case when creating a vault — so `..` and a symlinked parent
         // walked straight through. This is fable's B1 disease in its last den.
-        let canonical = crate::validate::resolve_destination(&self.root)
-            .unwrap_or_else(|_| self.root.clone());
+        let canonical =
+            crate::validate::resolve_destination(&self.root).unwrap_or_else(|_| self.root.clone());
         let tmp = std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
         if canonical.starts_with(&tmp) || canonical.starts_with("/tmp") {
             return Err(Error::refused(laws::VAULT_ROOT_IN_TMP, &self.root));

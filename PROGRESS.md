@@ -1,8 +1,9 @@
 # Progress
 
 **Current version:** 0.2.1 (2026-08-15) · **Status:** committed on `main`,
-**untagged** — the two-instrument review returned FIX ROUND on v0.2.0; those
-fixes are v0.2.1, and tagging follows the verify pass.
+**untagged** — three rounds now: v0.2.0 was reviewed FIX ROUND, its fix set was
+verified ANOTHER ROUND, and this is the convergence round. Tagging follows the
+next verify pass.
 
 ## Where it stands
 
@@ -39,14 +40,29 @@ only a multi-process test could reach.
 | Source identity pinned through the destructive step | done |
 | Vault-root safety (sentinel, /tmp, repo) | done, with a legacy upgrade path |
 | Config degrades, never blocks a verb | done (ADR 0006) |
-| Warn timeout | done, default 10s, configurable |
+| Warn timeout | done, default 10s, configurable, and it covers the stdin write |
+| Vault adoption by type and content | done, sentinel parsed and versioned |
+| Staging ownership | done, created not guessed |
+| Threat model | written (ARCHITECTURE) — the triage line for every finding |
 | Database flows (`QUARANTINE.md` §3) | **not started** — deliberate, see ADR 0001 |
 
 ## Verification
 
-Gates run on 0.2.1, all clean: `cargo fmt --check`, `cargo clippy
---all-targets -- -D warnings`, `cargo test` (**172 tests**, 14 binaries),
+Gates run on 0.2.1 round 3, all clean: `cargo fmt --check`, `cargo clippy
+--all-targets -- -D warnings`, `cargo test` (**187 tests**, 15 binaries),
 `cargo audit` (60 crates).
+
+**Round 3 adopted a law worth keeping: every fix ships with a test proven RED
+against the pre-fix code.** It exists because two of round 2's defects were
+sitting behind tests that passed — a test proving a check is *called* passes
+whether or not the check *works*. `tests/round3.rs` carries one test per
+finding and every one of them was watched to fail first.
+
+An honesty correction from that round, recorded rather than quietly fixed: the
+round-2 CHANGELOG claimed the `put` cleanup order had been inverted so
+provenance dies last. It had not — the patch silently no-opped and the claim
+shipped anyway. Both verify instruments caught it. It is fixed now, and the
+struck-through claim is left in the CHANGELOG.
 
 **v0.2.0 was reviewed by two independent instruments and both returned FIX
 ROUND** — 5 critical findings from reading, 3 measured blockers from executing.
@@ -93,6 +109,10 @@ next version, for Michel to pick from.
    scrape.
 8. **A `restore --dry-run`** that verifies the payload and reports what would
    happen without moving anything.
+9. **L6 (deferred, tracked):** `movefs::copy_tree` and `hash::disk_size` are
+   still recursive where `hash::walk` was deliberately made iterative. A
+   consistency defect against the codebase's own stated reasoning; it needs a
+   pathological depth to bite, and `disk_size` runs in `status`/`list`.
 
 ## History
 

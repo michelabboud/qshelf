@@ -20,6 +20,12 @@ sha2 = "0.11.0"
 # it costs a C compiler at build time. Vetted 2026-08-15:
 # docs/reports/0004-rusqlite-vetting.md.
 rusqlite = { version = "0.40.2", features = ["bundled"] }
+# `renameat2(RENAME_NOREPLACE)` and O_NOFOLLOW — the kernel primitives std does
+# not expose. Already in the tree transitively, so this costs nothing new.
+# Vetted 2026-08-15: docs/reports/0005-libc-vetting.md.
+#
+# SUPPORTED PLATFORM: Linux. Other Unixes compile and use the documented
+# claim-and-verify fallback, but are untested — see the report.
 libc = "0.2.189"
 
 [profile.release]

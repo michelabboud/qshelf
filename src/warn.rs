@@ -201,16 +201,15 @@ impl WarnBackend for TelefoxBackend {
         // so it is a failed delivery rather than something to shrug at. It is
         // still non-blocking — every path out of this function is reported and
         // swallowed by `Warner::warn`.
-        let writer = match child.stdin.take() {
-            Some(mut pipe) => Some(std::thread::spawn(move || -> std::io::Result<()> {
+        let writer = child.stdin.take().map(|mut pipe| {
+            std::thread::spawn(move || -> std::io::Result<()> {
                 use std::io::Write as _;
                 pipe.write_all(message.as_bytes())?;
                 pipe.write_all(b"\n")?;
                 // Dropping the pipe closes it, which the child needs to see.
                 Ok(())
-            })),
-            None => None,
-        };
+            })
+        });
 
         // A bounded wait. ADR 0005 said a warning must never block the work;
         // v0.2.0 made that true of failures and of the exit code but not of

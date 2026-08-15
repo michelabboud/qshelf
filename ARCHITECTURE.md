@@ -134,16 +134,25 @@ allocation safe.
    ([ADR 0002](docs/adr/0002-validation-before-mutation-is-a-type.md))
 2. **The destructive step is alone.** Each phase-2 cell above is one call.
 3. **Move, never copy-then-delete.** The `EXDEV` fallback is the sole
-   exception, and it removes the original only after the copy has been
-   re-hashed and matched. Failure leaves "nothing happened", never "half".
+   exception: it stages, verifies, re-checks the source, publishes with a
+   no-replace rename, and only then removes the original.
+   **The honest limit, corrected in v0.2.1:** failure leaves "nothing
+   happened" in every case EXCEPT one — a *tree* whose source removal fails
+   partway, which is measurably half-removed. Nothing is lost (the published
+   copy is complete and verified, and its manifest is kept beside it), and the
+   error says exactly what exists where, but "never half" was an aspiration
+   rather than a fact and is no longer claimed.
 4. **Nothing is ever overwritten**, and since v0.2.1 the guarantee comes from
    the kernel: `renameat2(RENAME_NOREPLACE)` performs the free-space check and
    the rename as one indivisible act. Where a filesystem lacks it the fallback
    is an `O_EXCL` claim held **open** and re-verified — narrower than a
    stat-and-hope, not atomic, and reported as such rather than glossed.
    `restore` refuses when something now sits where the original was;
-   `ensure_layout` never rewrites an existing `README.md` or `INDEX.md`, and
-   adopts a non-empty root only on a versioned sentinel.
+   `ensure_layout` never rewrites an existing `README.md` or `INDEX.md`. A
+   non-empty root is adopted only on a valid versioned sentinel — checked by
+   TYPE and CONTENT, not by name — **or** on a complete pre-0.2.1 layout whose
+   `INDEX.md` is a file and whose four state entries are directories, which is
+   the documented migration path (README and CHANGELOG say the same).
 4a. **The validated file is the file that moves.** The target is held open from
    validation onward, so its inode cannot be recycled, and identity is
    re-checked immediately before the move and before any `EXDEV` removal. Note

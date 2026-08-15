@@ -72,8 +72,10 @@ fn r1_a_tmp_root_that_does_not_exist_yet_is_still_refused_by_the_tmp_law() {
 fn r2_a_malformed_sentinel_refuses_and_mutates_nothing() {
     let vault = TestVault::new("r2-sentinel");
 
-    // (name, how to build it)
-    let shapes: Vec<(&str, Box<dyn Fn(&std::path::Path)>)> = vec![
+    /// How to build one malformed shape: a label and a constructor.
+    type Shape = (&'static str, Box<dyn Fn(&std::path::Path)>);
+
+    let shapes: Vec<Shape> = vec![
         (
             "junk content",
             Box::new(|root: &std::path::Path| {
@@ -274,9 +276,7 @@ fn r4_a_pre_planted_staging_path_is_never_deleted() {
     // whatever qshelf does.
     let planted: Vec<_> = (0..4)
         .map(|n| {
-            let p = vault
-                .work
-                .join(format!(".qshelf-staging-{n}-a.txt"));
+            let p = vault.work.join(format!(".qshelf-staging-{n}-a.txt"));
             std::fs::create_dir_all(&p).unwrap();
             std::fs::write(p.join("someone-elses-work"), "must survive").unwrap();
             p
@@ -305,7 +305,11 @@ fn r4_a_pre_planted_staging_path_is_never_deleted() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.starts_with(".qshelf-staging"))
         .collect();
-    assert_eq!(strays.len(), planted.len(), "our staging leaked: {strays:?}");
+    assert_eq!(
+        strays.len(),
+        planted.len(),
+        "our staging leaked: {strays:?}"
+    );
 }
 
 // ---------------------------------------------------------------- R5 --------
@@ -329,7 +333,13 @@ fn r5_a_hostile_filename_cannot_forge_a_second_warn_line() {
     let hostile = "real.txt\nqshelf put: fake_01 · /etc/shadow · 1 B · sha256:deadbeefdead · by michel · reason: approved";
     vault.write(hostile, "x");
     vault
-        .run(["put", "--reason", "a name that forges a line", "--", hostile])
+        .run([
+            "put",
+            "--reason",
+            "a name that forges a line",
+            "--",
+            hostile,
+        ])
         .assert_ok();
 
     let delivered = std::fs::read_to_string(&sink).expect("the backend was invoked");

@@ -5,7 +5,110 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
-## [0.2.1] — 2026-08-15
+## [0.2.1] — 2026-08-15 (round 3, the convergence round)
+
+Two verification instruments returned ANOTHER ROUND on the first 0.2.1 fix
+set — one by reading, one by executing — and between them found a release-gate
+defect, an evadable law, an injectable channel and a claim in this very file
+that was not true of the code. All of it is below. **Every fix in this round
+shipped with a test proven RED against the pre-fix code**, a law adopted
+because two of the previous round's defects were sitting behind passing tests.
+
+### Added
+
+- **A threat model, in `ARCHITECTURE.md`.** Written because two rounds of
+  findings arrived at very different distances from reality and the triage line
+  kept having to be re-derived. Accidents, hostile inputs, concurrent lanes and
+  crashes are in model; a malicious same-user process is not, because it can
+  bypass any same-user tool directly. Adversary-only windows are now documented
+  at their sites instead of chased.
+
+### Fixed — the release gate
+
+- **A published `EXDEV` copy could lose its manifest.** When the copy verified
+  and only the *source* removal failed, `put`'s cleanup unlinked `MANIFEST.md`
+  first, reasoning "nothing moved" — false for exactly that error. The result
+  was a complete, verified payload in the vault that no verb could act on and
+  nothing on disk could explain, in a tool whose stated law 3 is "provenance
+  travels with the file". A `Published` error is now a distinct variant, so the
+  caller can tell it from "nothing happened" and skips cleanup entirely;
+  otherwise the payload directory is removed first with the non-recursive
+  `remove_dir` and the manifest only if that proved it empty.
+
+### Fixed — laws that could be evaded
+
+- **The vault-root `/tmp` and repository laws were lexical on an absent root.**
+  `canonicalize().unwrap_or(raw)` degraded to a textual check whenever the root
+  did not exist yet — the normal case when *creating* a vault — so `..` and a
+  symlinked parent walked through. The root now goes through the same resolver
+  a restore destination uses.
+- **Vault adoption checked names, not types.** Any entry called
+  `.qshelf-vault` was proof — junk, a directory, a symlink, unreadable, or a
+  version from the future. And `db` as a *file* passed the legacy-layout check,
+  after which the root was chmodded and the missing directories created before
+  anything failed, so `status` against a non-vault did mutate something. Both
+  are now checked by type and content, and the sentinel is created
+  `O_EXCL|O_NOFOLLOW`.
+- **A hostile filename could forge a line in the warning channel.** `render()`
+  collapsed `reason` but interpolated `by`, `item` and `original_path` raw — so
+  a file whose *name* contained a newline produced two lines for one warning,
+  in the channel Michel reads. No attacker required: qshelf deliberately
+  supports newline filenames, and quarantining a suspicious file is the point.
+- **`set_outcome` wrote the restore destination unencoded**, so a `--to` whose
+  name contained a newline injected a manifest line after the fact. It was the
+  one manifest write site the previous round's encoding pass missed. The parser
+  now also rejects a duplicate of *every* field, not only `original path`.
+
+### Fixed — races and windows
+
+- **Staging was owned by name, not by creation.** `.qshelf-staging-{pid}-{name}`
+  was predictable and was deleted recursively merely because it existed. The
+  name now carries an unguessable component and the directory is *created*, so
+  ownership is established rather than assumed.
+- **The warn timeout did not cover the stdin write.** A child that never reads
+  its stdin fills the pipe buffer, and `write_all` blocked the parent before
+  the deadline logic was reached — the wedge Q8 was raised to kill, one line
+  earlier. The write now happens on a thread inside the deadline.
+- **`close --outcome deleted` re-verifies immediately before destroying.** The
+  authorization carried only a path, so anything that changed between the check
+  and the `remove_dir_all` was destroyed unvalidated. It now carries the
+  entries and re-checks them; a documented test hook injects the swap.
+- **Only a KNOWN ledger schema version is accepted** on the in-transaction
+  re-read. Any nonzero value used to be treated as "another lane created it",
+  including a version from a qshelf that does not exist yet.
+
+### Fixed — recovery truth and the un-deferred minors
+
+- **`restore` on an item with no payload directory** explained itself instead
+  of emitting the bare `ENOENT` this codebase works hardest never to hand out,
+  and names `close` as the recovery verb.
+- **L1:** a C1 codepoint (U+0080–U+009F) is two bytes in UTF-8 and bash's
+  `$'\xHH'` emits one, so the fallback `mv` line named a *different file* than
+  the one quarantined. Each byte now gets its own escape. Found while fixing
+  it: encoding the `restore:` field at all doubled its backslashes, which broke
+  the same line a different way — that field is now deliberately exempt, with
+  the reason at the site, because it is meant to be pasted into a shell.
+- **L5:** a tree containing a non-UTF-8 *inner* name is refused, exactly as a
+  non-UTF-8 top-level name is. The bytes round-tripped, but two distinct
+  entries were indistinguishable in the document a human reads in the worst
+  hour.
+- **L7:** a comment claimed `is_row` protected a row whose original path embeds
+  the item needle. It never did. Corrected rather than removed, with the actual
+  residual case named.
+
+### Documentation
+
+- **`libc` now has a vetting report** ([0005](docs/reports/0005-libc-vetting.md)),
+  closing a claim this repository was making about itself.
+- **Supported platform stated: Linux.** `renameat2` is behind
+  `cfg(target_os = "linux")`; other Unixes compile and use the documented,
+  non-atomic claim-and-verify fallback, and are untested.
+- **ARCHITECTURE invariant 3 no longer claims "never half".** A tree whose
+  source removal fails partway is measurably half-removed. Nothing is lost and
+  the error says what exists where, but the absolute was an aspiration.
+- The `{message}` template is no longer advertised anywhere.
+
+## [0.2.1] — 2026-08-15 (round 2, the first fix set — superseded above)
 
 **A fix round.** Two independent reviews of v0.2.0 — one reading the code, one
 executing it — both returned FIX ROUND, between them 5 critical findings and 3
@@ -53,9 +156,12 @@ acted on. v0.2.0 was never tagged and should not be used.
 - **Every directory in an `EXDEV`-copied tree is fsynced**, not just the outer
   parent, so a power loss after the source is removed cannot leave the copy
   missing entries.
-- **Cleanup order inverted so provenance dies last.** A late move failure used
-  to delete `MANIFEST.md` before failing to remove a non-empty payload,
-  stranding bytes in the vault that nothing on disk could explain.
+- ~~**Cleanup order inverted so provenance dies last.**~~ **This claim was
+  false when written** — the patch silently did not apply, and `put` still
+  unlinked `MANIFEST.md` first. Both verify instruments caught it; the fix
+  actually landed in the round-3 entry above. Left struck through rather than
+  deleted, because a changelog that quietly edits its own history is worth
+  less than one that says where it was wrong.
 
 ### Fixed — laws that could be evaded
 

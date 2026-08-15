@@ -89,18 +89,25 @@ pub enum NoReplaceMethod {
 /// so a caller can report the difference honestly rather than claim a
 /// guarantee it did not get.
 pub fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<(RenameOutcome, NoReplaceMethod)> {
-    match renameat2_noreplace(src, dst) {
-        Ok(outcome) => Ok((outcome, NoReplaceMethod::Kernel)),
-        Err(e) if is_unsupported(&e) => {
-            claim_and_rename(src, dst).map(|o| (o, NoReplaceMethod::ClaimAndVerify))
+    #[cfg(target_os = "linux")]
+    {
+        match renameat2_noreplace(src, dst) {
+            Ok(outcome) => return Ok((outcome, NoReplaceMethod::Kernel)),
+            Err(e) if is_unsupported(&e) => {}
+            Err(e) => return Err(e),
         }
-        Err(e) => Err(e),
     }
+    // R10: `renameat2` is Linux-only. Everywhere else — and on any Linux
+    // filesystem that returns EINVAL for it — the claim-and-verify fallback
+    // below is the whole implementation, and `NoReplaceMethod` says so out
+    // loud rather than letting a caller assume atomicity it did not get.
+    claim_and_rename(src, dst).map(|o| (o, NoReplaceMethod::ClaimAndVerify))
 }
 
 /// `EXDEV` — "invalid cross-device link".
 pub const EXDEV: i32 = 18;
 
+#[cfg(target_os = "linux")]
 fn renameat2_noreplace(src: &Path, dst: &Path) -> io::Result<RenameOutcome> {
     let src_c = CString::new(src.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
@@ -133,6 +140,7 @@ fn renameat2_noreplace(src: &Path, dst: &Path) -> io::Result<RenameOutcome> {
 
 /// Errors that mean "this kernel or filesystem does not do `RENAME_NOREPLACE`"
 /// rather than "the operation failed".
+#[cfg(target_os = "linux")]
 fn is_unsupported(e: &io::Error) -> bool {
     matches!(
         e.raw_os_error(),
@@ -287,6 +295,7 @@ mod tests {
         assert!(src.join("inner").exists());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_kernel_primitive_is_available_on_this_machine() {
         // Not a requirement — the fallback exists — but if this ever starts
