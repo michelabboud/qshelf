@@ -1,0 +1,220 @@
+//! `qshelf` command line.
+//!
+//! The binary's only jobs are to parse arguments, open the vault, dispatch, and
+//! turn an error into the right exit code. Every decision that matters lives in
+//! the library, where it can be tested without a process.
+
+use clap::{Args, Parser, Subcommand};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use qshelf::cmd::{self, Ctx};
+use qshelf::error::Error;
+use qshelf::style::Style;
+use qshelf::vault::{State, Vault};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "qshelf",
+    version,
+    about = "Quarantine files instead of deleting them — the mechanics of ~/.claude/QUARANTINE.md",
+    long_about = "qshelf sets files aside in ~/.quarantine instead of deleting them.\n\n\
+        Validation always runs first and alone; the move is always the sole mutating\n\
+        operation of its phase; the only verb that deletes anything refuses without a\n\
+        written approval naming Michel. Judgment stays with you (WHETHER, and --reason);\n\
+        the mechanics live here; the final deletion stays with Michel.\n\n\
+        Vault root: $QSHELF_ROOT, else ~/.quarantine."
+)]
+struct Cli {
+    /// Print without colour (also honoured: NO_COLOR, and a non-TTY stdout).
+    #[arg(long, global = true)]
+    no_color: bool,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Set one path aside: validate it, move it into the vault, record it.
+    Put(PutArgs),
+    /// List what is set aside.
+    List(ListArgs),
+    /// Put an item back where it came from (never overwrites).
+    Restore(RestoreArgs),
+    /// Keep an item quarantined deliberately, still recoverable.
+    Hold(ItemArgs),
+    /// Finish an item. With --outcome deleted, the only verb that destroys.
+    Close(CloseArgs),
+    /// One-screen summary of the vault.
+    Status,
+    /// Print every law this tool enforces.
+    Laws,
+}
+
+#[derive(Args, Debug)]
+struct PutArgs {
+    /// Exactly one path. No globs — the shell must not be able to hand this
+    /// verb more than one target.
+    path: PathBuf,
+
+    /// Why this is being set aside — one honest sentence, recorded verbatim.
+    #[arg(long)]
+    reason: String,
+
+    /// Task slug for the item directory name (default: adhoc).
+    #[arg(long)]
+    task: Option<String>,
+
+    /// System or repository name for the item directory (default: the target's
+    /// repository, else its containing directory).
+    #[arg(long)]
+    system: Option<String>,
+
+    /// Who is acting (default: $QSHELF_IDENTITY, else user@host).
+    #[arg(long)]
+    by: Option<String>,
+
+    /// Required to quarantine a directory, which moves the whole tree.
+    #[arg(long)]
+    dir: bool,
+}
+
+#[derive(Args, Debug)]
+struct ListArgs {
+    /// List held/ instead of inbox/.
+    #[arg(long, group = "which")]
+    held: bool,
+    /// List closed/ instead of inbox/.
+    #[arg(long, group = "which")]
+    closed: bool,
+    /// List db/ instead of inbox/.
+    #[arg(long, group = "which")]
+    db: bool,
+}
+
+#[derive(Args, Debug)]
+struct RestoreArgs {
+    /// Item directory name, as shown by `qshelf list`.
+    item: String,
+    /// Restore somewhere else, when the original path is occupied or gone.
+    #[arg(long)]
+    to: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+struct ItemArgs {
+    /// Item directory name, as shown by `qshelf list`.
+    item: String,
+}
+
+#[derive(Args, Debug)]
+struct CloseArgs {
+    /// Item directory name, as shown by `qshelf list`.
+    item: String,
+
+    /// `deleted` to destroy the payload. Omit to close an item whose payload
+    /// has already been restored.
+    #[arg(long)]
+    outcome: Option<String>,
+
+    /// Michel's approval, recorded verbatim in the manifest. Required by
+    /// --outcome deleted, and it must name him.
+    #[arg(long)]
+    approved: Option<String>,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let style = Style::detect(cli.no_color);
+
+    match run(cli, style) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            // Refusals are not crashes: they are the tool working. They still
+            // exit nonzero so a script cannot mistake one for success.
+            let prefix = match &e {
+                Error::Refused { .. } => style.yellow(""),
+                _ => style.red(""),
+            };
+            eprintln!("{prefix}{e}");
+            ExitCode::from(e.exit_code() as u8)
+        }
+    }
+}
+
+fn run(cli: Cli, style: Style) -> Result<(), Error> {
+    // `Laws` needs no vault: it must work on a machine where the vault cannot
+    // be created, because it is the verb that explains why.
+    if let Command::Laws = cli.command {
+        print_laws(&style);
+        return Ok(());
+    }
+
+    let by = match &cli.command {
+        Command::Put(args) => args.by.clone(),
+        _ => None,
+    };
+
+    let ctx = Ctx {
+        vault: Vault::open()?,
+        style,
+        identity: Ctx::identity(by),
+    };
+    ctx.report_vault_warnings();
+
+    match cli.command {
+        Command::Put(args) => cmd::put::run(
+            &ctx,
+            cmd::put::Args {
+                path: args.path,
+                reason: args.reason,
+                task: args.task,
+                system: args.system,
+                allow_dir: args.dir,
+            },
+        ),
+        Command::List(args) => {
+            let state = if args.held {
+                State::Held
+            } else if args.closed {
+                State::Closed
+            } else if args.db {
+                State::Db
+            } else {
+                State::Inbox
+            };
+            cmd::list::run(&ctx, state)
+        }
+        Command::Restore(args) => cmd::restore::run(
+            &ctx,
+            cmd::restore::Args {
+                item: args.item,
+                to: args.to,
+            },
+        ),
+        Command::Hold(args) => cmd::close::hold(&ctx, &args.item),
+        Command::Close(args) => cmd::close::close(
+            &ctx,
+            cmd::close::CloseArgs {
+                item: args.item,
+                outcome: args.outcome,
+                approved: args.approved,
+            },
+        ),
+        Command::Status => cmd::status::run(&ctx),
+        Command::Laws => unreachable!("handled before the vault is opened"),
+    }
+}
+
+fn print_laws(style: &Style) {
+    println!(
+        "{}",
+        style.bold("the laws qshelf enforces — every refusal cites one")
+    );
+    for law in qshelf::laws::ALL {
+        println!("\n{}", style.cyan(law.id));
+        println!("  {}", law.statement);
+        println!("  {} {}", style.dim("source:"), law.source);
+    }
+}
