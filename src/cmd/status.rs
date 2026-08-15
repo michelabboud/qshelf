@@ -107,6 +107,41 @@ pub fn run(ctx: &Ctx) -> Result<()> {
         ctx.vault.index_path().display()
     );
 
+    // The derived index: present or absent, and whether it agrees with the
+    // filesystem. Disagreement is not an error — it is a `reindex` away — but
+    // it must be visible rather than quietly wrong.
+    let db_path = ctx.vault.root().join(crate::ledger::FILE_NAME);
+    if db_path.exists() {
+        match crate::ledger::Ledger::open(ctx.vault.root()).and_then(|l| l.count()) {
+            Ok(indexed) if indexed as usize == total_items => println!(
+                "  {} {indexed} row{} · in step with the manifests · {}",
+                style.dim("index:"),
+                if indexed == 1 { "" } else { "s" },
+                db_path.display()
+            ),
+            Ok(indexed) => println!(
+                "  {} {}",
+                style.dim("index:"),
+                style.yellow(&format!(
+                    "{indexed} rows for {total_items} items on disk — STALE; run `qshelf reindex`"
+                ))
+            ),
+            Err(e) => println!(
+                "  {} {}",
+                style.dim("index:"),
+                style.yellow(&format!("unreadable ({e}) — run `qshelf reindex --drop`"))
+            ),
+        }
+    } else {
+        println!(
+            "  {} none yet · the manifests are the record; `qshelf reindex` builds one",
+            style.dim("index:")
+        );
+    }
+
+    // The warning channel names itself here, once — never per operation.
+    println!("  {} {}", style.dim("warn:"), ctx.warner.describe());
+
     if total_items == 0 {
         println!("\n{}", style.green("nothing is set aside."));
     }

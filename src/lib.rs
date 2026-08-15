@@ -16,6 +16,9 @@
 //! | [`manifest`] | `MANIFEST.md`, in `QUARANTINE.md`'s own format |
 //! | [`index`] | `INDEX.md`, under an advisory lock |
 //! | [`hash`] | SHA-256 and deterministic payload description |
+//! | [`config`] | `~/.quarantine/config.toml`, a strict TOML subset |
+//! | [`warn`] | the outbound-only warning channel |
+//! | [`ledger`] | the derived SQLite index, rebuildable from the manifests |
 //! | [`cmd`] | the verbs |
 //!
 //! # The invariant
@@ -25,16 +28,19 @@
 //! rather than as a habit — see `docs/adr/0003-validation-before-mutation.md`.
 
 pub mod cmd;
+pub mod config;
 pub mod error;
 pub mod hash;
 pub mod index;
 pub mod laws;
+pub mod ledger;
 pub mod manifest;
 pub mod movefs;
 pub mod style;
 pub mod timefmt;
 pub mod validate;
 pub mod vault;
+pub mod warn;
 
 /// The version, single-sourced from `Cargo.toml` (which tracks `VERSION`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

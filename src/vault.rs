@@ -169,9 +169,16 @@ impl Vault {
             let entry = entry.ctx(format!("reading an entry of {}", self.root.display()))?;
             names.push(entry.file_name().to_string_lossy().into_owned());
         }
-        // Empty, or carrying something only a vault carries.
+        // Empty, or carrying something only a vault carries. `config.toml` and
+        // `ledger.db` count: an operator who writes the config before the first
+        // command has made a vault, not a mystery directory.
+        let markers = [
+            "INDEX.md",
+            crate::config::Config::FILE_NAME,
+            crate::ledger::FILE_NAME,
+        ];
         let looks_like_a_vault = names.is_empty()
-            || names.iter().any(|n| n == "INDEX.md")
+            || names.iter().any(|n| markers.contains(&n.as_str()))
             || State::ALL
                 .iter()
                 .any(|s| names.iter().any(|n| n == s.dir_name()));
@@ -383,24 +390,88 @@ impl Vault {
     }
 
     /// Move an item directory into another state. This is the state change.
+    ///
+    /// Two lanes acting on the same item is an operator error rather than a
+    /// data hazard — `rename(2)` makes it safe, and the loser simply finds
+    /// nothing to move. What it used to produce, though, was a bare
+    /// "No such file or directory", which reads like a bug in the tool. The
+    /// failure is unchanged; only the explanation is.
     pub fn move_to(&self, item: &Item, state: State) -> Result<Item> {
         let dest = self.state_dir(state).join(&item.name);
         if dest.exists() {
+            // Two readings of the same fact. If the source is gone as well,
+            // another lane simply got here first and this is the race, not a
+            // corrupt vault. If BOTH exist, two different items share a name,
+            // which is a real hazard and keeps the blunter message.
+            if !item.dir.exists() {
+                return Err(Error::env(self.explain_vanished(item, state)));
+            }
             return Err(Error::env(format!(
                 "{} already exists — refusing to merge two items",
                 dest.display()
             )));
         }
-        fs::rename(&item.dir, &dest).ctx(format!(
-            "moving {} to {}",
-            item.dir.display(),
-            dest.display()
-        ))?;
+        if let Err(e) = fs::rename(&item.dir, &dest) {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return Err(Error::env(self.explain_vanished(item, state)));
+            }
+            return Err(Error::io(
+                format!("moving {} to {}", item.dir.display(), dest.display()),
+                e,
+            ));
+        }
         Ok(Item {
             name: item.name.clone(),
             state,
             dir: dest,
         })
+    }
+
+    /// If `e` was caused by the item's directory disappearing mid-operation,
+    /// replace it with an explanation. Otherwise pass it through untouched.
+    ///
+    /// The window is wider than the `rename` itself: a losing lane can also die
+    /// while writing the outcome into a manifest whose directory has just been
+    /// moved away, and `No such file or directory` reads like a bug in the tool
+    /// wherever it surfaces.
+    pub fn explain_if_vanished(&self, item: &Item, intended: State, e: Error) -> Error {
+        if item.dir.exists() {
+            return e;
+        }
+        Error::env(self.explain_vanished(item, intended))
+    }
+
+    /// Work out what most likely happened to an item that was there a moment
+    /// ago, and say so. Read-only: it looks, it does not touch.
+    fn explain_vanished(&self, item: &Item, intended: State) -> String {
+        let found = State::ALL
+            .iter()
+            .find(|s| **s != item.state && self.state_dir(**s).join(&item.name).is_dir());
+
+        match found {
+            Some(now) if *now == intended => format!(
+                "{} is already in {}/ — another actor moved it there while this command was running. \
+                 Nothing was changed here; the move you asked for has effectively already happened.",
+                item.name,
+                now.dir_name()
+            ),
+            Some(now) => format!(
+                "{} is no longer in {}/ — another actor moved it to {}/ while this command was \
+                 running. Nothing was changed here. Re-read it with `qshelf list --{}` and decide again.",
+                item.name,
+                item.state.dir_name(),
+                now.dir_name(),
+                now.dir_name()
+            ),
+            None => format!(
+                "{} vanished from {}/ while this command was running, and is not in any other state. \
+                 Another actor almost certainly moved or removed it — nothing was changed here. \
+                 The manifests on disk are the record; check {} before assuming anything.",
+                item.name,
+                item.state.dir_name(),
+                self.root.display()
+            ),
+        }
     }
 
     /// Operator-supplied additional refusal prefixes.

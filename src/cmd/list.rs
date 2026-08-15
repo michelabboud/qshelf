@@ -13,7 +13,11 @@ use crate::vault::State;
 
 pub fn run(ctx: &Ctx, state: State) -> Result<()> {
     let style = &ctx.style;
+    // The filesystem is always the source. The derived index may answer faster,
+    // but it is only ever consulted to CONFIRM what the walk already found —
+    // never to decide what exists (ADR 0004).
     let items = ctx.vault.items_in(state)?;
+    let indexed = index_rows_for(ctx, state);
 
     if items.is_empty() {
         println!(
@@ -25,10 +29,20 @@ pub fn run(ctx: &Ctx, state: State) -> Result<()> {
     }
 
     println!(
-        "{} — {} item{}",
+        "{} — {} item{}{}",
         style.bold(state.dir_name()),
         items.len(),
-        if items.len() == 1 { "" } else { "s" }
+        if items.len() == 1 { "" } else { "s" },
+        match indexed {
+            Some(n) if n == items.len() => String::new(),
+            Some(n) => format!(
+                " {}",
+                style.yellow(&format!(
+                    "(the derived index says {n} — it is stale; `qshelf reindex`)"
+                ))
+            ),
+            None => format!(" {}", style.dim("(no derived index; read from disk)")),
+        }
     );
 
     let now = timefmt::now_unix();
@@ -60,6 +74,24 @@ pub fn run(ctx: &Ctx, state: State) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// How many rows the derived index holds for this state, if it is readable.
+/// `None` means "no usable index", which the caller states plainly rather than
+/// hiding.
+fn index_rows_for(ctx: &Ctx, state: State) -> Option<usize> {
+    if !ctx.vault.root().join(crate::ledger::FILE_NAME).exists() {
+        return None;
+    }
+    let ledger = crate::ledger::Ledger::open(ctx.vault.root()).ok()?;
+    let counts = ledger.counts_by_state().ok()?;
+    Some(
+        counts
+            .iter()
+            .find(|(name, _, _)| name == state.dir_name())
+            .map(|(_, count, _)| *count as usize)
+            .unwrap_or(0),
+    )
 }
 
 fn first_line(text: &str) -> &str {

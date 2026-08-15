@@ -9,9 +9,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use qshelf::cmd::{self, Ctx};
+use qshelf::config::Config;
 use qshelf::error::Error;
 use qshelf::style::Style;
 use qshelf::vault::{State, Vault};
+use qshelf::warn::Warner;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -48,6 +50,8 @@ enum Command {
     Close(CloseArgs),
     /// One-screen summary of the vault.
     Status,
+    /// Rebuild the derived SQLite ledger from the manifests on disk.
+    Reindex(ReindexArgs),
     /// Print every law this tool enforces.
     Laws,
 }
@@ -100,6 +104,14 @@ struct RestoreArgs {
     /// Restore somewhere else, when the original path is occupied or gone.
     #[arg(long)]
     to: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+struct ReindexArgs {
+    /// Delete the database file before rebuilding, rather than emptying its
+    /// tables. Use this when the file itself is damaged or from a newer qshelf.
+    #[arg(long)]
+    drop: bool,
 }
 
 #[derive(Args, Debug)]
@@ -156,10 +168,14 @@ fn run(cli: Cli, style: Style) -> Result<(), Error> {
         _ => None,
     };
 
+    let vault = Vault::open()?;
+    let config = Config::load(vault.root())?;
     let ctx = Ctx {
-        vault: Vault::open()?,
+        warner: Warner::from_config(&config.warn),
+        vault,
         style,
         identity: Ctx::identity(by),
+        config,
     };
     ctx.report_vault_warnings();
 
@@ -203,6 +219,7 @@ fn run(cli: Cli, style: Style) -> Result<(), Error> {
             },
         ),
         Command::Status => cmd::status::run(&ctx),
+        Command::Reindex(args) => cmd::reindex::run(&ctx, args.drop),
         Command::Laws => unreachable!("handled before the vault is opened"),
     }
 }

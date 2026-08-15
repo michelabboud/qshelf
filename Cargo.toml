@@ -13,6 +13,7 @@ readme = "README.md"
 [dependencies]
 # Argument parsing. Vetted 2026-08-15 — see docs/reports/0001-dependency-vetting.md.
 clap = { version = "4.6.6", features = ["derive"] }
+rusqlite = { version = "0.40.2", features = ["bundled"] }
 # SHA-256 for payload integrity. Same report.
 sha2 = "0.11.0"
 

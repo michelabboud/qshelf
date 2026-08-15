@@ -385,7 +385,12 @@ pub fn write_atomically(path: &Path, contents: &str) -> Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    let tmp = path.with_extension("md.tmp");
+    // The temp name carries this process's id. Two lanes writing outcomes into
+    // the same manifest at the same moment would otherwise share one temp path:
+    // the first to `rename` consumes it, and the second gets a bare ENOENT
+    // while its directory still exists — a confusing failure with a
+    // one-character cause.
+    let tmp = path.with_extension(format!("md.{}.tmp", std::process::id()));
     {
         let mut file = std::fs::OpenOptions::new()
             .write(true)

@@ -14,6 +14,7 @@ use crate::error::{Error, Result};
 use crate::hash;
 use crate::index;
 use crate::laws;
+use crate::ledger;
 use crate::manifest::Manifest;
 use crate::movefs::{self, MoveOptions};
 use crate::vault::State;
@@ -121,7 +122,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     }
 
     let outcome = format!("restored {}", crate::manifest::today());
-    Manifest::set_outcome(&item.manifest_path(), &outcome, None)?;
+    Manifest::set_outcome(&item.manifest_path(), &outcome, None)
+        .map_err(|e| ctx.vault.explain_if_vanished(&item, State::Closed, e))?;
     let closed = ctx.vault.move_to(&item, State::Closed)?;
     let indexed = index::set_status(&ctx.vault, &item.name, "restored")?;
 
@@ -141,6 +143,23 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             }
         ),
     );
+    ledger::record(
+        &ctx.vault,
+        &closed.name,
+        State::Closed,
+        &closed.manifest_path(),
+    );
+    ctx.announce(crate::warn::WarnEvent {
+        verb: "restore",
+        item: item.name.clone(),
+        original_path: manifest.original_path.clone(),
+        size: manifest.size,
+        sha256: manifest.sha256.clone(),
+        reason: manifest.reason.clone(),
+        by: ctx.identity.clone(),
+        detail: Some(format!("restored to {}", destination.display())),
+    });
+
     println!("{}", style.green(&destination.display().to_string()));
     Ok(())
 }

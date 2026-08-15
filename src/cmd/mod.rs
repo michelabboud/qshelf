@@ -9,11 +9,14 @@
 pub mod close;
 pub mod list;
 pub mod put;
+pub mod reindex;
 pub mod restore;
 pub mod status;
 
+use crate::config::Config;
 use crate::style::Style;
 use crate::vault::Vault;
+use crate::warn::{WarnEvent, Warner};
 
 /// Shared context handed to every verb.
 pub struct Ctx {
@@ -21,6 +24,8 @@ pub struct Ctx {
     pub style: Style,
     /// Who is acting, for manifests and the ledger.
     pub identity: String,
+    pub config: Config,
+    pub warner: Warner,
 }
 
 impl Ctx {
@@ -44,11 +49,21 @@ impl Ctx {
         format!("{user}@{}", hostname())
     }
 
-    /// Print any warnings the vault raised while asserting its layout.
+    /// Print any warnings the vault or the config raised while opening.
     pub fn report_vault_warnings(&self) {
         for warning in self.vault.warnings() {
             eprintln!("{} {warning}", self.style.yellow("warning:"));
         }
+        for warning in &self.config.warnings {
+            eprintln!("{} {warning}", self.style.yellow("config:"));
+        }
+    }
+
+    /// Announce an event on every configured channel. Never fails, never
+    /// changes the exit code — the quarantine matters more than the
+    /// announcement (ADR 0005).
+    pub fn announce(&self, event: WarnEvent) {
+        self.warner.warn(&event);
     }
 }
 

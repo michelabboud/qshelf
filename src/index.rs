@@ -159,7 +159,10 @@ fn replace_status(line: &str, status: &str) -> String {
 fn write_atomically(path: &Path, contents: &str) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    let tmp = path.with_extension("md.tmp");
+    // Unique per process, as in `manifest::write_atomically`. The ledger write
+    // is already serialised by the lock, so this is belt and braces — but it
+    // also makes any leftover temp file attributable to the lane that died.
+    let tmp = path.with_extension(format!("md.{}.tmp", std::process::id()));
     {
         // 0600 explicitly: `File::create` would take the umask default,
         // usually 0644, and the rename would then carry that mode onto the

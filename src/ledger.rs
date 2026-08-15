@@ -1,0 +1,466 @@
+//! `ledger.db` — the derived record.
+//!
+//! **The markdown is the truth. This is a build artifact.** (ADR 0004.)
+//!
+//! `MANIFEST.md` and `INDEX.md` remain exactly what they were: the documents an
+//! operator can read with `cat` in the worst hour, on a machine with no tools.
+//! This SQLite database exists beside them so that "what did we quarantine from
+//! that repo last month, and how much of it is still held?" is a query rather
+//! than a directory walk.
+//!
+//! Three rules follow from being derived, and they are what keep this from
+//! quietly becoming load-bearing:
+//!
+//! 1. **No verb reads it to decide anything.** `restore` and `close` read
+//!    manifests. If this file disagreed with a manifest, the manifest wins and
+//!    the database is wrong by definition.
+//! 2. **A write failure never fails an operation.** Errors are reported loudly
+//!    and the exit code is untouched — losing the index costs nothing.
+//! 3. **It is fully reconstructible.** `qshelf reindex` deletes it and rebuilds
+//!    every row from the manifests on disk. If that were ever untrue, some
+//!    fact would live only here, and the first rule would already be broken.
+
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, params};
+
+use crate::error::{Error, Result};
+use crate::manifest::Manifest;
+use crate::vault::{State, Vault};
+
+/// Schema version, mirrored into SQLite's `user_version`.
+///
+/// Bump this whenever [`DDL`] changes — the fingerprint test below fails until
+/// you do, which is the point: a schema that drifts without a version is a
+/// schema nobody can migrate.
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// File name inside the vault root.
+pub const FILE_NAME: &str = "ledger.db";
+
+/// The whole schema, as one string, so it can be fingerprinted.
+pub const DDL: &str = "\
+CREATE TABLE items (
+    item           TEXT PRIMARY KEY NOT NULL,
+    state          TEXT NOT NULL,
+    original_path  TEXT NOT NULL,
+    size           INTEGER NOT NULL,
+    sha256         TEXT NOT NULL,
+    reason         TEXT NOT NULL,
+    by_whom        TEXT NOT NULL,
+    quarantined_at TEXT NOT NULL,
+    mtime          TEXT NOT NULL,
+    outcome        TEXT NOT NULL,
+    task           TEXT NOT NULL,
+    system         TEXT NOT NULL,
+    entry_count    INTEGER NOT NULL,
+    manifest_path  TEXT NOT NULL
+);
+CREATE INDEX items_by_state ON items (state);
+CREATE INDEX items_by_original_path ON items (original_path);
+CREATE INDEX items_by_quarantined_at ON items (quarantined_at);
+";
+
+/// One row: everything a manifest says, flattened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub item: String,
+    pub state: String,
+    pub original_path: String,
+    pub size: i64,
+    pub sha256: String,
+    pub reason: String,
+    pub by_whom: String,
+    pub quarantined_at: String,
+    pub mtime: String,
+    pub outcome: String,
+    pub task: String,
+    pub system: String,
+    pub entry_count: i64,
+    pub manifest_path: String,
+}
+
+impl Row {
+    /// Build a row from an item's manifest. The manifest is the input, always —
+    /// never the other way round.
+    pub fn from_manifest(item_name: &str, state: State, manifest: &Manifest, path: &Path) -> Row {
+        Row {
+            item: item_name.to_string(),
+            state: state.dir_name().to_string(),
+            original_path: manifest.original_path.clone(),
+            size: manifest.size as i64,
+            sha256: manifest.sha256.clone(),
+            reason: manifest.reason.clone(),
+            by_whom: manifest.by.clone(),
+            quarantined_at: manifest.when.clone(),
+            mtime: manifest.mtime.clone(),
+            outcome: manifest.outcome.clone(),
+            task: manifest.task.clone(),
+            system: manifest.system.clone(),
+            entry_count: manifest.entries.len() as i64,
+            manifest_path: path.display().to_string(),
+        }
+    }
+}
+
+pub struct Ledger {
+    connection: Connection,
+    path: PathBuf,
+}
+
+impl Ledger {
+    /// Open (creating if absent) and bring the schema up to date.
+    pub fn open(vault_root: &Path) -> Result<Ledger> {
+        let path = vault_root.join(FILE_NAME);
+        let connection = Connection::open(&path).map_err(|e| sql_error("opening", &path, e))?;
+        let ledger = Ledger { connection, path };
+        ledger.ensure_schema()?;
+        ledger.restrict()?;
+        Ok(ledger)
+    }
+
+    /// In-memory, for tests and for a dry query.
+    pub fn in_memory() -> Result<Ledger> {
+        let connection = Connection::open_in_memory()
+            .map_err(|e| sql_error("opening", Path::new(":memory:"), e))?;
+        let ledger = Ledger {
+            connection,
+            path: PathBuf::from(":memory:"),
+        };
+        ledger.ensure_schema()?;
+        Ok(ledger)
+    }
+
+    fn ensure_schema(&self) -> Result<()> {
+        let version: i64 = self
+            .connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|e| sql_error("reading user_version of", &self.path, e))?;
+
+        match version {
+            0 => {
+                // Fresh, or a file that predates versioning. `execute_batch`
+                // runs the whole DDL as one unit.
+                self.connection
+                    .execute_batch(DDL)
+                    .map_err(|e| sql_error("creating the schema in", &self.path, e))?;
+                self.connection
+                    .pragma_update(None, "user_version", SCHEMA_VERSION)
+                    .map_err(|e| sql_error("stamping the version of", &self.path, e))?;
+                Ok(())
+            }
+            v if v == SCHEMA_VERSION => Ok(()),
+            // A database from a NEWER qshelf. Refusing to touch it is the
+            // safe move, and costs nothing: this file is derived, so the
+            // operator can simply delete it and `qshelf reindex`.
+            v => Err(Error::env(format!(
+                "{} has schema version {v}, but this qshelf speaks version {SCHEMA_VERSION}. \
+                 The ledger is a derived artifact: delete it and run `qshelf reindex` to rebuild \
+                 it from the manifests, which are unaffected.",
+                self.path.display()
+            ))),
+        }
+    }
+
+    /// The vault is 0700 and its contents 0600; the database is no exception,
+    /// since it carries the same paths and reasons the manifests do.
+    fn restrict(&self) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        if self.path.exists() {
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    /// Insert or replace one row.
+    pub fn upsert(&self, row: &Row) -> Result<()> {
+        self.connection
+            .execute(
+                "INSERT INTO items (item, state, original_path, size, sha256, reason, by_whom, \
+                 quarantined_at, mtime, outcome, task, system, entry_count, manifest_path) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+                 ON CONFLICT(item) DO UPDATE SET \
+                 state = excluded.state, original_path = excluded.original_path, \
+                 size = excluded.size, sha256 = excluded.sha256, reason = excluded.reason, \
+                 by_whom = excluded.by_whom, quarantined_at = excluded.quarantined_at, \
+                 mtime = excluded.mtime, outcome = excluded.outcome, task = excluded.task, \
+                 system = excluded.system, entry_count = excluded.entry_count, \
+                 manifest_path = excluded.manifest_path",
+                params![
+                    row.item,
+                    row.state,
+                    row.original_path,
+                    row.size,
+                    row.sha256,
+                    row.reason,
+                    row.by_whom,
+                    row.quarantined_at,
+                    row.mtime,
+                    row.outcome,
+                    row.task,
+                    row.system,
+                    row.entry_count,
+                    row.manifest_path,
+                ],
+            )
+            .map_err(|e| sql_error("writing a row to", &self.path, e))?;
+        Ok(())
+    }
+
+    /// Every row, ordered by item name — the same order the filesystem walk
+    /// produces, so the two are comparable.
+    pub fn all(&self) -> Result<Vec<Row>> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT item, state, original_path, size, sha256, reason, by_whom, \
+                 quarantined_at, mtime, outcome, task, system, entry_count, manifest_path \
+                 FROM items ORDER BY item",
+            )
+            .map_err(|e| sql_error("querying", &self.path, e))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(Row {
+                    item: row.get(0)?,
+                    state: row.get(1)?,
+                    original_path: row.get(2)?,
+                    size: row.get(3)?,
+                    sha256: row.get(4)?,
+                    reason: row.get(5)?,
+                    by_whom: row.get(6)?,
+                    quarantined_at: row.get(7)?,
+                    mtime: row.get(8)?,
+                    outcome: row.get(9)?,
+                    task: row.get(10)?,
+                    system: row.get(11)?,
+                    entry_count: row.get(12)?,
+                    manifest_path: row.get(13)?,
+                })
+            })
+            .map_err(|e| sql_error("querying", &self.path, e))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| sql_error("reading rows from", &self.path, e))?;
+        Ok(rows)
+    }
+
+    /// Counts per state, for `status`.
+    pub fn counts_by_state(&self) -> Result<Vec<(String, i64, i64)>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT state, COUNT(*), COALESCE(SUM(size), 0) FROM items GROUP BY state ORDER BY state")
+            .map_err(|e| sql_error("querying", &self.path, e))?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(|e| sql_error("querying", &self.path, e))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| sql_error("reading rows from", &self.path, e))?;
+        Ok(rows)
+    }
+
+    pub fn count(&self) -> Result<i64> {
+        self.connection
+            .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+            .map_err(|e| sql_error("counting rows in", &self.path, e))
+    }
+
+    /// Remove a row. Used when an item's directory is gone.
+    pub fn forget(&self, item: &str) -> Result<()> {
+        self.connection
+            .execute("DELETE FROM items WHERE item = ?1", params![item])
+            .map_err(|e| sql_error("deleting a row from", &self.path, e))?;
+        Ok(())
+    }
+
+    /// Empty every table, keeping the schema. The first half of `reindex`.
+    pub fn clear(&self) -> Result<()> {
+        self.connection
+            .execute("DELETE FROM items", [])
+            .map_err(|e| sql_error("clearing", &self.path, e))?;
+        Ok(())
+    }
+}
+
+fn sql_error(doing: &str, path: &Path, e: rusqlite::Error) -> Error {
+    Error::env(format!(
+        "{doing} the derived ledger {}: {e}",
+        path.display()
+    ))
+}
+
+/// Walk the vault and rebuild every row from the manifests on disk.
+///
+/// This is the function that keeps the database honest: everything it writes
+/// comes from a `MANIFEST.md`, so nothing can exist only in SQL. Returns the
+/// rows written and the items whose manifests could not be read (which are
+/// reported, not swallowed — a manifest that will not parse is a real problem,
+/// just not this function's to solve).
+pub fn rebuild(vault: &Vault, ledger: &Ledger) -> Result<(usize, Vec<String>)> {
+    ledger.clear()?;
+    let mut written = 0;
+    let mut unreadable = Vec::new();
+
+    for state in State::ALL {
+        for item in vault.items_in(state)? {
+            let manifest_path = item.manifest_path();
+            match Manifest::load(&manifest_path) {
+                Ok(manifest) => {
+                    ledger.upsert(&Row::from_manifest(
+                        &item.name,
+                        state,
+                        &manifest,
+                        &manifest_path,
+                    ))?;
+                    written += 1;
+                }
+                Err(e) => unreadable.push(format!("{}: {e}", item.name)),
+            }
+        }
+    }
+    Ok((written, unreadable))
+}
+
+/// Record an item's current state, best-effort.
+///
+/// Called by every verb after its work is done. Failures are reported to stderr
+/// and swallowed: this is a derived index, and a quarantine that succeeded must
+/// not be reported as failed because an index could not be updated.
+pub fn record(vault: &Vault, item_name: &str, state: State, manifest_path: &Path) {
+    if let Err(e) = try_record(vault, item_name, state, manifest_path) {
+        eprintln!(
+            "warning: the derived ledger was not updated: {e} — the manifests and INDEX.md are \
+             unaffected and remain authoritative; `qshelf reindex` rebuilds the ledger"
+        );
+    }
+}
+
+fn try_record(vault: &Vault, item_name: &str, state: State, manifest_path: &Path) -> Result<()> {
+    let manifest = Manifest::load(manifest_path)?;
+    let ledger = Ledger::open(vault.root())?;
+    ledger.upsert(&Row::from_manifest(
+        item_name,
+        state,
+        &manifest,
+        manifest_path,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    /// The DDL fingerprint (hexe's journal pattern).
+    ///
+    /// If this test fails, the schema changed. That is allowed — but it must be
+    /// deliberate: bump [`SCHEMA_VERSION`], decide what happens to existing
+    /// databases (for a derived artifact, usually "delete and reindex"), and
+    /// then update this constant. A schema that drifts silently is a schema
+    /// nobody can reason about.
+    #[test]
+    fn ddl_fingerprint_is_pinned_to_the_schema_version() {
+        let mut hasher = Sha256::new();
+        hasher.update(DDL.as_bytes());
+        let fingerprint: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            (SCHEMA_VERSION, fingerprint.as_str()),
+            (
+                1,
+                "317b5e692e887c1242ec7ef93024db6ccea9da4127bed295b2187ee20ea2a018"
+            ),
+            "the schema changed — bump SCHEMA_VERSION and update this fingerprint deliberately"
+        );
+    }
+
+    #[test]
+    fn a_fresh_database_is_stamped_with_the_schema_version() {
+        let ledger = Ledger::in_memory().unwrap();
+        let version: i64 = ledger
+            .connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(ledger.count().unwrap(), 0);
+    }
+
+    fn row(item: &str, state: &str) -> Row {
+        Row {
+            item: item.into(),
+            state: state.into(),
+            original_path: "/home/michel/x/.env".into(),
+            size: 956,
+            sha256: "a".repeat(64),
+            reason: "doubtful".into(),
+            by_whom: "test-lane".into(),
+            quarantined_at: "2026-08-15T12:00:00Z".into(),
+            mtime: "2026-08-09T05:05:56Z".into(),
+            outcome: String::new(),
+            task: "gate10".into(),
+            system: "x".into(),
+            entry_count: 1,
+            manifest_path: "/vault/inbox/x/MANIFEST.md".into(),
+        }
+    }
+
+    #[test]
+    fn upsert_replaces_rather_than_duplicating() {
+        let ledger = Ledger::in_memory().unwrap();
+        ledger.upsert(&row("item_01", "inbox")).unwrap();
+        ledger.upsert(&row("item_01", "held")).unwrap();
+        assert_eq!(ledger.count().unwrap(), 1);
+        assert_eq!(ledger.all().unwrap()[0].state, "held");
+    }
+
+    #[test]
+    fn counts_group_by_state() {
+        let ledger = Ledger::in_memory().unwrap();
+        ledger.upsert(&row("a_01", "inbox")).unwrap();
+        ledger.upsert(&row("b_01", "inbox")).unwrap();
+        ledger.upsert(&row("c_01", "held")).unwrap();
+        let counts = ledger.counts_by_state().unwrap();
+        assert_eq!(counts.len(), 2);
+        assert_eq!(counts[0], ("held".to_string(), 1, 956));
+        assert_eq!(counts[1], ("inbox".to_string(), 2, 1912));
+    }
+
+    #[test]
+    fn clearing_keeps_the_schema() {
+        let ledger = Ledger::in_memory().unwrap();
+        ledger.upsert(&row("a_01", "inbox")).unwrap();
+        ledger.clear().unwrap();
+        assert_eq!(ledger.count().unwrap(), 0);
+        // Still usable afterwards, which is what makes reindex a rebuild
+        // rather than a recreate.
+        ledger.upsert(&row("b_01", "inbox")).unwrap();
+        assert_eq!(ledger.count().unwrap(), 1);
+    }
+
+    #[test]
+    fn forgetting_an_item_removes_exactly_one_row() {
+        let ledger = Ledger::in_memory().unwrap();
+        ledger.upsert(&row("a_01", "inbox")).unwrap();
+        ledger.upsert(&row("b_01", "inbox")).unwrap();
+        ledger.forget("a_01").unwrap();
+        let all = ledger.all().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].item, "b_01");
+    }
+
+    #[test]
+    fn hostile_text_survives_a_round_trip_through_sql() {
+        // Parameter binding, not string building — a reason containing a quote
+        // is a reason, not a syntax error.
+        let ledger = Ledger::in_memory().unwrap();
+        let mut r = row("odd_01", "inbox");
+        r.reason = "it's \"suspicious\"; DROP TABLE items; --".into();
+        r.original_path = "/home/michel/a'b\"c/d.txt".into();
+        ledger.upsert(&r).unwrap();
+        let stored = &ledger.all().unwrap()[0];
+        assert_eq!(stored.reason, r.reason);
+        assert_eq!(stored.original_path, r.original_path);
+        assert_eq!(ledger.count().unwrap(), 1, "the table still exists");
+    }
+}

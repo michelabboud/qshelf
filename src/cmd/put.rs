@@ -10,6 +10,7 @@ use crate::cmd::{Ctx, detail};
 use crate::error::Result;
 use crate::hash::EntryKind;
 use crate::index;
+use crate::ledger;
 use crate::manifest::{self, Manifest};
 use crate::movefs::{self, MoveOptions};
 use crate::timefmt;
@@ -149,6 +150,23 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     );
     detail(style, "index", "appended · status inbox");
     detail(style, "fallback", &restore);
+
+    // The derived index, then the announcement. Both are after the work and
+    // neither can undo it: a failure in either is reported and swallowed.
+    ledger::record(&ctx.vault, &item.name, State::Inbox, &item.manifest_path());
+    ctx.announce(crate::warn::WarnEvent {
+        verb: "put",
+        item: item.name.clone(),
+        original_path: validation.target.display().to_string(),
+        size: validation.size,
+        sha256: validation
+            .sha256
+            .clone()
+            .unwrap_or_else(|| validation.manifest_hash()),
+        reason: args.reason.clone(),
+        by: ctx.identity.clone(),
+        detail: Some(format!("state inbox · {}", move_kind.as_str())),
+    });
 
     // Final stdout line: the restore command, so the last thing anyone reads
     // is how to undo this.
