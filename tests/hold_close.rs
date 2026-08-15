@@ -188,3 +188,40 @@ fn an_item_with_an_unreadable_manifest_is_never_deleted() {
         "the payload must survive"
     );
 }
+
+#[test]
+fn a_symlink_planted_in_a_state_directory_is_not_an_item() {
+    // is_dir() follows symlinks, so a link planted in inbox/ once looked like
+    // an item — and `close --outcome deleted` would have followed it out of
+    // the vault. Exploiting this needs write access to a 0700 vault, but the
+    // tool should not depend on that for safety.
+    let vault = TestVault::new("close-symlink");
+    let outside = vault.work.join("precious-dir");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("keep.txt"), "must survive").unwrap();
+
+    // Any invocation asserts the layout, so inbox/ exists to plant into.
+    vault.run(["status"]).assert_ok();
+    let planted = "2026-08-15_planted_link_01";
+    std::os::unix::fs::symlink(&outside, vault.state_dir("inbox").join(planted)).unwrap();
+
+    vault
+        .run([
+            "close",
+            planted,
+            "--outcome",
+            "deleted",
+            "--approved",
+            "Michel approved this on 2026-08-15",
+        ])
+        .assert_refused("item-must-exist");
+
+    assert!(
+        outside.join("keep.txt").exists(),
+        "the link's target must survive"
+    );
+    // And it is not listed as an item either.
+    let out = vault.run(["list"]);
+    out.assert_ok();
+    assert!(!out.stdout.contains(planted), "{}", out.stdout);
+}
