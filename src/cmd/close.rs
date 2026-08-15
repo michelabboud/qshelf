@@ -77,7 +77,7 @@ pub fn close(ctx: &Ctx, args: CloseArgs) -> Result<()> {
     }
     // Refuse before reading anything else if the manifest is unreadable: an
     // item whose provenance cannot be read is never one we delete.
-    let _manifest = Manifest::load(&item.manifest_path())?;
+    let manifest = Manifest::load(&item.manifest_path())?;
     let payload_empty = item.payload_is_empty()?;
 
     let deleting =
@@ -121,20 +121,46 @@ pub fn close(ctx: &Ctx, args: CloseArgs) -> Result<()> {
 
     let payload = item.payload_dir();
     let bytes = crate::hash::disk_size(&payload);
+
+    // What is about to be destroyed is checked against what the manifest says
+    // it is. This does not gate the deletion — Michel approved *this item*, and
+    // a payload that drifted is still the payload he approved removing — but
+    // the answer is recorded, because "we deleted it and it no longer matched
+    // its record" is exactly the sort of thing an audit trail exists to say.
+    let verification = match crate::hash::describe_payload_dir(&payload) {
+        Ok(actual) => {
+            match crate::movefs::verify_entries(&manifest.entries, &actual, laws::PAYLOAD_INTEGRITY)
+            {
+                Ok(()) => "payload matched its manifest at deletion time".to_string(),
+                Err(e) => format!("payload did NOT match its manifest at deletion time: {e}"),
+            }
+        }
+        Err(e) => format!("payload could not be described at deletion time: {e}"),
+    };
+
     println!("{}", style.bold("validation — read-only"));
     detail(style, "item", &item.name);
     detail(style, "payload", &crate::timefmt::fmt_size(bytes));
+    detail(style, "verified", &verification);
     detail(style, "approved", approval);
 
-    // ---- Phase 2: the deletion, alone ------------------------------------
+    // ---- Phase 2: the record, THEN the deletion --------------------------
+    // The outcome and the verbatim approval are written first. An approval is
+    // a statement of authorisation and is true before the act; if the process
+    // dies between the two steps, the worst case is a manifest describing a
+    // deletion that has not happened yet, which `close` can finish. Deleting
+    // first risks the opposite — bytes destroyed with no record of who
+    // authorised it — and that record is the entire point of QUARANTINE.md §5.
+    let outcome = format!("deleted with Michel's approval {}", manifest::today());
+    Manifest::set_outcome(&item.manifest_path(), &outcome, Some(approval))?;
+    Manifest::append_note(&item.manifest_path(), &verification)?;
+
     // The sole destructive operation of this phase: the payload directory and
     // nothing else. MANIFEST.md is untouched and survives in closed/ forever.
     std::fs::remove_dir_all(&payload)
         .map_err(|e| Error::io(format!("deleting the payload at {}", payload.display()), e))?;
 
-    // ---- Phase 3: the record ---------------------------------------------
-    let outcome = format!("deleted with Michel's approval {}", manifest::today());
-    Manifest::set_outcome(&item.manifest_path(), &outcome, Some(approval))?;
+    // ---- Phase 3: the state change ---------------------------------------
     let closed = ctx.vault.move_to(&item, State::Closed)?;
     let indexed = index::set_status(&ctx.vault, &item.name, "deleted")?;
 

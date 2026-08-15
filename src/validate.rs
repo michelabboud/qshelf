@@ -21,10 +21,10 @@ use crate::laws;
 use crate::timefmt;
 use crate::vault::{self, Vault};
 
-/// Path prefixes that are never quarantined, relative to `$HOME`.
+/// Directories under `.claude/` that are never quarantined.
 /// `QUARANTINE.md` §1 law 6: "transcripts/sessions are NEVER quarantined or
 /// removed (standing law)".
-const TRANSCRIPT_PREFIXES: &[&str] = &[".claude/projects", ".claude/todos", ".claude/history"];
+const TRANSCRIPT_DIRS: &[&str] = &["projects", "todos", "history"];
 
 /// What `git` had to say about the target. Recorded because it is evidence;
 /// never consulted for permission. "Git-ignored or untracked status never
@@ -99,6 +99,17 @@ pub fn validate_put(raw: &Path, allow_dir: bool, vault: &Vault) -> Result<Valida
             .with_detail("quarantine the file it points at, or remove the link with rm"));
     }
 
+    // Every record this tool writes is text. A name that is not valid UTF-8
+    // would be recorded lossily — U+FFFD in place of the real bytes — and the
+    // payload would then be restored to a DIFFERENT path from the one it came
+    // from, silently, while the original path stayed empty. Refusing is the
+    // honest answer; the hand procedure in QUARANTINE.md §2 still works, since
+    // `mv` does not care what the bytes mean.
+    if target.file_name().is_some_and(|n| n.to_str().is_none()) {
+        return Err(Error::refused(laws::NAME_MUST_BE_UTF8, &target)
+            .with_detail("use the hand procedure in QUARANTINE.md §2 for this one"));
+    }
+
     refuse_forbidden_locations(&target, vault)?;
 
     if meta.is_dir() && !allow_dir {
@@ -167,8 +178,13 @@ fn resolve(raw: &Path) -> Result<PathBuf> {
     Ok(parent.join(name))
 }
 
-/// Every location-based law, in one place.
-fn refuse_forbidden_locations(target: &Path, vault: &Vault) -> Result<()> {
+/// Every location-based law, applied to a path that need not exist.
+///
+/// `put` uses this on its target; `restore` uses it on the destination, because
+/// a law that forbids taking a file *from* somewhere and permits handing it
+/// back *to* the same place is not a law. It is deliberately free of any
+/// existence check so it can judge a destination that is not there yet.
+pub fn refuse_forbidden_locations(target: &Path, vault: &Vault) -> Result<()> {
     let vault_root = std::fs::canonicalize(vault.root()).unwrap_or_else(|_| vault.root().into());
     if target == vault_root {
         return Err(Error::refused(laws::NOT_VAULT_ROOT, target));
@@ -189,12 +205,35 @@ fn refuse_forbidden_locations(target: &Path, vault: &Vault) -> Result<()> {
         return Err(Error::refused(laws::NOT_IN_GIT_DIR, target));
     }
 
+    // The transcript law is a STANDING exclusion, so it must not depend on the
+    // environment being intact. Matching on the component pair rather than on
+    // `$HOME` means it still fires when HOME is unset (agents routinely run
+    // with sanitised environments) and when a component of the home path is a
+    // symlink, either of which would slip past a `starts_with($HOME/...)`.
+    let components: Vec<&std::ffi::OsStr> = target.components().map(|c| c.as_os_str()).collect();
+    for pair in components.windows(2) {
+        if pair[0] == std::ffi::OsStr::new(".claude")
+            && TRANSCRIPT_DIRS
+                .iter()
+                .any(|d| pair[1] == std::ffi::OsStr::new(d))
+        {
+            return Err(
+                Error::refused(laws::NO_TRANSCRIPTS, target).with_detail(format!(
+                    ".claude/{} is a session store",
+                    pair[1].to_string_lossy()
+                )),
+            );
+        }
+    }
+    // Belt and braces: the same law via a canonicalised home, which also covers
+    // a session store relocated outside a `.claude` directory.
     if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
         let home = PathBuf::from(home);
-        for suffix in TRANSCRIPT_PREFIXES {
-            if target.starts_with(home.join(suffix)) {
+        let home = std::fs::canonicalize(&home).unwrap_or(home);
+        for dir in TRANSCRIPT_DIRS {
+            if target.starts_with(home.join(".claude").join(dir)) {
                 return Err(Error::refused(laws::NO_TRANSCRIPTS, target)
-                    .with_detail(format!("~/{suffix} is a session store")));
+                    .with_detail(format!("~/.claude/{dir} is a session store")));
             }
         }
     }

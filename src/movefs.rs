@@ -73,12 +73,18 @@ pub fn move_path(
     expected: &[PayloadEntry],
     opts: MoveOptions,
 ) -> Result<MoveKind> {
-    if dest.exists() {
-        return Err(Error::env(format!(
-            "{} already exists — refusing to overwrite it",
-            dest.display()
-        )));
-    }
+    // `rename(2)` SILENTLY REPLACES an existing destination. A preceding
+    // `exists()` check is therefore not a guarantee, only a hope: anything that
+    // appears in the gap is destroyed by the verb whose whole purpose is not
+    // destroying things. So the destination is *claimed* atomically instead —
+    // `O_EXCL` for a file, `mkdir` for a directory, both of which fail if
+    // anything is already there — and the rename then replaces only the empty
+    // placeholder this process just made. `rename` onto an empty directory is
+    // permitted by POSIX, which is what makes the directory case work.
+    let src_meta =
+        fs::symlink_metadata(src).ctx(format!("stat {} before moving it", src.display()))?;
+    let src_is_dir = src_meta.is_dir();
+    claim(dest, src_is_dir)?;
 
     if !opts.force_exdev {
         match fs::rename(src, dest) {
@@ -86,18 +92,60 @@ pub fn move_path(
                 sync_parent(dest);
                 return Ok(MoveKind::Rename);
             }
-            Err(e) if e.raw_os_error() == Some(EXDEV) => { /* fall through */ }
+            Err(e) if e.raw_os_error() == Some(EXDEV) => {
+                // The copy path builds the destination itself, so the
+                // placeholder — empty, and created by this process moments ago
+                // — has to go first.
+                release_claim(dest, src_is_dir)?;
+            }
             Err(e) => {
+                let _ = release_claim(dest, src_is_dir);
                 return Err(Error::io(
                     format!("moving {} to {}", src.display(), dest.display()),
                     e,
                 ));
             }
         }
+    } else {
+        release_claim(dest, src_is_dir)?;
     }
 
     copy_verify_remove(src, dest, expected)?;
     Ok(MoveKind::CopyVerify)
+}
+
+/// Claim `dest` atomically, failing if anything is already there.
+fn claim(dest: &Path, as_dir: bool) -> Result<()> {
+    let outcome = if as_dir {
+        fs::create_dir(dest)
+    } else {
+        File::create_new(dest).map(|_| ())
+    };
+    outcome.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            Error::env(format!(
+                "{} already exists — refusing to overwrite it",
+                dest.display()
+            ))
+        } else {
+            Error::io(format!("claiming {}", dest.display()), e)
+        }
+    })
+}
+
+/// Give back a claim. Only ever called on the empty placeholder this process
+/// created, and only with the non-recursive removals, so it cannot take
+/// anything else with it.
+fn release_claim(dest: &Path, as_dir: bool) -> Result<()> {
+    let outcome = if as_dir {
+        fs::remove_dir(dest)
+    } else {
+        fs::remove_file(dest)
+    };
+    outcome.ctx(format!(
+        "releasing the placeholder at {} before copying",
+        dest.display()
+    ))
 }
 
 /// The `EXDEV` fallback, in the only order that is safe.
@@ -127,23 +175,51 @@ pub fn copy_verify_remove(src: &Path, dest: &Path, expected: &[PayloadEntry]) ->
         return Err(mismatch);
     }
 
+    // The copy matches what validation saw — but a copy takes time, and on a
+    // large tree it takes minutes. Anything written into the SOURCE during
+    // those minutes exists in no copy, and removing the source now would
+    // destroy it silently. So the source is re-described and compared too:
+    // "the copy is complete" and "the original has not moved on" are different
+    // claims, and both must hold before anything is deleted.
+    if let Err(changed) = source_unchanged(src, expected) {
+        remove_partial(dest);
+        return Err(changed);
+    }
+
     // Only now, and alone: the original.
     let meta =
         fs::symlink_metadata(src).ctx(format!("stat {} before removing it", src.display()))?;
-    if meta.is_dir() {
-        fs::remove_dir_all(src).ctx(format!(
-            "removing {} after its copy verified",
-            src.display()
-        ))?;
+    let removal = if meta.is_dir() {
+        fs::remove_dir_all(src)
     } else {
-        fs::remove_file(src).ctx(format!(
-            "removing {} after its copy verified",
+        fs::remove_file(src)
+    };
+    if let Err(e) = removal {
+        // The verified copy is in the vault and the original is now in an
+        // unknown state, perhaps partially removed. A bare I/O error reads as
+        // "nothing happened", which here would be the wrong thing to believe.
+        return Err(Error::env(format!(
+            "the copy at {} VERIFIED, but removing the original at {} failed: {e}. \
+             The copy is complete and safe; the original may be partially removed. \
+             Inspect the original before doing anything else — qshelf will not touch either path again.",
+            dest.display(),
             src.display()
-        ))?;
+        )));
     }
     sync_parent(src);
     sync_parent(dest);
     Ok(())
+}
+
+/// Has the source moved on since validation described it?
+///
+/// Only meaningful on the copy path: a `rename(2)` moves the very inode that
+/// was validated, whatever has been written into it since, so there is nothing
+/// to lose. A copy is a snapshot, and anything written to the source after that
+/// snapshot exists nowhere else.
+pub fn source_unchanged(src: &Path, expected: &[PayloadEntry]) -> Result<()> {
+    let now = hash::describe(src)?;
+    verify_entries(expected, &now, laws::SOURCE_CHANGED)
 }
 
 /// Compare two entry lists, ignoring the leading path component so a payload
@@ -438,6 +514,61 @@ mod tests {
             },
         ];
         assert!(verify_entries(&expected, &actual, laws::COPY_VERIFY_FAILED).is_ok());
+    }
+
+    #[test]
+    fn a_source_that_changed_during_the_copy_is_caught_before_it_is_removed() {
+        // The copy path takes real time — minutes on a large tree — and
+        // anything written into the SOURCE during that window exists in no
+        // copy. Comparing the copy against validation cannot see it: both
+        // lack the new file. The source has to be re-examined too.
+        let dir = scratch("source-changed");
+        let src = dir.join("tree");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"aaa").unwrap();
+        let expected = hash::describe(&src).unwrap();
+
+        assert!(source_unchanged(&src, &expected).is_ok());
+
+        // A service writes into the directory mid-copy.
+        fs::write(src.join("new-job-991"), b"work that would be lost").unwrap();
+        let err = source_unchanged(&src, &expected).unwrap_err();
+        assert_eq!(err.law().unwrap().id, laws::SOURCE_CHANGED.id);
+        assert_eq!(err.exit_code(), crate::error::EXIT_INTEGRITY);
+
+        // And an edit to an existing file is caught the same way.
+        fs::remove_file(src.join("new-job-991")).unwrap();
+        fs::write(src.join("a.txt"), b"bbb").unwrap();
+        assert!(source_unchanged(&src, &expected).is_err());
+    }
+
+    #[test]
+    fn a_claimed_destination_cannot_be_silently_replaced() {
+        // rename(2) replaces its destination without complaint, so the
+        // "never overwrite" guarantee has to be an atomic claim rather than a
+        // preceding stat.
+        let dir = scratch("claim");
+        let src = dir.join("src.txt");
+        fs::write(&src, b"mine").unwrap();
+        let expected = hash::describe(&src).unwrap();
+
+        let dest = dir.join("dest.txt");
+        fs::write(&dest, b"someone else's").unwrap();
+        assert!(move_path(&src, &dest, &expected, MoveOptions::default()).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"someone else's");
+
+        // A directory destination is claimed with mkdir, which fails the same
+        // way when something is already there.
+        let src_dir = dir.join("src-tree");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join("x"), b"x").unwrap();
+        let expected = hash::describe(&src_dir).unwrap();
+        let dest_dir = dir.join("dest-tree");
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::write(dest_dir.join("occupant"), b"do not lose me").unwrap();
+        assert!(move_path(&src_dir, &dest_dir, &expected, MoveOptions::default()).is_err());
+        assert!(dest_dir.join("occupant").exists());
+        assert!(src_dir.join("x").exists());
     }
 
     #[test]

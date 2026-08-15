@@ -57,6 +57,11 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             .join(destination)
     };
 
+    // The same laws that governed taking it in govern handing it back:
+    // restoring into /tmp, into the vault, or into a session store would be
+    // qshelf undoing its own rules on the way out.
+    crate::validate::refuse_forbidden_locations(&destination, &ctx.vault)?;
+
     if destination.exists() || std::fs::symlink_metadata(&destination).is_ok() {
         return Err(Error::refused(laws::NEVER_OVERWRITE, &destination));
     }
@@ -100,11 +105,19 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if let Err(e) = std::fs::remove_dir(&payload)
         && e.kind() != std::io::ErrorKind::NotFound
     {
-        eprintln!(
-            "{} {} is not empty after the restore and was left in place: {e}",
-            style.yellow("warning:"),
-            payload.display()
-        );
+        // Something is still in the payload directory. `closed/` is documented
+        // as manifests-only and `restore` refuses closed items, so moving the
+        // item on now would strand real goods somewhere nothing will look for
+        // them. The item stays exactly where it is instead.
+        return Err(Error::env(format!(
+            "{} was restored to {}, but {} still holds something ({e}). \
+             The item has been left in {} so nothing is stranded — inspect it, \
+             then restore or close it explicitly.",
+            item.name,
+            destination.display(),
+            payload.display(),
+            item.state.dir_name()
+        )));
     }
 
     let outcome = format!("restored {}", crate::manifest::today());

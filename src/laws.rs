@@ -150,6 +150,34 @@ law!(
     "the cross-filesystem copy did not hash-match the original, so the original was left exactly where it was"
 );
 
+law!(
+    SOURCE_CHANGED,
+    "source-changed",
+    "QUARANTINE.md §1 law 1 (the original bytes are the thing being protected)",
+    "the original changed while it was being copied across filesystems, so removing it would destroy bytes that exist in no copy"
+);
+
+law!(
+    NAME_MUST_BE_UTF8,
+    "name-must-be-utf8",
+    "QUARANTINE.md §1 law 3 (provenance travels with the file)",
+    "this name is not valid UTF-8, and recording it would silently rename the very file the manifest promises to restore"
+);
+
+law!(
+    ITEM_NAME_INVALID,
+    "item-name-invalid",
+    "Rule 32 (explicit target, no unresolved path components)",
+    "an item name is a single directory name — `.`, `..` and path separators are not item names"
+);
+
+law!(
+    VAULT_ROOT_UNSAFE,
+    "vault-root-unsafe",
+    "QUARANTINE.md §2 (the vault is a dedicated directory)",
+    "this vault root is not a vault and is not empty, so qshelf will not take it over or change its permissions"
+);
+
 /// Every law, for the `qshelf laws` listing and for the test that asserts the
 /// identifiers stay unique.
 pub const ALL: &[Law] = &[
@@ -170,6 +198,10 @@ pub const ALL: &[Law] = &[
     ITEM_MUST_EXIST,
     ITEM_STATE,
     COPY_VERIFY_FAILED,
+    SOURCE_CHANGED,
+    NAME_MUST_BE_UTF8,
+    ITEM_NAME_INVALID,
+    VAULT_ROOT_UNSAFE,
 ];
 
 #[cfg(test)]

@@ -93,9 +93,7 @@ impl Manifest {
     }
 
     pub fn write_to(&self, path: &Path) -> Result<()> {
-        std::fs::write(path, self.render()).ctx(format!("writing {}", path.display()))?;
-        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .ctx(format!("restricting {} to 0600", path.display()))
+        write_atomically(path, &self.render())
     }
 
     /// Read a manifest back. Tolerant by design: a manifest an operator has
@@ -132,7 +130,13 @@ impl Manifest {
             } else if let Some(rest) = field(line, "by") {
                 manifest.by = rest.into();
             } else if let Some(rest) = field(line, "original path") {
-                manifest.original_path = decode_field(rest);
+                // First occurrence wins. Encoding already makes a second one
+                // impossible to inject through a file name; keeping the first
+                // means a hand-annotated manifest cannot accidentally redirect
+                // a restore either.
+                if manifest.original_path.is_empty() {
+                    manifest.original_path = decode_field(rest);
+                }
             } else if let Some(rest) = field(line, "sha256") {
                 parse_hash_line(rest, &mut manifest);
             } else if let Some(rest) = field(line, "reason") {
@@ -165,6 +169,18 @@ impl Manifest {
         Ok(manifest)
     }
 
+    /// Append a line to the manifest's record. Used for facts established
+    /// after the manifest was first written, such as the state of the payload
+    /// at the moment it was approval-deleted.
+    pub fn append_note(path: &Path, note: &str) -> Result<()> {
+        let mut text = std::fs::read_to_string(path).ctx(format!("reading {}", path.display()))?;
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&format!("- note: {}\n", one_line(note)));
+        write_atomically(path, &text)
+    }
+
     /// Record an outcome and rewrite the file, preserving everything else.
     pub fn set_outcome(path: &Path, outcome: &str, approved: Option<&str>) -> Result<()> {
         let text = std::fs::read_to_string(path).ctx(format!("reading {}", path.display()))?;
@@ -188,7 +204,7 @@ impl Manifest {
                 one_line(approved)
             ));
         }
-        std::fs::write(path, out).ctx(format!("writing {}", path.display()))
+        write_atomically(path, &out)
     }
 }
 
@@ -252,7 +268,15 @@ fn one_line(text: &str) -> String {
 /// first; [`decode_field`] is its exact inverse.
 pub fn encode_field(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
+    let last = text.chars().count().saturating_sub(1);
+    for (i, ch) in text.chars().enumerate() {
+        // A leading or trailing space would be eaten by the parser's `trim()`,
+        // which would silently restore `/work/data ` to `/work/data` — a
+        // different, empty path. Interior spaces are safe and stay readable.
+        if ch == ' ' && (i == 0 || i == last) {
+            out.push_str(r"\x20");
+            continue;
+        }
         match ch {
             '\\' => out.push_str(r"\\"),
             '\n' => out.push_str(r"\n"),
@@ -346,6 +370,41 @@ pub fn shell_quote(path: &Path) -> String {
 /// globs, usable when the binary is absent.
 pub fn restore_command(payload_path: &Path, original: &Path) -> String {
     format!("mv {} {}", shell_quote(payload_path), shell_quote(original))
+}
+
+/// Write a record through a temp file and `rename`, at mode 0600, flushing both
+/// the file and its directory.
+///
+/// The manifest is the truth (`QUARANTINE.md` §1 law 3): it is the only record
+/// of where a payload came from, and for an approval-deleted item it outlives
+/// the payload entirely. A plain `write` truncates first, so a full disk or a
+/// power loss mid-write destroys exactly the document that cannot be
+/// reconstructed. The ledger has always been written this way; the record that
+/// matters more should not be written more carelessly.
+pub fn write_atomically(path: &Path, contents: &str) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let tmp = path.with_extension("md.tmp");
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .ctx(format!("creating {}", tmp.display()))?;
+        file.write_all(contents.as_bytes())
+            .ctx(format!("writing {}", tmp.display()))?;
+        file.sync_all().ctx(format!("flushing {}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, path).ctx(format!("replacing {}", path.display()))?;
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 /// The stamp used in `outcome:` lines.

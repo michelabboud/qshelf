@@ -16,6 +16,11 @@ use crate::timefmt;
 use crate::validate::{self, Validation};
 use crate::vault::{self, State};
 
+/// The `move:` value a manifest carries between being written and the move
+/// completing. Visible in the vault only if the move failed, which is exactly
+/// when someone needs to know it never ran.
+const PENDING_MOVE: &str = "pending — this manifest was written before the move ran";
+
 pub struct Args {
     pub path: PathBuf,
     pub reason: String,
@@ -47,35 +52,31 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     );
     let task = vault::slugify(&args.task.clone().unwrap_or_default(), "adhoc");
 
-    let item = ctx.vault.allocate_item_dir(&date, &system, &task)?;
+    // Allocation scans all four state directories and then claims a name. Under
+    // the ledger lock, because a concurrent `hold` renaming an item from inbox/
+    // to held/ mid-scan would be seen in neither, and the name would be handed
+    // out twice.
+    let item = index::with_lock(&ctx.vault, || {
+        ctx.vault.allocate_item_dir(&date, &system, &task)
+    })?;
     let name = validation.file_name();
     let destination = item.payload_dir().join(&name);
 
-    let move_kind = match movefs::move_path(
-        &validation.target,
-        &destination,
-        &validation.entries,
-        MoveOptions::from_env(),
-    ) {
-        Ok(kind) => kind,
-        Err(e) => {
-            // The item directory was claimed a moment ago and nothing ever
-            // landed in it. Both removals are `remove_dir`, which refuses a
-            // non-empty directory — so if anything did land there despite the
-            // error, it stays, and stays visible to `list`.
-            let _ = std::fs::remove_dir(item.payload_dir());
-            let _ = std::fs::remove_dir(&item.dir);
-            return Err(e);
-        }
-    };
-
-    println!("{}", style.bold("quarantine — the move, alone"));
-    detail(style, "item", &item.name);
-    detail(style, "move", move_kind.as_str());
-
-    // ---- Phase 3: the record ---------------------------------------------
+    // The manifest is written BEFORE the move, not after.
+    //
+    // A payload with no manifest is anonymous: the one thing that makes it
+    // restorable — where it came from — exists nowhere but the operator's
+    // shell history. And the likeliest failure for a quarantine vault is a
+    // full disk, where `rename(2)` succeeds (renames need no space) and the
+    // manifest write then fails, producing exactly that. Every field except
+    // the move kind is known before the move, so writing first costs nothing
+    // and the manifest is updated with the outcome immediately after.
+    //
+    // The reverse failure is harmless by comparison: a manifest describing a
+    // move that did not happen is removed below, and even if that removal
+    // fails it is a visible, empty, explicable item.
     let restore = manifest::restore_command(&destination, &validation.target);
-    let manifest = Manifest {
+    let mut manifest = Manifest {
         when: timefmt::fmt_datetime_utc(now),
         by: ctx.identity.clone(),
         original_path: validation.target.display().to_string(),
@@ -91,11 +92,40 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         task,
         system,
         git_check_ignore: validation.git.summary(),
-        move_kind: move_kind.as_str().to_string(),
+        move_kind: PENDING_MOVE.to_string(),
         notes: validation.notes.clone(),
         approved: None,
         entries: validation.entries.clone(),
     };
+    manifest.write_to(&item.manifest_path())?;
+
+    // ---- Phase 2: the move, as the sole mutating operation ---------------
+    let move_kind = match movefs::move_path(
+        &validation.target,
+        &destination,
+        &validation.entries,
+        MoveOptions::from_env(),
+    ) {
+        Ok(kind) => kind,
+        Err(e) => {
+            // Nothing moved, so the record of a move must not survive. All
+            // three removals are single-file or non-recursive: the manifest
+            // this invocation wrote a moment ago, then two empty directories.
+            // If anything unexpected is in the way, it stays, and `list` shows
+            // it.
+            let _ = std::fs::remove_file(item.manifest_path());
+            let _ = std::fs::remove_dir(item.payload_dir());
+            let _ = std::fs::remove_dir(&item.dir);
+            return Err(e);
+        }
+    };
+
+    println!("{}", style.bold("quarantine — the move, alone"));
+    detail(style, "item", &item.name);
+    detail(style, "move", move_kind.as_str());
+
+    // ---- Phase 3: the record is completed --------------------------------
+    manifest.move_kind = move_kind.as_str().to_string();
     manifest.write_to(&item.manifest_path())?;
 
     index::append(

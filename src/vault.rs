@@ -136,7 +136,59 @@ impl Vault {
         Ok(PathBuf::from(home).join(".quarantine"))
     }
 
+    /// Is this root safe to treat as a vault?
+    ///
+    /// `ensure_layout` chmods the root to 0700 and creates five entries inside
+    /// it, on EVERY invocation — including read-only ones like `status`. A
+    /// mistyped `QSHELF_ROOT=/home` would therefore lock every other user out
+    /// of their home directory and litter it, without anyone asking for a
+    /// destructive operation at all. So a root is only adopted if it is `/`-
+    /// safe, is not a home directory, and is either absent, empty, or already
+    /// recognisably a vault.
+    fn check_root_is_adoptable(&self) -> Result<()> {
+        if self.root.parent().is_none() {
+            return Err(Error::refused(laws::VAULT_ROOT_UNSAFE, &self.root)
+                .with_detail("the filesystem root is not a vault"));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+            && self.root.as_os_str() == home
+        {
+            return Err(Error::refused(laws::VAULT_ROOT_UNSAFE, &self.root)
+                .with_detail("a home directory is not a vault"));
+        }
+
+        let entries = match fs::read_dir(&self.root) {
+            // Absent: we are about to create it, which is fine.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Error::io(format!("reading {}", self.root.display()), e)),
+            Ok(entries) => entries,
+        };
+
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.ctx(format!("reading an entry of {}", self.root.display()))?;
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        // Empty, or carrying something only a vault carries.
+        let looks_like_a_vault = names.is_empty()
+            || names.iter().any(|n| n == "INDEX.md")
+            || State::ALL
+                .iter()
+                .any(|s| names.iter().any(|n| n == s.dir_name()));
+        if looks_like_a_vault {
+            Ok(())
+        } else {
+            Err(
+                Error::refused(laws::VAULT_ROOT_UNSAFE, &self.root).with_detail(format!(
+                    "it holds {} unrelated entries; point QSHELF_ROOT at a dedicated directory",
+                    names.len()
+                )),
+            )
+        }
+    }
+
     fn ensure_layout(&mut self) -> Result<()> {
+        self.check_root_is_adoptable()?;
         self.ensure_dir(&self.root.clone())?;
         for state in State::ALL {
             self.ensure_dir(&self.root.join(state.dir_name()))?;
@@ -265,6 +317,13 @@ impl Vault {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| name.to_string());
+        // `Path::new("..").file_name()` is None, so the fallback above would
+        // otherwise hand back the literal `..` — and `inbox/..` IS a directory,
+        // which would make the vault root itself look like an item to every
+        // verb including the deleting one.
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            return Err(Error::refused_str(laws::ITEM_NAME_INVALID, name));
+        }
         for state in State::ALL {
             let dir = self.state_dir(state).join(&name);
             // A symlink is not an item, for the same reason it is not a

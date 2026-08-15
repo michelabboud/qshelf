@@ -42,9 +42,15 @@ impl Entry {
 
 /// Hold an exclusive advisory lock for the duration of `f`.
 ///
+/// Also used to serialise item-name allocation, which reads four directories
+/// and must not interleave with another lane moving an item between two of
+/// them. Never call this from inside `f`: `flock` is per open file
+/// description, so a nested call would take a second lock rather than
+/// re-entering, and two processes doing it could deadlock.
+///
 /// The lock is released when the file handle drops, including on panic and on
 /// process death, so a crashed lane can never wedge the ledger.
-fn with_lock<T>(vault: &Vault, f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub fn with_lock<T>(vault: &Vault, f: impl FnOnce() -> Result<T>) -> Result<T> {
     let path = vault.index_lock_path();
     let lock = OpenOptions::new()
         .create(true)
@@ -103,7 +109,11 @@ pub fn set_status(vault: &Vault, item: &str, status: &str) -> Result<bool> {
         let mut found = false;
         let mut out = String::with_capacity(text.len());
         for line in text.lines() {
-            if line.contains(&needle) {
+            // `is_row`, not just the needle: a hand-written note — or a row
+            // whose ORIGINAL PATH happens to embed ` · <some-item> · `, which
+            // is a legal file name — must not have its trailing field
+            // rewritten.
+            if is_row(line) && line.contains(&needle) {
                 found = true;
                 out.push_str(&replace_status(line, status));
             } else {
@@ -147,9 +157,20 @@ fn replace_status(line: &str, status: &str) -> String {
 /// Write through a temp file and `rename`, so a ledger is never observed
 /// half-written — not even by a reader that ignores the lock.
 fn write_atomically(path: &Path, contents: &str) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
     let tmp = path.with_extension("md.tmp");
     {
-        let mut file = File::create(&tmp).ctx(format!("creating {}", tmp.display()))?;
+        // 0600 explicitly: `File::create` would take the umask default,
+        // usually 0644, and the rename would then carry that mode onto the
+        // ledger — quietly undoing the 0600 the vault set when it created it.
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .ctx(format!("creating {}", tmp.display()))?;
         file.write_all(contents.as_bytes())
             .ctx(format!("writing {}", tmp.display()))?;
         file.sync_all().ctx(format!("flushing {}", tmp.display()))?;
@@ -158,7 +179,13 @@ fn write_atomically(path: &Path, contents: &str) -> Result<()> {
         "replacing {} with {}",
         path.display(),
         tmp.display()
-    ))
+    ))?;
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 /// Read every ledger row (used by `status` for a consistency cross-check).
