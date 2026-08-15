@@ -84,8 +84,15 @@ fn the_transcript_law_holds_even_with_no_home_in_the_environment() {
 
 /// Finding #8: the location laws governed what could be taken in but not where
 /// `restore --to` could hand it back.
+///
+/// **Replaced in the 2026-08-15 fix round.** The original version of this test
+/// passed only already-canonical paths, so it proved `refuse_forbidden_locations`
+/// was *called* and not that it could not be *evaded* — and two documented
+/// bypasses (`..` and a symlinked parent) were green against it. The property
+/// version lives in `tests/fix_round.rs::q5_*`, which passes hostile paths.
+/// This one is kept as the control it always was, and says so.
 #[test]
-fn restore_to_obeys_the_same_location_laws_as_put() {
+fn restore_to_obeys_the_location_laws_for_canonical_paths_control_only() {
     let vault = TestVault::new("reg-restore-to");
     vault.write("a.txt", "x");
     vault.run(["put", "a.txt", "--reason", "x"]).assert_ok();
@@ -129,6 +136,8 @@ fn a_root_that_is_not_a_vault_is_refused_before_anything_is_chmodded() {
 
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("law: vault-root-unsafe"));
+    // Since the fix round the rule is a versioned sentinel, not a guess from
+    // directory names — see tests/fix_round.rs::q1_*.
     assert_eq!(
         std::fs::metadata(&not_a_vault)
             .unwrap()

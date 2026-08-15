@@ -27,7 +27,8 @@
 //! must still be able to set a file aside.
 
 use std::fmt;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::config::{TelefoxConfig, WarnBackendKind};
 
@@ -142,25 +143,20 @@ impl TelefoxBackend {
         TelefoxBackend { config }
     }
 
-    /// Substitute `{target}` and `{message}` in the argument template.
-    fn expand(&self, event: &WarnEvent) -> (Vec<String>, Option<String>) {
-        let message = event.render();
-        let mut args = Vec::with_capacity(self.config.args.len());
-        let mut used_message_placeholder = false;
-        for arg in &self.config.args {
-            if arg.contains("{message}") {
-                used_message_placeholder = true;
-            }
-            args.push(
-                arg.replace("{target}", &self.config.target)
-                    .replace("{message}", &message),
-            );
-        }
-        // No `{message}` in the template means the message goes on stdin —
-        // which is also the better default, since argv is world-readable in
-        // `ps` and a warning line carries paths.
-        let stdin = (!used_message_placeholder).then_some(message);
-        (args, stdin)
+    /// Substitute `{target}` in the argument template.
+    ///
+    /// `{message}` is deliberately NOT substituted — the config parser rejects
+    /// it. argv is readable by every process on the machine through `ps`, and
+    /// a warning line carries paths and the operator's reason. The message has
+    /// exactly one channel: the child's stdin.
+    fn expand(&self, event: &WarnEvent) -> (Vec<String>, String) {
+        let args = self
+            .config
+            .args
+            .iter()
+            .map(|arg| arg.replace("{target}", &self.config.target))
+            .collect();
+        (args, event.render())
     }
 }
 
@@ -174,7 +170,7 @@ impl WarnBackend for TelefoxBackend {
             )));
         }
 
-        let (args, stdin_payload) = self.expand(event);
+        let (args, message) = self.expand(event);
         let mut command = Command::new(&self.config.command);
         command
             .args(&args)
@@ -183,30 +179,65 @@ impl WarnBackend for TelefoxBackend {
             // process, so nothing it writes can influence it.
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .stdin(if stdin_payload.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            });
+            .stdin(Stdio::piped());
 
         let mut child = command.spawn().map_err(|e| {
             WarnError::Unusable(format!("could not run `{}`: {e}", self.config.command))
         })?;
 
-        if let Some(payload) = stdin_payload {
+        // A stdin write failure means the backend never received the warning,
+        // so it is a failed delivery rather than something to shrug at. It is
+        // still non-blocking — every path out of this function is reported and
+        // swallowed by `Warner::warn`.
+        let mut delivery: Result<(), WarnError> = Ok(());
+        {
             use std::io::Write as _;
-            if let Some(mut pipe) = child.stdin.take() {
-                let _ = pipe.write_all(payload.as_bytes());
-                let _ = pipe.write_all(b"\n");
-                // Dropping the pipe closes it, which the child needs to see.
+            match child.stdin.take() {
+                Some(mut pipe) => {
+                    if let Err(e) = pipe
+                        .write_all(message.as_bytes())
+                        .and_then(|()| pipe.write_all(b"\n"))
+                    {
+                        delivery = Err(WarnError::Failed(format!(
+                            "writing the warning to `{}`'s stdin failed: {e}",
+                            self.config.command
+                        )));
+                    }
+                    // Dropping the pipe closes it, which the child needs to see.
+                }
+                None => {
+                    delivery = Err(WarnError::Failed(format!(
+                        "`{}` gave no stdin to write the warning to",
+                        self.config.command
+                    )));
+                }
             }
         }
 
-        // `status()` yields an ExitStatus — an integer. Not `output()`, which
-        // would hand this process bytes the child chose.
-        let status = child.wait().map_err(|e| {
-            WarnError::Failed(format!("waiting for `{}` failed: {e}", self.config.command))
-        })?;
+        // A bounded wait. ADR 0005 said a warning must never block the work;
+        // v0.2.0 made that true of failures and of the exit code but not of
+        // wall-clock, so a backend blocked on a network could pin the lane
+        // forever AFTER the quarantine was durably done.
+        let status =
+            match wait_with_timeout(&mut child, Duration::from_secs(self.config.timeout_secs)) {
+                Ok(Some(status)) => status,
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(WarnError::Failed(format!(
+                        "`{}` did not finish within {}s and was killed",
+                        self.config.command, self.config.timeout_secs
+                    )));
+                }
+                Err(e) => {
+                    return Err(WarnError::Failed(format!(
+                        "waiting for `{}` failed: {e}",
+                        self.config.command
+                    )));
+                }
+            };
+
+        delivery?;
 
         if status.success() {
             Ok(())
@@ -231,6 +262,27 @@ impl WarnBackend for TelefoxBackend {
         } else {
             format!("telefox → {}", self.config.target)
         }
+    }
+}
+
+/// Poll for the child to exit, up to `limit`. `Ok(None)` means the limit
+/// expired and the child is still running.
+///
+/// `try_wait` in a poll loop rather than a signal-based alarm: the process may
+/// be in the middle of a quarantine, and installing signal handlers in a
+/// safety tool to time out a notification would be a poor trade. The poll
+/// interval is short enough to be invisible and long enough not to spin.
+fn wait_with_timeout(child: &mut Child, limit: Duration) -> std::io::Result<Option<ExitStatus>> {
+    const POLL: Duration = Duration::from_millis(20);
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(POLL);
     }
 }
 
@@ -323,25 +375,69 @@ mod tests {
     }
 
     #[test]
-    fn the_message_goes_on_stdin_unless_the_template_asks_for_it() {
+    fn the_message_only_ever_goes_on_stdin() {
+        // v0.2.0 let a template put the message in argv. argv is readable by
+        // every process on the machine through `ps`, and a warning line
+        // carries paths and the operator's reason — so the config parser now
+        // rejects `{message}` and this function no longer substitutes it.
         let backend = TelefoxBackend::new(TelefoxConfig {
             command: "telefox".into(),
             target: "dm:michel".into(),
             args: vec!["send".into(), "--chat".into(), "{target}".into()],
+            ..TelefoxConfig::default()
         });
-        let (args, stdin) = backend.expand(&event());
+        let (args, message) = backend.expand(&event());
         assert_eq!(args, vec!["send", "--chat", "dm:michel"]);
-        assert!(stdin.is_some(), "no {{message}} placeholder means stdin");
+        assert!(message.contains("2026-08-15_x_gate10_01"));
 
+        // A stray `{message}` is left verbatim rather than expanded — it can
+        // only reach here if the parser was bypassed, and leaking the literal
+        // token is strictly better than leaking the warning into argv.
         let backend = TelefoxBackend::new(TelefoxConfig {
             command: "telefox".into(),
             target: "dm:michel".into(),
-            args: vec!["send".into(), "{target}".into(), "{message}".into()],
+            args: vec!["{message}".into()],
+            ..TelefoxConfig::default()
         });
-        let (args, stdin) = backend.expand(&event());
-        assert_eq!(args[1], "dm:michel");
-        assert!(args[2].contains("2026-08-15_x_gate10_01"));
-        assert!(stdin.is_none(), "an explicit placeholder means no stdin");
+        let (args, _) = backend.expand(&event());
+        assert_eq!(args, vec!["{message}"], "argv must never carry the warning");
+    }
+
+    #[test]
+    fn a_hung_backend_is_killed_rather_than_pinning_the_lane() {
+        // ADR 0005 said a warning must never block the work. v0.2.0 made that
+        // true of failures and of the exit code, but not of wall-clock: a
+        // backend blocked on a network pinned the process forever, AFTER the
+        // quarantine was durably done.
+        let backend = TelefoxBackend::new(TelefoxConfig {
+            command: "sleep".into(),
+            target: String::new(),
+            args: vec!["300".into()],
+            timeout_secs: 1,
+        });
+        let started = std::time::Instant::now();
+        let err = backend.send(&event()).unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(20),
+            "the wait must be bounded; took {elapsed:?}"
+        );
+        assert!(
+            err.to_string().contains("did not finish within 1s"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_backend_that_finishes_promptly_is_not_killed() {
+        let backend = TelefoxBackend::new(TelefoxConfig {
+            command: "true".into(),
+            target: String::new(),
+            args: vec!["ignored".into()],
+            timeout_secs: 30,
+        });
+        assert!(backend.send(&event()).is_ok());
     }
 
     #[test]
@@ -350,6 +446,7 @@ mod tests {
             command: "telefox".into(),
             target: "dm:michel".into(),
             args: Vec::new(),
+            ..TelefoxConfig::default()
         });
         let err = backend.send(&event()).unwrap_err();
         assert!(matches!(err, WarnError::Unusable(_)));
@@ -365,7 +462,8 @@ mod tests {
             backends: vec![Box::new(TelefoxBackend::new(TelefoxConfig {
                 command: "qshelf-no-such-command-exists".into(),
                 target: "x".into(),
-                args: vec!["{message}".into()],
+                args: vec!["--send".into()],
+                ..TelefoxConfig::default()
             }))],
         };
         warner.warn(&event());
@@ -379,6 +477,7 @@ mod tests {
                 command: "telefox".into(),
                 target: "dm:michel".into(),
                 args: vec!["send".into()],
+                ..TelefoxConfig::default()
             },
         };
         let warner = Warner::from_config(&config);

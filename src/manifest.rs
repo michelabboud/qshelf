@@ -47,8 +47,14 @@ impl Manifest {
     pub fn render(&self) -> String {
         let mut out = String::new();
         out.push_str("# Quarantine manifest\n");
-        out.push_str(&format!("- when: {}\n", self.when));
-        out.push_str(&format!("- by: {}\n", self.by));
+        out.push_str(&format!("- when: {}\n", encode_field(&self.when)));
+        // Q7: EVERY field is encoded, not just the paths. `--by` was trimmed
+        // but not encoded, so an identity containing a newline plus
+        // `- original path: /somewhere/else` injected an earlier field — and
+        // the parser took the first occurrence, so `restore` targeted the
+        // injected path. Encoding closes it at the writer; the duplicate-field
+        // rejection in `load` closes it at the reader too.
+        out.push_str(&format!("- by: {}\n", encode_field(&self.by)));
         out.push_str(&format!(
             "- original path: {}\n",
             encode_field(&self.original_path)
@@ -57,25 +63,35 @@ impl Manifest {
             "- sha256: {}  · size: {}  · mtime: {}\n",
             self.sha256, self.size, self.mtime
         ));
-        out.push_str(&format!("- reason: {}\n", one_line(&self.reason)));
-        out.push_str(&format!("- restore: {}\n", self.restore));
-        out.push_str(&format!("- notified: {}\n", self.notified));
-        out.push_str(&format!("- outcome: {}\n", self.outcome));
+        out.push_str(&format!(
+            "- reason: {}\n",
+            encode_field(&one_line(&self.reason))
+        ));
+        out.push_str(&format!("- restore: {}\n", encode_field(&self.restore)));
+        out.push_str(&format!("- notified: {}\n", encode_field(&self.notified)));
+        out.push_str(&format!("- outcome: {}\n", encode_field(&self.outcome)));
 
         out.push_str("\n## Validation record (informational — never authorization)\n");
-        out.push_str(&format!("- tool: {}\n", self.tool));
-        out.push_str(&format!("- item: {}\n", self.item));
+        out.push_str(&format!("- tool: {}\n", encode_field(&self.tool)));
+        out.push_str(&format!("- item: {}\n", encode_field(&self.item)));
         out.push_str(&format!(
             "- task: {} · system: {}\n",
-            self.task, self.system
+            encode_field(&self.task),
+            encode_field(&self.system)
         ));
-        out.push_str(&format!("- git check-ignore: {}\n", self.git_check_ignore));
-        out.push_str(&format!("- move: {}\n", self.move_kind));
+        out.push_str(&format!(
+            "- git check-ignore: {}\n",
+            encode_field(&self.git_check_ignore)
+        ));
+        out.push_str(&format!("- move: {}\n", encode_field(&self.move_kind)));
         if let Some(approved) = &self.approved {
-            out.push_str(&format!("- approved (verbatim): {}\n", one_line(approved)));
+            out.push_str(&format!(
+                "- approved (verbatim): {}\n",
+                encode_field(&one_line(approved))
+            ));
         }
         for note in &self.notes {
-            out.push_str(&format!("- note: {}\n", one_line(note)));
+            out.push_str(&format!("- note: {}\n", encode_field(&one_line(note))));
         }
 
         out.push_str("\n## Payload manifest\n\n");
@@ -123,32 +139,40 @@ impl Manifest {
             entries: Vec::new(),
         };
 
+        let mut seen_original_path = false;
         for line in text.lines() {
             let line = line.trim();
             if let Some(rest) = field(line, "when") {
                 manifest.when = rest.into();
             } else if let Some(rest) = field(line, "by") {
-                manifest.by = rest.into();
+                manifest.by = decode_field(rest);
             } else if let Some(rest) = field(line, "original path") {
-                // First occurrence wins. Encoding already makes a second one
-                // impossible to inject through a file name; keeping the first
-                // means a hand-annotated manifest cannot accidentally redirect
-                // a restore either.
-                if manifest.original_path.is_empty() {
-                    manifest.original_path = decode_field(rest);
+                // Q7: a SECOND occurrence is refused outright rather than
+                // resolved by a first-wins rule. First-wins is precisely how
+                // the identity injection landed: an injected line appeared
+                // ABOVE the real one. A manifest with two of these is not a
+                // manifest whose meaning anyone should guess at.
+                if seen_original_path {
+                    return Err(Error::env(format!(
+                        "{} has more than one `original path:` line — refusing to guess which \
+                         one is real. A manifest is a record, not a negotiation.",
+                        path.display()
+                    )));
                 }
+                seen_original_path = true;
+                manifest.original_path = decode_field(rest);
             } else if let Some(rest) = field(line, "sha256") {
                 parse_hash_line(rest, &mut manifest);
             } else if let Some(rest) = field(line, "reason") {
-                manifest.reason = rest.into();
+                manifest.reason = decode_field(rest);
             } else if let Some(rest) = field(line, "restore") {
-                manifest.restore = rest.into();
+                manifest.restore = decode_field(rest);
             } else if let Some(rest) = field(line, "notified") {
                 manifest.notified = rest.into();
             } else if let Some(rest) = field(line, "outcome") {
-                manifest.outcome = rest.into();
+                manifest.outcome = decode_field(rest);
             } else if let Some(rest) = field(line, "item") {
-                manifest.item = rest.into();
+                manifest.item = decode_field(rest);
             } else if let Some(rest) = field(line, "note") {
                 manifest.notes.push(rest.into());
             } else if let Some(rest) = field(line, "approved (verbatim)") {

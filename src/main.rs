@@ -23,8 +23,11 @@ use qshelf::warn::Warner;
     long_about = "qshelf sets files aside in ~/.quarantine instead of deleting them.\n\n\
         Validation always runs first and alone; the move is always the sole mutating\n\
         operation of its phase; the only verb that deletes anything refuses without a\n\
-        written approval naming Michel. Judgment stays with you (WHETHER, and --reason);\n\
-        the mechanics live here; the final deletion stays with Michel.\n\n\
+        written attestation naming Michel.\n\n\
+        That attestation is FRICTION plus an audit record, not authentication: any\n\
+        caller can write one, and what it buys is that the words are preserved in the\n\
+        manifest for Michel to read afterwards. Treat it as a signature line, not a lock.\n\n\
+        Judgment stays with you (WHETHER, and --reason); the mechanics live here.\n\n\
         Vault root: $QSHELF_ROOT, else ~/.quarantine."
 )]
 struct Cli {
@@ -132,6 +135,11 @@ struct CloseArgs {
 
     /// Michel's approval, recorded verbatim in the manifest. Required by
     /// --outcome deleted, and it must name him.
+    ///
+    /// This is friction plus an audit record — NOT authentication. Any caller
+    /// can supply a string containing "Michel"; what the gate buys is that the
+    /// words are preserved for him to read afterwards, and that destroying
+    /// something takes a deliberate sentence rather than a flag.
     #[arg(long)]
     approved: Option<String>,
 }
@@ -169,7 +177,11 @@ fn run(cli: Cli, style: Style) -> Result<(), Error> {
     };
 
     let vault = Vault::open()?;
-    let config = Config::load(vault.root())?;
+    // A configuration file whose only job is choosing where warning lines go
+    // must NEVER stop someone quarantining or recovering a file. A parse error
+    // degrades to defaults (stderr-only) and is reported loudly; it does not
+    // abort the command. See ADR 0006.
+    let config = Config::load_or_degrade(vault.root());
     let ctx = Ctx {
         warner: Warner::from_config(&config.warn),
         vault,

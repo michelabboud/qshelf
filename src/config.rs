@@ -44,7 +44,14 @@ pub struct TelefoxConfig {
     /// Empty means the backend is inert: qshelf does not know telefox's
     /// command line and will not invent one.
     pub args: Vec<String>,
+    /// How long to wait for the backend before killing it. A wedged or
+    /// network-blocked backend must not pin the lane after the quarantine is
+    /// already durably done.
+    pub timeout_secs: u64,
 }
+
+/// Default bound on a warning delivery, in seconds.
+pub const DEFAULT_WARN_TIMEOUT_SECS: u64 = 10;
 
 impl Default for TelefoxConfig {
     fn default() -> Self {
@@ -52,6 +59,7 @@ impl Default for TelefoxConfig {
             command: "telefox".to_string(),
             target: String::new(),
             args: Vec::new(),
+            timeout_secs: DEFAULT_WARN_TIMEOUT_SECS,
         }
     }
 }
@@ -73,9 +81,46 @@ pub struct Config {
 impl Config {
     pub const FILE_NAME: &'static str = "config.toml";
 
-    /// Read the vault's config. A missing file is the normal case and yields
-    /// defaults.
-    pub fn load(vault_root: &Path) -> Result<Config> {
+    /// Read the vault's config, degrading to defaults on any problem.
+    ///
+    /// **This function cannot fail.** A malformed, unreadable or
+    /// permission-denied config yields stderr-only warnings plus a loud entry
+    /// in `warnings`, and every verb proceeds. The alternative — what v0.2.0
+    /// did — was that a fat-fingered bare value in an optional notification
+    /// file locked the operator out of `restore` at 3am, which is precisely
+    /// the shape of failure this tool exists to prevent (ADR 0006).
+    pub fn load_or_degrade(vault_root: &Path) -> Config {
+        let path = vault_root.join(Self::FILE_NAME);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Config::default(),
+            Err(e) => {
+                let mut config = Config::default();
+                config.warnings.push(format!(
+                    "{} could not be read ({e}) — continuing with stderr-only warnings; \
+                     every verb still works",
+                    path.display()
+                ));
+                return config;
+            }
+        };
+        match Self::parse(&text) {
+            Ok(config) => config,
+            Err(e) => {
+                let mut config = Config::default();
+                config.warnings.push(format!(
+                    "{} is not usable: {e} — continuing with stderr-only warnings; \
+                     every verb still works, and nothing else reads this file",
+                    path.display()
+                ));
+                config
+            }
+        }
+    }
+
+    /// Strict read, for tests and for a future `qshelf config check` verb.
+    /// Production code uses [`Config::load_or_degrade`].
+    pub fn load_strict(vault_root: &Path) -> Result<Config> {
         let path = vault_root.join(Self::FILE_NAME);
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
@@ -113,7 +158,7 @@ impl Config {
 
         if let Some(telefox) = tables.get("warn.telefox") {
             for key in telefox.keys() {
-                if !matches!(key.as_str(), "command" | "target" | "args") {
+                if !matches!(key.as_str(), "command" | "target" | "args" | "timeout_secs") {
                     config.warnings.push(format!(
                         "[warn.telefox] has an unknown key `{key}`, ignored"
                     ));
@@ -126,7 +171,35 @@ impl Config {
                 config.warn.telefox.target = value.as_string("warn.telefox.target")?;
             }
             if let Some(value) = telefox.get("args") {
-                config.warn.telefox.args = value.as_array("warn.telefox.args")?;
+                let args = value.as_array("warn.telefox.args")?;
+                // Q8: argv is world-readable through `ps`, and a warning line
+                // carries paths and the operator's reason. stdin is the only
+                // message channel; a template asking for the message in argv
+                // is a configuration error, not a supported mode.
+                if args.iter().any(|a| a.contains("{message}")) {
+                    return Err(
+                        "[warn.telefox] args must not contain `{message}`: the warning is \
+                         written to the backend's stdin, because argv is readable by every \
+                         process on the machine through `ps`"
+                            .to_string(),
+                    );
+                }
+                config.warn.telefox.args = args;
+            }
+            if let Some(value) = telefox.get("timeout_secs") {
+                let raw = value.as_string("warn.telefox.timeout_secs")?;
+                config.warn.telefox.timeout_secs = raw.parse::<u64>().map_err(|_| {
+                    format!(
+                        "[warn.telefox] timeout_secs = \"{raw}\" is not a whole number of seconds"
+                    )
+                })?;
+                if config.warn.telefox.timeout_secs == 0 {
+                    return Err(
+                        "[warn.telefox] timeout_secs must be at least 1 — a zero timeout \
+                         would kill every warning before it could be delivered"
+                            .to_string(),
+                    );
+                }
             }
         }
 
@@ -165,9 +238,14 @@ impl Value {
 
 type Table = BTreeMap<String, Value>;
 
+/// The only tables qshelf's config has. Anything else is a typo, and a typo
+/// that silently disables a warning channel is worse than an error.
+const KNOWN_TABLES: &[&str] = &["warn", "warn.telefox"];
+
 /// Parse the accepted subset, refusing anything else by line number.
 fn parse_tables(text: &str) -> std::result::Result<BTreeMap<String, Table>, String> {
     let mut tables: BTreeMap<String, Table> = BTreeMap::new();
+    let mut seen_tables: Vec<String> = Vec::new();
     let mut current = String::new();
 
     for (number, raw) in text.lines().enumerate() {
@@ -189,6 +267,22 @@ fn parse_tables(text: &str) -> std::result::Result<BTreeMap<String, Table>, Stri
                 ));
             }
             current = name.trim_matches('"').to_string();
+            // Duplicate table headers merged silently before; TOML rejects
+            // them, and a merged table is a config nobody wrote.
+            if seen_tables.contains(&current) {
+                return Err(format!(
+                    "line {at}: [{current}] appears twice — TOML forbids a duplicate table header"
+                ));
+            }
+            // Unknown tables were previously ignored in full, so `[warning]`
+            // instead of `[warn]` silently disabled the configured backend.
+            if !KNOWN_TABLES.contains(&current.as_str()) {
+                return Err(format!(
+                    "line {at}: [{current}] is not a table qshelf's config has; known tables are {}",
+                    KNOWN_TABLES.join(", ")
+                ));
+            }
+            seen_tables.push(current.clone());
             tables.entry(current.clone()).or_default();
             continue;
         }
@@ -206,6 +300,15 @@ fn parse_tables(text: &str) -> std::result::Result<BTreeMap<String, Table>, Stri
             ));
         }
         let value = parse_value(value.trim(), at)?;
+        // Real TOML rejects a duplicate key, and so must this. Silently taking
+        // the last one means an operator who edited a file twice gets a config
+        // that is neither of the things they wrote.
+        if tables.get(&current).is_some_and(|t| t.contains_key(&key)) {
+            return Err(format!(
+                "line {at}: `{key}` is set twice in [{current}] — TOML forbids a duplicate key, \
+                 and qshelf will not guess which one you meant"
+            ));
+        }
         tables
             .entry(current.clone())
             .or_default()

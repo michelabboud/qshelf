@@ -102,9 +102,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
 
     // ---- Phase 2: the move, as the sole mutating operation ---------------
     let move_kind = match movefs::move_path(
-        &validation.target,
+        validation.authorize_move(),
         &destination,
-        &validation.entries,
         MoveOptions::from_env(),
     ) {
         Ok(kind) => kind,
@@ -126,8 +125,27 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     detail(style, "move", move_kind.as_str());
 
     // ---- Phase 3: the record is completed --------------------------------
+    //
+    // From here on the payload HAS MOVED. Any failure below is a
+    // record-keeping failure, not a quarantine failure, and it must not read
+    // like one: an agent whose contract keys on the exit code would otherwise
+    // conclude the file is still where it was. Every error from here is
+    // prefixed with what actually happened.
+    let moved_notice = |e: crate::error::Error| -> crate::error::Error {
+        eprintln!(
+            "{} THE MOVE ALREADY HAPPENED — {} is now at {}. The failure below is about \
+             RECORDING it, not about moving it.",
+            style.yellow("warning:"),
+            validation.target.display(),
+            destination.display()
+        );
+        e
+    };
+
     manifest.move_kind = move_kind.as_str().to_string();
-    manifest.write_to(&item.manifest_path())?;
+    manifest
+        .write_to(&item.manifest_path())
+        .map_err(moved_notice)?;
 
     index::append(
         &ctx.vault,
@@ -137,10 +155,14 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             // Encoded so a path containing a newline cannot split one ledger
             // row into two.
             original_path: manifest::encode_field(&validation.target.display().to_string()),
-            by: ctx.identity.clone(),
+            // Encoded for the same reason the manifest fields are: an
+            // identity carrying a newline would otherwise split one ledger row
+            // into two.
+            by: manifest::encode_field(&ctx.identity),
             status: State::Inbox.index_status().to_string(),
         },
-    )?;
+    )
+    .map_err(moved_notice)?;
 
     println!("{}", style.bold("record"));
     detail(

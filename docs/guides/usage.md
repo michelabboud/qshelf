@@ -10,9 +10,13 @@ why, is a judgment call that stays with the operator: the `--reason` flag
 exists because that sentence must be written down, not skipped. `qshelf`
 itself only enforces the mechanics — validate first, move once, record
 always — and it enforces them the same way every time, whoever is running
-it. Final deletion out of the vault is a separate, harder step and it stays
-with Michel: nothing in this tool deletes anything without an approval
-attestation that names him.
+it. Final deletion out of the vault is a separate, harder step: nothing in this
+tool deletes anything without an approval attestation that names Michel. Be
+precise about what that gate is, though — it is **friction plus an audit
+record, not authentication**. Any caller can write a string containing
+"Michel"; what the attestation buys is that the words are preserved verbatim
+in the manifest for him to read afterwards, and that destroying something
+requires a deliberate sentence rather than a flag.
 
 Reach for it whenever you are about to remove something and are not
 completely sure it is safe to remove — a suspicious `.env`, a stray backup,

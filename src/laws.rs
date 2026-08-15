@@ -178,6 +178,27 @@ law!(
     "this vault root is not a vault and is not empty, so qshelf will not take it over or change its permissions"
 );
 
+law!(
+    VAULT_ROOT_IN_TMP,
+    "vault-root-in-tmp",
+    "QUARANTINE.md §1 law 4",
+    "a vault under /tmp is eaten by a reboot, and a quarantine whose only copy lives there is a deletion with extra steps"
+);
+
+law!(
+    VAULT_ROOT_IN_REPO,
+    "vault-root-in-repo",
+    "QUARANTINE.md §1 law 4 (never inside a repo — git would see it)",
+    "a vault inside a repository is one git can stage, commit, publish or clean away"
+);
+
+law!(
+    SOURCE_SWAPPED,
+    "source-swapped",
+    "Rule 32 (evaluated validation must still describe the thing being acted on)",
+    "the target is no longer the same file that was validated — its device and inode changed under us"
+);
+
 /// Every law, for the `qshelf laws` listing and for the test that asserts the
 /// identifiers stay unique.
 pub const ALL: &[Law] = &[
@@ -202,6 +223,9 @@ pub const ALL: &[Law] = &[
     NAME_MUST_BE_UTF8,
     ITEM_NAME_INVALID,
     VAULT_ROOT_UNSAFE,
+    VAULT_ROOT_IN_TMP,
+    VAULT_ROOT_IN_REPO,
+    SOURCE_SWAPPED,
 ];
 
 #[cfg(test)]

@@ -40,7 +40,7 @@ pub const FILE_NAME: &str = "ledger.db";
 
 /// The whole schema, as one string, so it can be fingerprinted.
 pub const DDL: &str = "\
-CREATE TABLE items (
+CREATE TABLE IF NOT EXISTS items (
     item           TEXT PRIMARY KEY NOT NULL,
     state          TEXT NOT NULL,
     original_path  TEXT NOT NULL,
@@ -56,9 +56,9 @@ CREATE TABLE items (
     entry_count    INTEGER NOT NULL,
     manifest_path  TEXT NOT NULL
 );
-CREATE INDEX items_by_state ON items (state);
-CREATE INDEX items_by_original_path ON items (original_path);
-CREATE INDEX items_by_quarantined_at ON items (quarantined_at);
+CREATE INDEX IF NOT EXISTS items_by_state ON items (state);
+CREATE INDEX IF NOT EXISTS items_by_original_path ON items (original_path);
+CREATE INDEX IF NOT EXISTS items_by_quarantined_at ON items (quarantined_at);
 ";
 
 /// One row: everything a manifest says, flattened.
@@ -132,6 +132,19 @@ impl Ledger {
     }
 
     fn ensure_schema(&self) -> Result<()> {
+        // Two lanes quarantining at once BOTH used to read user_version = 0 and
+        // BOTH run the DDL; the loser failed with "table items already exists"
+        // and its row was silently dropped. Measured: 12 concurrent puts, 12
+        // items on disk, 7 rows in the index. Nothing was lost — the index is
+        // derived — but the index is supposed to be right.
+        //
+        // `busy_timeout` makes a lane wait rather than fail when another holds
+        // the write lock, and the create runs inside an IMMEDIATE transaction
+        // so the check and the create are one act.
+        self.connection
+            .busy_timeout(std::time::Duration::from_secs(10))
+            .map_err(|e| sql_error("setting a busy timeout on", &self.path, e))?;
+
         let version: i64 = self
             .connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -139,15 +152,31 @@ impl Ledger {
 
         match version {
             0 => {
-                // Fresh, or a file that predates versioning. `execute_batch`
-                // runs the whole DDL as one unit.
                 self.connection
-                    .execute_batch(DDL)
-                    .map_err(|e| sql_error("creating the schema in", &self.path, e))?;
-                self.connection
-                    .pragma_update(None, "user_version", SCHEMA_VERSION)
-                    .map_err(|e| sql_error("stamping the version of", &self.path, e))?;
-                Ok(())
+                    .execute_batch("BEGIN IMMEDIATE")
+                    .map_err(|e| sql_error("beginning a schema transaction on", &self.path, e))?;
+                // Re-read INSIDE the transaction: another lane may have created
+                // everything between our read above and this lock.
+                let inside: i64 = self
+                    .connection
+                    .query_row("PRAGMA user_version", [], |row| row.get(0))
+                    .map_err(|e| sql_error("reading user_version of", &self.path, e))?;
+                let result = if inside == 0 {
+                    self.connection
+                        .execute_batch(DDL)
+                        .and_then(|()| {
+                            self.connection
+                                .pragma_update(None, "user_version", SCHEMA_VERSION)
+                        })
+                        .map_err(|e| sql_error("creating the schema in", &self.path, e))
+                } else {
+                    Ok(())
+                };
+                let commit = self
+                    .connection
+                    .execute_batch("COMMIT")
+                    .map_err(|e| sql_error("committing the schema of", &self.path, e));
+                result.and(commit)
             }
             v if v == SCHEMA_VERSION => Ok(()),
             // A database from a NEWER qshelf. Refusing to touch it is the
@@ -369,9 +398,19 @@ mod tests {
             (SCHEMA_VERSION, fingerprint.as_str()),
             (
                 1,
-                "317b5e692e887c1242ec7ef93024db6ccea9da4127bed295b2187ee20ea2a018"
+                "59891f6faabb1cf257772327f330398b231a9a5a0de8123c29ac6fba434b4116"
             ),
             "the schema changed — bump SCHEMA_VERSION and update this fingerprint deliberately"
+        );
+        // v0.2.1 changed the DDL text (adding IF NOT EXISTS) without changing
+        // the schema it produces: identical columns, identical indexes. An
+        // existing database is therefore still exactly right, so SCHEMA_VERSION
+        // deliberately stayed at 1 and only the fingerprint moved. A change
+        // that altered the shape would have to bump the version instead — this
+        // is the judgement the test exists to force, not a rubber stamp.
+        assert_eq!(
+            SCHEMA_VERSION, 1,
+            "the fingerprint above was re-pinned for a text-only DDL change"
         );
     }
 

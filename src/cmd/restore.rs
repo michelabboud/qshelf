@@ -50,13 +50,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         .to
         .clone()
         .unwrap_or_else(|| PathBuf::from(&manifest.original_path));
-    let destination = if destination.is_absolute() {
-        destination
-    } else {
-        std::env::current_dir()
-            .map_err(|e| Error::io("reading the current directory", e))?
-            .join(destination)
-    };
+    // Resolve exactly the way `put` resolves its target — `..` settled, a
+    // symlinked parent followed to where it really points — BEFORE any law
+    // looks at the path. Without this the laws are textual prefix checks that
+    // `work/../vault/x` walks straight through, which is how v0.2.0 could be
+    // made to land a payload inside the vault itself.
+    let destination = crate::validate::resolve_destination(&destination)?;
 
     // The same laws that governed taking it in govern handing it back:
     // restoring into /tmp, into the vault, or into a session store would be
@@ -91,12 +90,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     detail(style, "to", &destination.display().to_string());
 
     // ---- Phase 2: the move back, alone -----------------------------------
-    let move_kind = movefs::move_path(
-        &source,
-        &destination,
-        &manifest.entries,
-        MoveOptions::from_env(),
-    )?;
+    // The authorisation re-derives the payload's shape and compares it with
+    // the manifest INSIDE its constructor, and pins the payload open while it
+    // does — so this call site cannot obtain permission to move without the
+    // verification having happened.
+    let auth = crate::validate::authorize_restore(&source, &manifest.entries)?;
+    let move_kind = movefs::move_path(auth, &destination, MoveOptions::from_env())?;
 
     // ---- Phase 3: the record ---------------------------------------------
     // `closed/` holds manifests, not goods (QUARANTINE.md §5), so the payload
@@ -121,11 +120,34 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         )));
     }
 
-    let outcome = format!("restored {}", crate::manifest::today());
+    // B3: record WHERE it went. A `--to` restore used to write only
+    // "restored <date>", while the `restore:` line still named the original —
+    // now empty — path. The one place the real destination appeared was an
+    // ephemeral stderr line, so a legitimate alternative restore was
+    // unauditable and a misdirected one untraceable.
+    let landed = destination.display().to_string();
+    let restored_home = destination.as_os_str() == manifest.original_path.as_str();
+    let outcome = if restored_home {
+        format!("restored {}", crate::manifest::today())
+    } else {
+        format!("restored {} to {}", crate::manifest::today(), landed)
+    };
     Manifest::set_outcome(&item.manifest_path(), &outcome, None)
         .map_err(|e| ctx.vault.explain_if_vanished(&item, State::Closed, e))?;
-    let closed = ctx.vault.move_to(&item, State::Closed)?;
-    let indexed = index::set_status(&ctx.vault, &item.name, "restored")?;
+    let closed = ctx.vault.move_to(&item, State::Closed).inspect_err(|_| {
+        eprintln!(
+            "{} THE MOVE ALREADY HAPPENED — the payload is now at {}. The failure below is \
+             about closing the item, not about restoring it.",
+            style.yellow("warning:"),
+            landed
+        );
+    })?;
+    let status_word = if restored_home {
+        "restored".to_string()
+    } else {
+        format!("restored to {}", crate::manifest::encode_field(&landed))
+    };
+    let indexed = index::set_status(&ctx.vault, &item.name, &status_word)?;
 
     println!("{}", style.bold("restored"));
     detail(style, "move", move_kind.as_str());

@@ -24,6 +24,25 @@ pub const ROOT_ENV: &str = "QSHELF_ROOT";
 /// it can never switch a built-in law off.
 pub const DENY_ENV: &str = "QSHELF_DENY_PREFIXES";
 
+/// The strong, versioned sentinel that marks a directory as a qshelf vault.
+///
+/// Adoption of a NON-EMPTY directory requires this file and nothing else.
+/// Generic names — `config.toml`, `db/`, `ledger.db` — are not evidence: any
+/// application directory might hold one, and mistaking one for a vault let
+/// v0.2.0 chmod and populate a stranger's directory.
+pub const SENTINEL_FILE: &str = ".qshelf-vault";
+
+/// Layout version this qshelf speaks. Bumped only by a change to what the
+/// vault directory means, never by a code change that leaves the layout alone.
+pub const LAYOUT_VERSION: u32 = 1;
+
+/// Written into a fresh sentinel.
+pub const SENTINEL_CONTENT: &str = "\
+# This directory is a qshelf quarantine vault.
+# qshelf refuses to adopt a non-empty directory without this file.
+layout-version: 1
+";
+
 /// The lifecycle states, which are exactly the vault's subdirectories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -146,6 +165,8 @@ impl Vault {
     /// safe, is not a home directory, and is either absent, empty, or already
     /// recognisably a vault.
     fn check_root_is_adoptable(&self) -> Result<()> {
+        // Structural refusals first — these hold no matter what the directory
+        // contains, because they are about WHERE a vault may live at all.
         if self.root.parent().is_none() {
             return Err(Error::refused(laws::VAULT_ROOT_UNSAFE, &self.root)
                 .with_detail("the filesystem root is not a vault"));
@@ -155,6 +176,22 @@ impl Vault {
         {
             return Err(Error::refused(laws::VAULT_ROOT_UNSAFE, &self.root)
                 .with_detail("a home directory is not a vault"));
+        }
+
+        // QUARANTINE.md §1 law 4, applied to the vault itself rather than only
+        // to its targets. v0.2.0 refused to TAKE a file from /tmp but would
+        // happily PUT one into a /tmp-rooted vault, which is worse: the source
+        // is removed and the only copy sits somewhere a reboot eats.
+        let canonical = std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        let tmp = std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
+        if canonical.starts_with(&tmp) || canonical.starts_with("/tmp") {
+            return Err(Error::refused(laws::VAULT_ROOT_IN_TMP, &self.root));
+        }
+        // Likewise the repo rule: a vault inside a repository is a vault git
+        // can see, commit, and clean. v0.2.0 only warned.
+        if let Some(repo) = repo_root(&canonical) {
+            return Err(Error::refused(laws::VAULT_ROOT_IN_REPO, &self.root)
+                .with_detail(format!("it is inside the repository at {}", repo.display())));
         }
 
         let entries = match fs::read_dir(&self.root) {
@@ -169,28 +206,74 @@ impl Vault {
             let entry = entry.ctx(format!("reading an entry of {}", self.root.display()))?;
             names.push(entry.file_name().to_string_lossy().into_owned());
         }
-        // Empty, or carrying something only a vault carries. `config.toml` and
-        // `ledger.db` count: an operator who writes the config before the first
-        // command has made a vault, not a mystery directory.
-        let markers = [
-            "INDEX.md",
-            crate::config::Config::FILE_NAME,
-            crate::ledger::FILE_NAME,
-        ];
-        let looks_like_a_vault = names.is_empty()
-            || names.iter().any(|n| markers.contains(&n.as_str()))
-            || State::ALL
+        if names.is_empty() {
+            // Empty: ours to make into a vault.
+            return Ok(());
+        }
+
+        // A NON-EMPTY directory is adopted only on strong evidence.
+        //
+        // v0.2.0 accepted any single generic marker — `config.toml`, `db/`,
+        // `ledger.db` — so pointing QSHELF_ROOT at an application directory
+        // that happened to contain one of those names let even `status` chmod
+        // it to 0700, create five entries in it, and add qshelf's DDL to an
+        // unrelated SQLite file. One familiar name is not proof.
+        if names.iter().any(|n| n == SENTINEL_FILE) {
+            return self.check_sentinel_version();
+        }
+
+        // Vaults created before v0.2.1 have no sentinel, and refusing them all
+        // would take every existing vault in the fleet offline — including the
+        // real one, and including `restore`. So a COMPLETE legacy layout is
+        // accepted as evidence in its own right: the ledger plus all four
+        // state directories together. That combination is not something an
+        // unrelated directory has by accident, which is the property the
+        // single-marker rule lacked.
+        let complete_legacy_layout = names.iter().any(|n| n == "INDEX.md")
+            && State::ALL
                 .iter()
-                .any(|s| names.iter().any(|n| n == s.dir_name()));
-        if looks_like_a_vault {
-            Ok(())
-        } else {
-            Err(
+                .all(|state| names.iter().any(|n| n == state.dir_name()));
+        if complete_legacy_layout {
+            return Ok(());
+        }
+
+        Err(
+            Error::refused(laws::VAULT_ROOT_UNSAFE, &self.root).with_detail(format!(
+                "it holds {} entries, has no `{SENTINEL_FILE}` sentinel, and is not a complete \
+                 pre-0.2.1 vault layout (INDEX.md plus inbox/ held/ closed/ db/). qshelf will \
+                 not take over a directory it cannot recognise. If this really is a vault: \
+                 printf 'layout-version: {LAYOUT_VERSION}\\n' > {}/{SENTINEL_FILE}",
+                names.len(),
+                self.root.display()
+            )),
+        )
+    }
+
+    /// Read the sentinel and refuse a vault laid out by a qshelf that speaks a
+    /// newer layout than this one.
+    fn check_sentinel_version(&self) -> Result<()> {
+        let path = self.root.join(SENTINEL_FILE);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            // Present but unreadable: it is still a sentinel, and refusing to
+            // read a file is not a reason to refuse the vault.
+            Err(_) => return Ok(()),
+        };
+        let version = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("layout-version:"))
+            .and_then(|v| v.trim().parse::<u32>().ok());
+        match version {
+            Some(v) if v <= LAYOUT_VERSION => Ok(()),
+            Some(v) => Err(
                 Error::refused(laws::VAULT_ROOT_UNSAFE, &self.root).with_detail(format!(
-                    "it holds {} unrelated entries; point QSHELF_ROOT at a dedicated directory",
-                    names.len()
+                    "its sentinel declares layout version {v}, and this qshelf speaks {LAYOUT_VERSION} \
+                     — a newer qshelf made this vault; upgrade rather than writing into it"
                 )),
-            )
+            ),
+            // A sentinel without a parseable version is one a human wrote, which
+            // is exactly the documented way to adopt an existing vault.
+            None => Ok(()),
         }
     }
 
@@ -199,6 +282,24 @@ impl Vault {
         self.ensure_dir(&self.root.clone())?;
         for state in State::ALL {
             self.ensure_dir(&self.root.join(state.dir_name()))?;
+        }
+
+        // The sentinel is what makes this directory adoptable next time. It
+        // is written last of the structural entries and never rewritten, so a
+        // vault an operator has annotated keeps their words.
+        let sentinel = self.root.join(SENTINEL_FILE);
+        if !sentinel.exists() {
+            let upgrading = self.index_path().exists();
+            fs::write(&sentinel, SENTINEL_CONTENT)
+                .ctx(format!("creating {}", sentinel.display()))?;
+            self.restrict_file(&sentinel)?;
+            if upgrading {
+                self.warnings.push(format!(
+                    "wrote {} — this vault predates v0.2.1 and is now marked as a vault, so \
+                     qshelf can recognise it without guessing from directory names",
+                    sentinel.display()
+                ));
+            }
         }
 
         // README.md and INDEX.md are never rewritten if present — they may

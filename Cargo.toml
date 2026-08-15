@@ -1,6 +1,6 @@
 [package]
 name = "qshelf"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.89"
 authors = ["Michel Abboud <29182417+michelabboud@users.noreply.github.com>"]
@@ -20,6 +20,7 @@ sha2 = "0.11.0"
 # it costs a C compiler at build time. Vetted 2026-08-15:
 # docs/reports/0004-rusqlite-vetting.md.
 rusqlite = { version = "0.40.2", features = ["bundled"] }
+libc = "0.2.189"
 
 [profile.release]
 # A safety tool must not silently wrap an integer or skip a bounds check just

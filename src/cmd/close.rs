@@ -118,28 +118,36 @@ pub fn close(ctx: &Ctx, args: CloseArgs) -> Result<()> {
         ));
     }
     if payload_empty {
-        return Err(Error::refused_str(laws::ITEM_STATE, &item.name)
-            .with_detail("its payload is already gone — close it without --outcome deleted"));
+        return Err(
+            Error::refused_str(laws::ITEM_STATE, &item.name).with_detail(
+                "its payload is already gone. If a previous approved deletion was interrupted, \
+             `qshelf close <item>` reconciles it — the approval in the manifest makes it \
+             record `deleted`, not `restored`",
+            ),
+        );
     }
 
     let payload = item.payload_dir();
     let bytes = crate::hash::disk_size(&payload);
 
-    // What is about to be destroyed is checked against what the manifest says
-    // it is. This does not gate the deletion — Michel approved *this item*, and
-    // a payload that drifted is still the payload he approved removing — but
-    // the answer is recorded, because "we deleted it and it no longer matched
-    // its record" is exactly the sort of thing an audit trail exists to say.
-    let verification = match crate::hash::describe_payload_dir(&payload) {
-        Ok(actual) => {
-            match crate::movefs::verify_entries(&manifest.entries, &actual, laws::PAYLOAD_INTEGRITY)
-            {
-                Ok(()) => "payload matched its manifest at deletion time".to_string(),
-                Err(e) => format!("payload did NOT match its manifest at deletion time: {e}"),
-            }
-        }
-        Err(e) => format!("payload could not be described at deletion time: {e}"),
-    };
+    // What is about to be destroyed MUST be what was approved.
+    //
+    // v0.2.0 turned a mismatch into warning text and deleted anyway, reasoning
+    // that Michel had approved "this item". That was wrong: approval attaches
+    // to the bytes the manifest describes, not to a directory name. A payload
+    // that gained content after the approval — or was swapped between the
+    // inspection and the command — contains bytes nobody approved destroying,
+    // and destroying them is exactly the failure this tool exists to prevent.
+    //
+    // So integrity failure REFUSES. Exit 3, nothing deleted, and the operator
+    // decides what the new bytes are before anything is irreversible.
+    // The authorisation IS the verification: `authorize_payload_deletion`
+    // compares the payload against the manifest and hands back a token only on
+    // a match. `delete_payload` takes that token by value, so "destroy without
+    // verifying" cannot be written using these functions at all.
+    let deletion =
+        crate::validate::authorize_payload_deletion(&payload, &manifest.entries, &item.name)?;
+    let verification = deletion.verified().to_string();
 
     println!("{}", style.bold("validation — read-only"));
     detail(style, "item", &item.name);
@@ -162,8 +170,7 @@ pub fn close(ctx: &Ctx, args: CloseArgs) -> Result<()> {
 
     // The sole destructive operation of this phase: the payload directory and
     // nothing else. MANIFEST.md is untouched and survives in closed/ forever.
-    std::fs::remove_dir_all(&payload)
-        .map_err(|e| Error::io(format!("deleting the payload at {}", payload.display()), e))?;
+    crate::movefs::delete_payload(deletion)?;
 
     // ---- Phase 3: the state change ---------------------------------------
     let closed = ctx.vault.move_to(&item, State::Closed)?;
@@ -214,15 +221,45 @@ pub fn close(ctx: &Ctx, args: CloseArgs) -> Result<()> {
     Ok(())
 }
 
-/// Close an item whose payload was already put back (typically by the hand
-/// procedure's `mv`, on a machine without the binary).
+/// Close an item whose payload is already gone.
+///
+/// Two very different situations produce an empty payload, and v0.2.0 recorded
+/// both as "restored":
+///
+/// * the hand procedure's `mv` put the file back — genuinely restored;
+/// * a crash after an approved deletion but before the item moved — the bytes
+///   were **destroyed**, with approval.
+///
+/// Calling the second one "restored" writes a falsehood into the audit trail,
+/// and the manifest itself contains the evidence: an approval block. So the
+/// approval decides which outcome is recorded.
 fn close_restored(ctx: &Ctx, item: &crate::vault::Item) -> Result<()> {
     let style = &ctx.style;
-    let outcome = format!("restored {} (payload already absent)", manifest::today());
+    let manifest = Manifest::load(&item.manifest_path())?;
+    let was_approved_for_deletion =
+        manifest.approved.is_some() || manifest.outcome.contains("deleted");
+
+    let outcome = if was_approved_for_deletion {
+        format!(
+            "deleted (reconciled {}) — the payload was gone and this manifest carries an \
+             approval, so the deletion had already happened when the run was interrupted",
+            manifest::today()
+        )
+    } else {
+        format!("restored {} (payload already absent)", manifest::today())
+    };
     Manifest::set_outcome(&item.manifest_path(), &outcome, None)
         .map_err(|e| ctx.vault.explain_if_vanished(item, State::Closed, e))?;
     let closed = ctx.vault.move_to(item, State::Closed)?;
-    let indexed = index::set_status(&ctx.vault, &item.name, "restored")?;
+    let indexed = index::set_status(
+        &ctx.vault,
+        &item.name,
+        if was_approved_for_deletion {
+            "deleted"
+        } else {
+            "restored"
+        },
+    )?;
     ledger::record(
         &ctx.vault,
         &closed.name,

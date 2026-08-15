@@ -17,12 +17,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use crate::error::{Error, IoContext, Result};
+use crate::fsident::{self, FileIdentity, NoReplaceMethod, RenameOutcome};
 use crate::hash::{self, EntryKind, PayloadEntry};
 use crate::laws;
-
-/// `EXDEV` — "invalid cross-device link". Linux's errno for a rename across
-/// filesystems.
-const EXDEV: i32 = 18;
 
 /// Test/diagnostic hook: pretend every rename returns `EXDEV`, so the copy path
 /// can be exercised without a second filesystem. Documented in the README; it
@@ -47,8 +44,8 @@ impl MoveOptions {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoveKind {
-    /// The good case: one atomic `rename(2)`.
-    Rename,
+    /// The good case: one no-replace rename.
+    Rename(NoReplaceMethod),
     /// Cross-filesystem: copy, fsync, re-hash, compare, then remove.
     CopyVerify,
 }
@@ -56,114 +53,125 @@ pub enum MoveKind {
 impl MoveKind {
     pub fn as_str(self) -> &'static str {
         match self {
-            MoveKind::Rename => "rename(2), atomic, same filesystem",
+            MoveKind::Rename(NoReplaceMethod::Kernel) => {
+                "renameat2(RENAME_NOREPLACE), atomic, same filesystem"
+            }
+            // Said out loud rather than glossed: on this filesystem the
+            // no-replace guarantee came from a held-open claim rather than
+            // from the kernel, and that is not atomic.
+            MoveKind::Rename(NoReplaceMethod::ClaimAndVerify) => {
+                "rename with a held-open claim (this filesystem lacks RENAME_NOREPLACE)"
+            }
             MoveKind::CopyVerify => "copy + fsync + re-hash + verify + remove (EXDEV fallback)",
         }
     }
 }
 
-/// Move `src` to `dest`, verifying against `expected` if a copy is needed.
+/// Move `src` to `dest` without ever replacing anything, and without ever
+/// acting on a file other than the one that was validated.
 ///
-/// `expected` is the entry list produced during validation. It is only consulted
-/// on the `EXDEV` path — a rename moves the very same inode, so there is nothing
-/// to verify.
+/// Two guarantees, both of which v0.2.0 claimed and did not have:
+///
+/// * **No replace.** `renameat2(RENAME_NOREPLACE)` makes the "is it free?"
+///   check and the rename one indivisible kernel operation. The old code
+///   claimed the destination and then called ordinary `rename`, which silently
+///   replaces — anything created in that gap was destroyed by the verb whose
+///   whole purpose is not destroying things.
+/// * **Same file.** `pinned` is the identity of the source as seen through a
+///   handle held open since validation. Because the kernel cannot recycle an
+///   inode a descriptor still holds, a source swapped between validation and
+///   this moment necessarily has a different inode, and is refused.
 pub fn move_path(
-    src: &Path,
+    auth: crate::validate::MoveAuthorization,
     dest: &Path,
-    expected: &[PayloadEntry],
     opts: MoveOptions,
 ) -> Result<MoveKind> {
-    // `rename(2)` SILENTLY REPLACES an existing destination. A preceding
-    // `exists()` check is therefore not a guarantee, only a hope: anything that
-    // appears in the gap is destroyed by the verb whose whole purpose is not
-    // destroying things. So the destination is *claimed* atomically instead —
-    // `O_EXCL` for a file, `mkdir` for a directory, both of which fail if
-    // anything is already there — and the rename then replaces only the empty
-    // placeholder this process just made. `rename` onto an empty directory is
-    // permitted by POSIX, which is what makes the directory case work.
-    let src_meta =
-        fs::symlink_metadata(src).ctx(format!("stat {} before moving it", src.display()))?;
-    let src_is_dir = src_meta.is_dir();
-    claim(dest, src_is_dir)?;
+    let src = auth.source.as_path();
+    let expected = auth.entries.as_slice();
+    let pinned = auth.identity;
+    verify_source_identity(src, pinned)?;
 
     if !opts.force_exdev {
-        match fs::rename(src, dest) {
-            Ok(()) => {
+        match fsident::rename_noreplace(src, dest) {
+            Ok((RenameOutcome::Renamed, method)) => {
                 sync_parent(dest);
-                return Ok(MoveKind::Rename);
+                return Ok(MoveKind::Rename(method));
             }
-            Err(e) if e.raw_os_error() == Some(EXDEV) => {
-                // The copy path builds the destination itself, so the
-                // placeholder — empty, and created by this process moments ago
-                // — has to go first.
-                release_claim(dest, src_is_dir)?;
+            Ok((RenameOutcome::Occupied, _)) => {
+                return Err(Error::env(format!(
+                    "{} already exists — refusing to overwrite it",
+                    dest.display()
+                )));
             }
+            Ok((RenameOutcome::CrossDevice, _)) => { /* fall through to the copy */ }
             Err(e) => {
-                let _ = release_claim(dest, src_is_dir);
                 return Err(Error::io(
                     format!("moving {} to {}", src.display(), dest.display()),
                     e,
                 ));
             }
         }
-    } else {
-        release_claim(dest, src_is_dir)?;
     }
 
-    copy_verify_remove(src, dest, expected)?;
+    copy_verify_remove(src, dest, expected, pinned)?;
     Ok(MoveKind::CopyVerify)
 }
 
-/// Claim `dest` atomically, failing if anything is already there.
-fn claim(dest: &Path, as_dir: bool) -> Result<()> {
-    let outcome = if as_dir {
-        fs::create_dir(dest)
-    } else {
-        File::create_new(dest).map(|_| ())
-    };
-    outcome.map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            Error::env(format!(
-                "{} already exists — refusing to overwrite it",
-                dest.display()
-            ))
-        } else {
-            Error::io(format!("claiming {}", dest.display()), e)
-        }
-    })
-}
-
-/// Give back a claim. Only ever called on the empty placeholder this process
-/// created, and only with the non-recursive removals, so it cannot take
-/// anything else with it.
-fn release_claim(dest: &Path, as_dir: bool) -> Result<()> {
-    let outcome = if as_dir {
-        fs::remove_dir(dest)
-    } else {
-        fs::remove_file(dest)
-    };
-    outcome.ctx(format!(
-        "releasing the placeholder at {} before copying",
-        dest.display()
-    ))
+/// Refuse if the path no longer names the inode validation pinned.
+fn verify_source_identity(src: &Path, pinned: FileIdentity) -> Result<()> {
+    let now = fsident::FileIdentity::of(src)
+        .map_err(|e| Error::io(format!("re-checking the identity of {}", src.display()), e))?;
+    if now == pinned {
+        return Ok(());
+    }
+    Err(
+        Error::refused(laws::SOURCE_SWAPPED, src).with_detail(format!(
+            "validated {pinned}, found {now} — something replaced it after it was inspected, \
+             and nothing was moved or removed"
+        )),
+    )
 }
 
 /// The `EXDEV` fallback, in the only order that is safe.
 ///
-/// Copy → flush → re-hash → compare → remove. The original is not touched until
-/// the copy has been proven byte-identical, and if anything goes wrong the
-/// partial copy is cleaned up so a half-written payload can never be mistaken
-/// for a whole one.
-pub fn copy_verify_remove(src: &Path, dest: &Path, expected: &[PayloadEntry]) -> Result<()> {
-    if let Err(e) = copy_tree(src, dest) {
-        remove_partial(dest);
+/// Stage → verify → re-verify the source → publish → remove the original.
+///
+/// The staging step is what closes the hole the old code had: it released its
+/// claim on the destination and then rebuilt the destination in place with
+/// `fs::copy`, which *overwrites*. Now the copy is assembled under a temporary
+/// name **inside the destination's own directory** (so it is on the right
+/// filesystem) and moved into place with a no-replace rename. Between the
+/// decision and the publication there is nothing at the destination path for
+/// anyone to collide with.
+pub fn copy_verify_remove(
+    src: &Path,
+    dest: &Path,
+    expected: &[PayloadEntry],
+    pinned: FileIdentity,
+) -> Result<()> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| Error::env(format!("{} has no parent directory", dest.display())))?;
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "payload".to_string());
+    let staging = parent.join(format!(".qshelf-staging-{}-{name}", std::process::id()));
+
+    // A leftover from a killed lane must not be merged into.
+    if staging.exists() {
+        remove_partial(&staging);
+    }
+
+    if let Err(e) = copy_tree(src, &staging) {
+        remove_partial(&staging);
         return Err(e);
     }
 
-    let actual = match hash::describe(dest) {
+    let actual = match hash::describe(&staging) {
         Ok(entries) => entries,
         Err(e) => {
-            remove_partial(dest);
+            remove_partial(&staging);
             return Err(e);
         }
     };
@@ -171,22 +179,58 @@ pub fn copy_verify_remove(src: &Path, dest: &Path, expected: &[PayloadEntry]) ->
     if let Err(mismatch) = verify_entries(expected, &actual, laws::COPY_VERIFY_FAILED) {
         // The copy is not provably the original, so the original stays exactly
         // where it is and the copy goes away. Nothing happened.
-        remove_partial(dest);
+        remove_partial(&staging);
         return Err(mismatch);
     }
 
     // The copy matches what validation saw — but a copy takes time, and on a
     // large tree it takes minutes. Anything written into the SOURCE during
     // those minutes exists in no copy, and removing the source now would
-    // destroy it silently. So the source is re-described and compared too:
-    // "the copy is complete" and "the original has not moved on" are different
-    // claims, and both must hold before anything is deleted.
+    // destroy it silently. Both claims must hold: same bytes, and same file.
     if let Err(changed) = source_unchanged(src, expected) {
-        remove_partial(dest);
+        remove_partial(&staging);
         return Err(changed);
     }
+    if let Err(swapped) = verify_source_identity(src, pinned) {
+        remove_partial(&staging);
+        return Err(swapped);
+    }
 
-    // Only now, and alone: the original.
+    // Publish. No-replace, so a destination that appeared during the copy is
+    // refused rather than destroyed.
+    match fsident::rename_noreplace(&staging, dest) {
+        Ok((RenameOutcome::Renamed, _)) => {}
+        Ok((RenameOutcome::Occupied, _)) => {
+            remove_partial(&staging);
+            return Err(Error::env(format!(
+                "{} appeared while the copy was being made — refusing to overwrite it; \
+                 the original at {} is untouched",
+                dest.display(),
+                src.display()
+            )));
+        }
+        Ok((RenameOutcome::CrossDevice, _)) => {
+            remove_partial(&staging);
+            return Err(Error::env(format!(
+                "{} and {} are on different filesystems, which should be impossible for a \
+                 staging directory beside its destination; the original is untouched",
+                staging.display(),
+                dest.display()
+            )));
+        }
+        Err(e) => {
+            remove_partial(&staging);
+            return Err(Error::io(
+                format!("publishing the verified copy at {}", dest.display()),
+                e,
+            ));
+        }
+    }
+    sync_parent(dest);
+
+    // Only now, and alone: the original. Identity is checked one last time, as
+    // close to the removal as it can be placed.
+    verify_source_identity(src, pinned)?;
     let meta =
         fs::symlink_metadata(src).ctx(format!("stat {} before removing it", src.display()))?;
     let removal = if meta.is_dir() {
@@ -195,13 +239,13 @@ pub fn copy_verify_remove(src: &Path, dest: &Path, expected: &[PayloadEntry]) ->
         fs::remove_file(src)
     };
     if let Err(e) = removal {
-        // The verified copy is in the vault and the original is now in an
-        // unknown state, perhaps partially removed. A bare I/O error reads as
-        // "nothing happened", which here would be the wrong thing to believe.
+        // The verified copy is PUBLISHED and the original is in an unknown
+        // state. A bare I/O error reads as "nothing happened", which here
+        // would be the wrong thing to believe.
         return Err(Error::env(format!(
-            "the copy at {} VERIFIED, but removing the original at {} failed: {e}. \
-             The copy is complete and safe; the original may be partially removed. \
-             Inspect the original before doing anything else — qshelf will not touch either path again.",
+            "THE COPY ALREADY HAPPENED — a verified copy is now at {}, and removing the \
+             original at {} failed: {e}. Nothing is lost: both may exist. Inspect the \
+             original before doing anything else; qshelf will not touch either path again.",
             dest.display(),
             src.display()
         )));
@@ -324,14 +368,28 @@ fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
         )));
     }
 
-    fs::copy(src, dest).ctx(format!("copying {} to {}", src.display(), dest.display()))?;
-    let file = File::options()
+    // `create_new`, not `fs::copy`: `fs::copy` opens the destination with
+    // O_CREAT|O_TRUNC and follows a symlink there, so it will happily truncate
+    // whatever a racing actor put in its way. Inside a staging directory this
+    // is belt and braces, but the primitive itself should not be permissive.
+    let mut reader = File::open(src).ctx(format!("opening {} to copy it", src.display()))?;
+    let mut writer = File::options()
         .write(true)
+        .create_new(true)
         .open(dest)
-        .ctx(format!("opening {} to flush it", dest.display()))?;
-    file.sync_all()
+        .ctx(format!("creating {} for the copy", dest.display()))?;
+    std::io::copy(&mut reader, &mut writer).ctx(format!(
+        "copying {} to {}",
+        src.display(),
+        dest.display()
+    ))?;
+    writer
+        .set_permissions(fs::Permissions::from_mode(meta.permissions().mode()))
+        .ctx(format!("restoring the mode of {}", dest.display()))?;
+    writer
+        .sync_all()
         .ctx(format!("flushing {} to disk", dest.display()))?;
-    drop(file);
+    drop(writer);
     set_times(dest, &meta);
     Ok(())
 }
@@ -377,10 +435,32 @@ fn remove_partial(dest: &Path) {
     }
 }
 
+/// Destroy a payload, and only a payload that has been verified.
+///
+/// Takes the authorisation BY VALUE: the only way to obtain one is
+/// [`crate::validate::authorize_payload_deletion`], which performs the
+/// integrity comparison itself. There is no way to express "delete without
+/// verifying" using this function.
+pub fn delete_payload(auth: crate::validate::DeletionAuthorization) -> Result<()> {
+    let payload = auth.payload().to_path_buf();
+    fs::remove_dir_all(&payload)
+        .map_err(|e| Error::io(format!("deleting the payload at {}", payload.display()), e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// Identity of a path, for tests that call the movers directly.
+    fn ident(path: &Path) -> FileIdentity {
+        FileIdentity::of(path).unwrap()
+    }
+
+    /// An authorisation for a path, using the test-only constructor.
+    fn auth(path: &Path, entries: &[PayloadEntry]) -> crate::validate::MoveAuthorization {
+        crate::validate::MoveAuthorization::for_test(path, entries.to_vec(), ident(path))
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::current_dir()
@@ -401,8 +481,8 @@ mod tests {
 
         let dest = dir.join("moved.txt");
         assert_eq!(
-            move_path(&src, &dest, &expected, MoveOptions::default()).unwrap(),
-            MoveKind::Rename
+            move_path(auth(&src, &expected), &dest, MoveOptions::default()).unwrap(),
+            MoveKind::Rename(NoReplaceMethod::Kernel)
         );
         assert!(!src.exists());
         assert_eq!(fs::read(&dest).unwrap(), b"hello");
@@ -419,7 +499,12 @@ mod tests {
         let expected = hash::describe(&src).unwrap();
 
         let dest = dir.join("dest-tree");
-        let kind = move_path(&src, &dest, &expected, MoveOptions { force_exdev: true }).unwrap();
+        let kind = move_path(
+            auth(&src, &expected),
+            &dest,
+            MoveOptions { force_exdev: true },
+        )
+        .unwrap();
 
         assert_eq!(kind, MoveKind::CopyVerify);
         assert!(
@@ -450,7 +535,7 @@ mod tests {
         lying[0].sha256 = Some("0".repeat(64));
 
         let dest = dir.join("copy.txt");
-        let err = copy_verify_remove(&src, &dest, &lying).unwrap_err();
+        let err = copy_verify_remove(&src, &dest, &lying, ident(&src)).unwrap_err();
 
         assert_eq!(err.exit_code(), crate::error::EXIT_INTEGRITY);
         assert!(src.exists(), "the original must survive a failed verify");
@@ -554,7 +639,7 @@ mod tests {
 
         let dest = dir.join("dest.txt");
         fs::write(&dest, b"someone else's").unwrap();
-        assert!(move_path(&src, &dest, &expected, MoveOptions::default()).is_err());
+        assert!(move_path(auth(&src, &expected), &dest, MoveOptions::default()).is_err());
         assert_eq!(fs::read(&dest).unwrap(), b"someone else's");
 
         // A directory destination is claimed with mkdir, which fails the same
@@ -566,9 +651,38 @@ mod tests {
         let dest_dir = dir.join("dest-tree");
         fs::create_dir_all(&dest_dir).unwrap();
         fs::write(dest_dir.join("occupant"), b"do not lose me").unwrap();
-        assert!(move_path(&src_dir, &dest_dir, &expected, MoveOptions::default()).is_err());
+        assert!(move_path(auth(&src_dir, &expected), &dest_dir, MoveOptions::default()).is_err());
         assert!(dest_dir.join("occupant").exists());
         assert!(src_dir.join("x").exists());
+    }
+
+    #[test]
+    fn a_source_swapped_after_validation_is_refused_rather_than_moved() {
+        // The race the identity pin exists for: validation inspects one file,
+        // and by the time the move runs the path names a different one. v0.2.0
+        // renamed whatever occupied the pathname.
+        let dir = scratch("swapped");
+        let src = dir.join("target.txt");
+        fs::write(&src, b"the validated file").unwrap();
+        let expected = hash::describe(&src).unwrap();
+
+        // Pin it the way `validate_put` does, then swap the path underneath.
+        let pin = File::open(&src).unwrap();
+        let pinned = FileIdentity::of_handle(&pin).unwrap();
+        fs::remove_file(&src).unwrap();
+        fs::write(&src, b"an impostor").unwrap();
+
+        let authorization = crate::validate::MoveAuthorization::for_test(&src, expected, pinned);
+        let err =
+            move_path(authorization, &dir.join("dest.txt"), MoveOptions::default()).unwrap_err();
+
+        assert_eq!(err.law().unwrap().id, laws::SOURCE_SWAPPED.id);
+        assert!(
+            src.exists() && !dir.join("dest.txt").exists(),
+            "nothing may be moved when the source is not the validated file"
+        );
+        assert_eq!(fs::read(&src).unwrap(), b"an impostor");
+        drop(pin);
     }
 
     #[test]
@@ -580,7 +694,7 @@ mod tests {
         fs::write(&dest, b"pre-existing").unwrap();
         let expected = hash::describe(&src).unwrap();
 
-        assert!(move_path(&src, &dest, &expected, MoveOptions::default()).is_err());
+        assert!(move_path(auth(&src, &expected), &dest, MoveOptions::default()).is_err());
         assert_eq!(fs::read(&dest).unwrap(), b"pre-existing");
         assert!(src.exists());
     }

@@ -30,6 +30,7 @@
 pub mod cmd;
 pub mod config;
 pub mod error;
+pub mod fsident;
 pub mod hash;
 pub mod index;
 pub mod laws;

@@ -68,6 +68,10 @@ impl TestVault {
             .mode(0o700)
             .create(&root)
             .expect("creating the harness vault root");
+        // A real vault carries the sentinel that says it is one. Tests that
+        // are specifically ABOUT adoption create their own roots without it.
+        std::fs::write(root.join(".qshelf-vault"), "layout-version: 1\n")
+            .expect("marking the harness vault root as a vault");
         TestVault { base, root, work }
     }
 

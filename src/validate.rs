@@ -64,6 +64,16 @@ pub struct Validation {
     pub git: GitInfo,
     /// Advisory findings that do not refuse the quarantine but must be seen.
     pub notes: Vec<String>,
+    /// Identity of the target as seen through the handle below.
+    pub identity: crate::fsident::FileIdentity,
+    /// An open handle to the target, held for as long as this `Validation`
+    /// lives. The kernel cannot recycle an inode a descriptor still holds, so
+    /// while this exists a file created at the same path is provably a
+    /// different file — which is what makes the identity check in
+    /// [`crate::movefs::move_path`] able to detect a swap at all. Remembering
+    /// dev+inode without the pin would not: a delete-then-create in the same
+    /// directory very often reuses the freed inode.
+    _pin: std::sync::Arc<std::fs::File>,
 }
 
 impl Validation {
@@ -135,7 +145,18 @@ pub fn validate_put(raw: &Path, allow_dir: bool, vault: &Vault) -> Result<Valida
         .map(timefmt::to_unix)
         .unwrap_or_else(|_| timefmt::now_unix());
 
+    // Pin the target. Opening a directory read-only is legal on Linux and is
+    // what keeps a tree's identity as well as a file's.
+    let pin = std::fs::File::open(&target).ctx(format!(
+        "opening {} to pin its identity for the move",
+        target.display()
+    ))?;
+    let identity = crate::fsident::FileIdentity::of_handle(&pin)
+        .map_err(|e| Error::io(format!("reading the identity of {}", target.display()), e))?;
+
     Ok(Validation {
+        identity,
+        _pin: std::sync::Arc::new(pin),
         kind,
         size,
         mtime_unix,
@@ -152,7 +173,7 @@ pub fn validate_put(raw: &Path, allow_dir: bool, vault: &Vault) -> Result<Valida
 /// The parent is canonicalised (so `a/../b/x` and symlinked parents are settled
 /// exactly once, here) but the leaf is left alone, because a symlinked leaf is
 /// something we must *see* in order to refuse it.
-fn resolve(raw: &Path) -> Result<PathBuf> {
+pub fn resolve(raw: &Path) -> Result<PathBuf> {
     let absolute = if raw.is_absolute() {
         raw.to_path_buf()
     } else {
@@ -176,6 +197,73 @@ fn resolve(raw: &Path) -> Result<PathBuf> {
             .with_detail("the containing directory does not exist")
     })?;
     Ok(parent.join(name))
+}
+
+/// Resolve a DESTINATION — a path whose leaf may not exist yet — to the same
+/// canonical form `put` resolves its target to, then apply every location law.
+///
+/// This is the whole of B1's fix, and it is one function rather than a second
+/// copy of the checks. v0.2.0 made `--to` absolute and then compared it
+/// textually with `starts_with`, so `work/../vault/x` and a symlinked parent
+/// walked straight through every law: measured landing a payload inside the
+/// vault root and under an operator's own deny prefix, while the item was
+/// marked `restored`.
+///
+/// The leaf is deliberately NOT resolved (a symlink there is refused, not
+/// followed); the parent is canonicalised, walking up until an existing
+/// ancestor is found so that a destination two directories deep still resolves.
+pub fn resolve_destination(raw: &Path) -> Result<PathBuf> {
+    let absolute = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .ctx("reading the current directory to resolve a destination")?
+            .join(raw)
+    };
+
+    // Pass one: settle `.` and `..` lexically, walking down from the root and
+    // canonicalising each existing ancestor as we pass it. Canonicalising as we
+    // go is what catches a SYMLINKED parent — `work/vaultlink/x` where
+    // `vaultlink` points into the vault reads as an ordinary path and would
+    // otherwise sail past a textual prefix check.
+    let mut resolved = PathBuf::from("/");
+    for component in absolute.components() {
+        use std::path::Component;
+        match component {
+            Component::RootDir | Component::Prefix(_) => {}
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                // Follow an existing symlink component immediately, so the
+                // next `..` pops from where the link really points.
+                if let Ok(canonical) = std::fs::canonicalize(&resolved) {
+                    resolved = canonical;
+                }
+            }
+        }
+    }
+
+    // Pass two: canonicalise the deepest existing ancestor, in case a
+    // component above the leaf became reachable only after the lexical pass.
+    let mut existing = resolved.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name.to_os_string());
+                existing = parent.to_path_buf();
+            }
+            _ => break,
+        }
+    }
+    let mut out = std::fs::canonicalize(&existing).unwrap_or(existing);
+    for name in tail.iter().rev() {
+        out.push(name);
+    }
+    Ok(out)
 }
 
 /// Every location-based law, applied to a path that need not exist.
@@ -396,4 +484,139 @@ mod tests {
         assert!(info.repo_root.is_none());
         assert!(info.check_ignore.contains("not inside a git repository"));
     }
+}
+
+/// Proof that a read-only inspection happened, and what it found.
+///
+/// This is Rule 32 as a type rather than as a convention (Q12). The struct has
+/// a private field, so it **cannot be constructed outside this module**, and
+/// [`crate::movefs::move_path`] consumes one BY VALUE — so a caller cannot
+/// move a path it has not had validated, cannot reuse an authorisation, and
+/// cannot pass a hand-made entry list.
+///
+/// v0.2.0 claimed this and did not have it: `move_path` took `&[PayloadEntry]`,
+/// a `pub` struct with `pub` fields, so `move_path(&s, &d, &[], opts)`
+/// compiled. The guarantee held only because there happened to be two call
+/// sites.
+#[derive(Debug)]
+pub struct MoveAuthorization {
+    pub(crate) source: PathBuf,
+    pub(crate) entries: Vec<PayloadEntry>,
+    pub(crate) identity: crate::fsident::FileIdentity,
+    /// Unconstructable outside this module. The whole point.
+    _sealed: (),
+}
+
+impl MoveAuthorization {
+    pub fn source(&self) -> &Path {
+        &self.source
+    }
+
+    /// Test-only constructor, compiled out of every non-test build.
+    ///
+    /// Its existence is what lets `movefs`'s own unit tests exercise the mover
+    /// directly; because it is `#[cfg(test)]`, production code — and even the
+    /// integration tests, which link the library as an external crate — still
+    /// cannot forge one.
+    #[cfg(test)]
+    pub fn for_test(
+        source: &Path,
+        entries: Vec<PayloadEntry>,
+        identity: crate::fsident::FileIdentity,
+    ) -> Self {
+        MoveAuthorization {
+            source: source.to_path_buf(),
+            entries,
+            identity,
+            _sealed: (),
+        }
+    }
+}
+
+impl Validation {
+    /// Turn an evaluated validation into permission to move exactly this file.
+    pub fn authorize_move(&self) -> MoveAuthorization {
+        MoveAuthorization {
+            source: self.target.clone(),
+            entries: self.entries.clone(),
+            identity: self.identity,
+            _sealed: (),
+        }
+    }
+}
+
+/// The restore path's authorisation.
+///
+/// **Honest limit, stated rather than papered over:** unlike
+/// [`Validation::authorize_move`], this constructor cannot *prove* its inputs
+/// came from an inspection — it is given a manifest's entry list by its caller.
+/// What it does enforce is that the payload is opened and pinned here, and that
+/// its on-disk shape is re-derived and compared against those entries inside
+/// this function, so the verification cannot be skipped by the caller. That is
+/// weaker than `put`'s guarantee and it has exactly one caller
+/// (`cmd::restore`). ADR 0002 and ARCHITECTURE.md say so in those words.
+pub fn authorize_restore(source: &Path, entries: &[PayloadEntry]) -> Result<MoveAuthorization> {
+    let pin = std::fs::File::open(source).ctx(format!(
+        "opening {} to pin it before restoring",
+        source.display()
+    ))?;
+    let identity = crate::fsident::FileIdentity::of_handle(&pin)
+        .map_err(|e| Error::io(format!("reading the identity of {}", source.display()), e))?;
+
+    // The comparison happens HERE, not at the call site, so no caller can
+    // obtain an authorisation without it having been made.
+    let actual = hash::describe(source)?;
+    crate::movefs::verify_entries(entries, &actual, laws::PAYLOAD_INTEGRITY)?;
+
+    Ok(MoveAuthorization {
+        source: source.to_path_buf(),
+        entries: entries.to_vec(),
+        identity,
+        _sealed: (),
+    })
+}
+
+/// Permission to destroy a payload, obtainable only by passing the integrity
+/// check inside this constructor.
+///
+/// `close --outcome deleted` used to call `remove_dir_all` directly after
+/// turning a hash mismatch into warning text. Now the verification is the only
+/// door to the type that the deletion requires, so "delete without verifying"
+/// is not an expressible program.
+#[derive(Debug)]
+pub struct DeletionAuthorization {
+    pub(crate) payload: PathBuf,
+    pub(crate) verified: String,
+    _sealed: (),
+}
+
+impl DeletionAuthorization {
+    pub fn payload(&self) -> &Path {
+        &self.payload
+    }
+    /// What the verification concluded, for the manifest.
+    pub fn verified(&self) -> &str {
+        &self.verified
+    }
+}
+
+/// Verify a payload against its manifest and, only on success, hand back
+/// permission to destroy it.
+pub fn authorize_payload_deletion(
+    payload: &Path,
+    entries: &[PayloadEntry],
+    item_name: &str,
+) -> Result<DeletionAuthorization> {
+    let actual = hash::describe_payload_dir(payload).map_err(|e| {
+        Error::refused_str(laws::PAYLOAD_INTEGRITY, item_name).with_detail(format!(
+            "its payload could not be read ({e}), so it cannot be shown to be what was \
+             approved — nothing was deleted"
+        ))
+    })?;
+    crate::movefs::verify_entries(entries, &actual, laws::PAYLOAD_INTEGRITY)?;
+    Ok(DeletionAuthorization {
+        payload: payload.to_path_buf(),
+        verified: "payload matched its manifest at deletion time".to_string(),
+        _sealed: (),
+    })
 }

@@ -174,7 +174,7 @@ fn a_failing_warning_never_fails_the_quarantine() {
     let vault = TestVault::new("warn-failure");
     std::fs::write(
         vault.root.join("config.toml"),
-        "[warn]\nbackend = \"telefox\"\n\n[warn.telefox]\ncommand = \"qshelf-no-such-binary\"\ntarget = \"x\"\nargs = [\"{message}\"]\n",
+        "[warn]\nbackend = \"telefox\"\n\n[warn.telefox]\ncommand = \"qshelf-no-such-binary\"\ntarget = \"x\"\nargs = [\"--send\"]\n",
     )
     .unwrap();
 
@@ -238,7 +238,7 @@ fn status_names_the_warning_channel_without_nagging_per_operation() {
 
     std::fs::write(
         vault.root.join("config.toml"),
-        "[warn]\nbackend = \"telefox\"\n\n[warn.telefox]\ncommand = \"true\"\ntarget = \"dm:michel\"\nargs = [\"{message}\"]\n",
+        "[warn]\nbackend = \"telefox\"\n\n[warn.telefox]\ncommand = \"true\"\ntarget = \"dm:michel\"\nargs = [\"--send\"]\n",
     )
     .unwrap();
     let status = vault.run(["status"]);
@@ -261,14 +261,105 @@ fn status_names_the_warning_channel_without_nagging_per_operation() {
 }
 
 #[test]
-fn a_config_the_parser_does_not_understand_is_refused_by_line() {
+fn a_config_the_parser_does_not_understand_degrades_instead_of_blocking() {
+    // v0.2.0 aborted every verb — including `restore` — when config.toml did
+    // not parse. A file whose only job is choosing where warning lines go
+    // could lock an operator out of their own vault at 3am, and the tool that
+    // would have explained the problem was the one refusing to run.
     let vault = TestVault::new("warn-badconfig");
     std::fs::write(vault.root.join("config.toml"), "[warn]\nbackend = stderr\n").unwrap();
 
+    // Every verb still works.
+    for args in [vec!["status"], vec!["list"], vec!["laws"]] {
+        let out = vault.run(args.clone());
+        out.assert_ok();
+    }
+
+    // And the problem is stated loudly, with its line number.
     let out = vault.run(["status"]);
-    assert_eq!(out.code, 1, "{}", out.stderr);
+    out.assert_ok();
     assert!(out.stderr.contains("line 2"), "{}", out.stderr);
     assert!(out.stderr.contains("quoted string"), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("every verb still works"),
+        "the degradation must be explicit: {}",
+        out.stderr
+    );
+    assert!(
+        out.stdout.contains("warn: stderr only"),
+        "it degrades to the default channel: {}",
+        out.stdout
+    );
+
+    // Most importantly: a file can still be set aside, and recovered.
+    vault.write("precious.txt", "must remain recoverable");
+    vault
+        .run([
+            "put",
+            "precious.txt",
+            "--reason",
+            "config is broken, work is not",
+        ])
+        .assert_ok();
+    let item = vault.only_item("inbox");
+    vault.run(["restore", &item]).assert_ok();
+    assert_eq!(
+        std::fs::read_to_string(vault.work.join("precious.txt")).unwrap(),
+        "must remain recoverable"
+    );
+}
+
+#[test]
+fn a_duplicate_key_or_unknown_table_is_rejected_rather_than_merged() {
+    let vault = TestVault::new("warn-dupes");
+
+    for (config, expected) in [
+        (
+            "[warn]\nbackend = \"stderr\"\nbackend = \"telefox\"\n",
+            "set twice",
+        ),
+        ("[warn]\nbackend = \"stderr\"\n\n[warn]\n", "appears twice"),
+        // `[warning]` used to be ignored in full, silently disabling the
+        // channel the operator thought they had configured.
+        ("[warning]\nbackend = \"telefox\"\n", "is not a table"),
+    ] {
+        std::fs::write(vault.root.join("config.toml"), config).unwrap();
+        let out = vault.run(["status"]);
+        // Rejected — but degraded, never fatal.
+        out.assert_ok();
+        assert!(
+            out.stderr.contains(expected),
+            "{config:?} gave {}",
+            out.stderr
+        );
+        assert!(out.stdout.contains("warn: stderr only"), "{}", out.stdout);
+    }
+}
+
+#[test]
+fn a_template_asking_for_the_message_in_argv_is_a_config_error() {
+    // argv is readable by every process on the machine through `ps`, and a
+    // warning line carries paths and the operator's reason.
+    let vault = TestVault::new("warn-argv");
+    std::fs::write(
+        vault.root.join("config.toml"),
+        "[warn]\nbackend = \"telefox\"\n\n[warn.telefox]\ncommand = \"true\"\ntarget = \"x\"\nargs = [\"--text\", \"{message}\"]\n",
+    )
+    .unwrap();
+
+    let out = vault.run(["status"]);
+    out.assert_ok();
+    assert!(
+        out.stderr.contains("must not contain `{message}`"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("ps"),
+        "the reason must be given: {}",
+        out.stderr
+    );
+    assert!(out.stdout.contains("warn: stderr only"));
 }
 
 #[track_caller]
