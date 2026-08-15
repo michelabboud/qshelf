@@ -20,13 +20,21 @@ processes rather than mocks.
 | `hold`, `close`, approval enforcement | done |
 | `EXDEV` copy-verify fallback | done, tested on a real cross-device pair |
 | Concurrent ledger writes | done, tested with 8 racing processes |
+| Hostile file names (newline, tab, pipe, spaces) | done, escaped and round-tripped |
+| Non-UTF-8 names | refused with a law; hand procedure still applies |
 | Database flows (`QUARANTINE.md` §3) | **not started** — deliberate, see ADR 0001 |
 
 ## Verification
 
-Gates run on 0.1.0 (all clean): `cargo fmt --check`, `cargo clippy
---all-targets -- -D warnings`, `cargo test`. 44 unit tests plus 32 integration
-tests across six test binaries.
+Gates run on 0.1.0, all clean: `cargo fmt --check`, `cargo clippy
+--all-targets -- -D warnings`, `cargo test`, `cargo audit`. **98 tests** — 48
+unit tests beside the code, 50 integration tests across seven binaries driving
+the real binary in real temp vaults.
+
+The tree also went through an adversarial safety review whose brief was to find
+ways it could lose or corrupt data. Twelve findings were fixed and pinned with
+regression tests (`tests/review_regressions.rs`); the CHANGELOG lists each. Two
+were accepted as designed and documented rather than changed.
 
 ## Next, in rough priority order
 
