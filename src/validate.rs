@@ -130,6 +130,24 @@ pub fn validate_put(raw: &Path, allow_dir: bool, vault: &Vault) -> Result<Valida
     // Hashing comes last among the checks: there is no point reading a
     // multi-gigabyte tree that a location law was going to refuse anyway.
     let entries = hash::describe(&target)?;
+
+    // L5, un-deferred: the same law applies to names INSIDE a tree. A lossy
+    // record makes two distinct entries indistinguishable in the document a
+    // human reads in the worst hour — measured: `x\xff.txt` and `x\xfe.txt`
+    // both recorded as `x<FFFD>.txt`, same rel, different hash. The bytes
+    // round-trip, but the manifest cannot tell them apart, and the law's own
+    // rationale ("recording it would silently rename the very file the
+    // manifest promises to restore") applies to members exactly as it does to
+    // the top level.
+    if let Some(bad) = hash::first_non_utf8_name(&target)? {
+        return Err(
+            Error::refused(laws::NAME_MUST_BE_UTF8, &target).with_detail(format!(
+                "it contains {}, whose name is not valid UTF-8 — use the hand procedure in \
+                 QUARANTINE.md §2 for this tree",
+                bad.display()
+            )),
+        );
+    }
     let (kind, size, sha256) = if meta.is_dir() {
         (EntryKind::Dir, hash::total_size(&entries), None)
     } else {
@@ -587,6 +605,12 @@ pub fn authorize_restore(source: &Path, entries: &[PayloadEntry]) -> Result<Move
 pub struct DeletionAuthorization {
     pub(crate) payload: PathBuf,
     pub(crate) verified: String,
+    /// The entries the payload was proven to be, carried so that
+    /// [`crate::movefs::delete_payload`] can re-check them IMMEDIATELY before
+    /// destroying anything. R7: v0.2.1's token carried only a path, so
+    /// anything that changed between the check and the `remove_dir_all` was
+    /// destroyed unvalidated — a window a concurrent lane can hit by accident.
+    pub(crate) entries: Vec<PayloadEntry>,
     _sealed: (),
 }
 
@@ -597,6 +621,11 @@ impl DeletionAuthorization {
     /// What the verification concluded, for the manifest.
     pub fn verified(&self) -> &str {
         &self.verified
+    }
+
+    /// What the payload was proven to be.
+    pub fn entries(&self) -> &[PayloadEntry] {
+        &self.entries
     }
 }
 
@@ -617,6 +646,7 @@ pub fn authorize_payload_deletion(
     Ok(DeletionAuthorization {
         payload: payload.to_path_buf(),
         verified: "payload matched its manifest at deletion time".to_string(),
+        entries: entries.to_vec(),
         _sealed: (),
     })
 }

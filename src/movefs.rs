@@ -156,22 +156,35 @@ pub fn copy_verify_remove(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "payload".to_string());
-    let staging = parent.join(format!(".qshelf-staging-{}-{name}", std::process::id()));
-
-    // A leftover from a killed lane must not be merged into.
-    if staging.exists() {
-        remove_partial(&staging);
-    }
+    // R4: the staging name carries a RANDOM component, and the directory is
+    // created with `create_dir` (which fails if anything is there) rather than
+    // reused. v0.2.1 used a predictable `.qshelf-staging-{pid}-{name}` and
+    // deleted whatever sat there merely because it existed — so a directory
+    // another actor happened to leave at that name was recursively removed.
+    // Ownership is now established by CREATING the path, never assumed from
+    // its name.
+    let staging = parent.join(format!(
+        ".qshelf-staging-{}-{}-{name}",
+        std::process::id(),
+        staging_nonce()
+    ));
+    fs::create_dir(&staging).ctx(format!(
+        "creating the staging directory {}",
+        staging.display()
+    ))?;
+    // From here on `staging` is provably ours: we made it, at a name nobody
+    // could have predicted, and every cleanup below targets only it.
+    let staging = staging.join(&name);
 
     if let Err(e) = copy_tree(src, &staging) {
-        remove_partial(&staging);
+        discard_staging(&staging);
         return Err(e);
     }
 
     let actual = match hash::describe(&staging) {
         Ok(entries) => entries,
         Err(e) => {
-            remove_partial(&staging);
+            discard_staging(&staging);
             return Err(e);
         }
     };
@@ -179,7 +192,7 @@ pub fn copy_verify_remove(
     if let Err(mismatch) = verify_entries(expected, &actual, laws::COPY_VERIFY_FAILED) {
         // The copy is not provably the original, so the original stays exactly
         // where it is and the copy goes away. Nothing happened.
-        remove_partial(&staging);
+        discard_staging(&staging);
         return Err(mismatch);
     }
 
@@ -188,11 +201,11 @@ pub fn copy_verify_remove(
     // those minutes exists in no copy, and removing the source now would
     // destroy it silently. Both claims must hold: same bytes, and same file.
     if let Err(changed) = source_unchanged(src, expected) {
-        remove_partial(&staging);
+        discard_staging(&staging);
         return Err(changed);
     }
     if let Err(swapped) = verify_source_identity(src, pinned) {
-        remove_partial(&staging);
+        discard_staging(&staging);
         return Err(swapped);
     }
 
@@ -201,7 +214,7 @@ pub fn copy_verify_remove(
     match fsident::rename_noreplace(&staging, dest) {
         Ok((RenameOutcome::Renamed, _)) => {}
         Ok((RenameOutcome::Occupied, _)) => {
-            remove_partial(&staging);
+            discard_staging(&staging);
             return Err(Error::env(format!(
                 "{} appeared while the copy was being made — refusing to overwrite it; \
                  the original at {} is untouched",
@@ -210,7 +223,7 @@ pub fn copy_verify_remove(
             )));
         }
         Ok((RenameOutcome::CrossDevice, _)) => {
-            remove_partial(&staging);
+            discard_staging(&staging);
             return Err(Error::env(format!(
                 "{} and {} are on different filesystems, which should be impossible for a \
                  staging directory beside its destination; the original is untouched",
@@ -219,7 +232,7 @@ pub fn copy_verify_remove(
             )));
         }
         Err(e) => {
-            remove_partial(&staging);
+            discard_staging(&staging);
             return Err(Error::io(
                 format!("publishing the verified copy at {}", dest.display()),
                 e,
@@ -227,6 +240,9 @@ pub fn copy_verify_remove(
         }
     }
     sync_parent(dest);
+    if let Some(wrapper) = staging.parent() {
+        let _ = fs::remove_dir(wrapper);
+    }
 
     // Only now, and alone: the original. Identity is checked one last time, as
     // close to the removal as it can be placed.
@@ -241,14 +257,14 @@ pub fn copy_verify_remove(
     if let Err(e) = removal {
         // The verified copy is PUBLISHED and the original is in an unknown
         // state. A bare I/O error reads as "nothing happened", which here
-        // would be the wrong thing to believe.
-        return Err(Error::env(format!(
-            "THE COPY ALREADY HAPPENED — a verified copy is now at {}, and removing the \
-             original at {} failed: {e}. Nothing is lost: both may exist. Inspect the \
-             original before doing anything else; qshelf will not touch either path again.",
-            dest.display(),
-            src.display()
-        )));
+        // would be the wrong thing to believe — and the caller's cleanup must
+        // know not to treat this as "nothing moved" either, which is exactly
+        // what deleted the manifest of a surviving payload in v0.2.1.
+        return Err(Error::Published {
+            dest: dest.display().to_string(),
+            source: src.display().to_string(),
+            detail: e.to_string(),
+        });
     }
     sync_parent(src);
     sync_parent(dest);
@@ -421,6 +437,33 @@ fn sync_parent(path: &Path) {
 
 /// Remove a partial copy. Errors are reported to stderr rather than replacing
 /// the original error, which is always the more interesting one.
+/// A short unguessable component for a staging name. Not cryptographic — it
+/// only has to make the name unpredictable to a *bystander*, so that "this
+/// path exists" can never be mistaken for "this path is mine". A malicious
+/// same-user process is out of model (see ARCHITECTURE's threat model); it
+/// does not need to guess a name to delete a file.
+/// Remove a staging tree AND the wrapper directory this process created for
+/// it. Only ever called on a path this process made, at a name nobody could
+/// have predicted — never on a path merely found.
+fn discard_staging(staging: &Path) {
+    remove_partial(staging);
+    if let Some(wrapper) = staging.parent() {
+        let _ = fs::remove_dir(wrapper);
+    }
+}
+
+fn staging_nonce() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    // Mixed with the address of a fresh allocation, which ASLR makes vary.
+    let boxed = Box::new(0u8);
+    let addr = std::ptr::addr_of!(*boxed) as usize;
+    format!("{:08x}{:08x}", nanos, addr as u32)
+}
+
 fn remove_partial(dest: &Path) {
     let outcome = match fs::symlink_metadata(dest) {
         Ok(meta) if meta.is_dir() => fs::remove_dir_all(dest),
@@ -443,6 +486,31 @@ fn remove_partial(dest: &Path) {
 /// verifying" using this function.
 pub fn delete_payload(auth: crate::validate::DeletionAuthorization) -> Result<()> {
     let payload = auth.payload().to_path_buf();
+
+    /// Test hook: rewrite the payload between the authorization and the
+    /// deletion, so the window this re-check exists for can be injected
+    /// deterministically. Documented rather than hidden; it can only make the
+    /// tool refuse more.
+    const SWAP_HOOK: &str = "QSHELF_TEST_SWAP_BEFORE_DELETE";
+    if let Some(target) = std::env::var_os(SWAP_HOOK) {
+        let _ = fs::write(
+            std::path::PathBuf::from(target),
+            b"swapped between authorization and deletion",
+        );
+    }
+
+    // R7: re-verify IMMEDIATELY before destroying. The authorization proved
+    // the payload was what the manifest described at the moment it was built;
+    // between then and now a concurrent lane — or a crash-and-retry — can have
+    // changed it, and bytes nobody approved destroying must not be destroyed.
+    //
+    // The residual window between this check and `remove_dir_all` is the
+    // irreducible POSIX one (see ARCHITECTURE's threat model): there is no
+    // "unlink this inode" call. It is now microseconds rather than the whole
+    // approval-to-deletion span.
+    let actual = hash::describe_payload_dir(&payload)?;
+    verify_entries(auth.entries(), &actual, laws::PAYLOAD_INTEGRITY)?;
+
     fs::remove_dir_all(&payload)
         .map_err(|e| Error::io(format!("deleting the payload at {}", payload.display()), e))
 }
@@ -654,6 +722,32 @@ mod tests {
         assert!(move_path(auth(&src_dir, &expected), &dest_dir, MoveOptions::default()).is_err());
         assert!(dest_dir.join("occupant").exists());
         assert!(src_dir.join("x").exists());
+    }
+
+    /// R4 (round 3): staging is OWNED, not merely named. The old code deleted
+    /// anything at a predictable `.qshelf-staging-{pid}-{name}` path simply
+    /// because it existed — so a directory another actor happened to leave
+    /// there was recursively removed. A unit test, because the staging name
+    /// depends on `process::id()` and must be predicted exactly.
+    #[test]
+    fn a_pre_existing_path_at_our_staging_name_is_never_deleted() {
+        let dir = scratch("staging-ownership");
+        let src = dir.join("a.txt");
+        fs::write(&src, b"x").unwrap();
+        let expected = hash::describe(&src).unwrap();
+        let dest = dir.join("dest.txt");
+
+        // Exactly the name the old scheme would choose for this destination.
+        let planted = dir.join(format!(".qshelf-staging-{}-dest.txt", std::process::id()));
+        fs::create_dir_all(&planted).unwrap();
+        fs::write(planted.join("someone-elses-work"), b"must survive").unwrap();
+
+        let _ = copy_verify_remove(&src, &dest, &expected, ident(&src));
+
+        assert!(
+            planted.join("someone-elses-work").exists(),
+            "a path we merely GUESSED was ours was recursively deleted"
+        );
     }
 
     #[test]

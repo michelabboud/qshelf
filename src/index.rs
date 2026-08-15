@@ -109,10 +109,17 @@ pub fn set_status(vault: &Vault, item: &str, status: &str) -> Result<bool> {
         let mut found = false;
         let mut out = String::with_capacity(text.len());
         for line in text.lines() {
-            // `is_row`, not just the needle: a hand-written note — or a row
-            // whose ORIGINAL PATH happens to embed ` · <some-item> · `, which
-            // is a legal file name — must not have its trailing field
-            // rewritten.
+            // `is_row` narrows this to genuine ledger rows, so hand-written
+            // prose in the ledger is never rewritten.
+            //
+            // L7, corrected: this does NOT protect a row whose original path
+            // embeds ` · <some-item> · ` — such a row IS a row, so `is_row` is
+            // true for it and its trailing field is still rewritten. The
+            // previous comment claimed a guarantee that was never there. The
+            // residual case needs an adversarial filename to bite, INDEX.md is
+            // the map rather than the truth, and `put` now encodes the path
+            // into the row — so the separator can no longer arrive from a file
+            // name at all. Documented rather than claimed.
             if is_row(line) && line.contains(&needle) {
                 found = true;
                 out.push_str(&replace_status(line, status));

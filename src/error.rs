@@ -45,6 +45,18 @@ pub enum Error {
     /// The environment is not usable (no home directory, unreadable manifest,
     /// and similar situations that are nobody's fault in particular).
     Env(String),
+    /// A cross-filesystem copy was verified and PUBLISHED, and only the removal
+    /// of the original then failed.
+    ///
+    /// A distinct variant rather than a message, because a caller's cleanup
+    /// must be able to tell this apart from "nothing happened". Treating it as
+    /// the latter is what deleted the manifest of a surviving payload in
+    /// v0.2.1 (fable's V1).
+    Published {
+        dest: String,
+        source: String,
+        detail: String,
+    },
 }
 
 impl Error {
@@ -94,7 +106,7 @@ impl Error {
         match self {
             Error::Refused { .. } => EXIT_REFUSED,
             Error::Integrity { .. } => EXIT_INTEGRITY,
-            Error::Io { .. } | Error::Env(_) => EXIT_ERROR,
+            Error::Io { .. } | Error::Env(_) | Error::Published { .. } => EXIT_ERROR,
         }
     }
 }
@@ -128,6 +140,17 @@ impl fmt::Display for Error {
                 f,
                 "integrity failure: {subject} — {} [law: {} · {}] recorded {expected}, found {actual}",
                 law.statement, law.id, law.source
+            ),
+            Error::Published {
+                dest,
+                source,
+                detail,
+            } => write!(
+                f,
+                "THE COPY ALREADY HAPPENED — a verified copy is now at {dest}, its MANIFEST.md \
+                 is intact beside it, and removing the original at {source} failed: {detail}. \
+                 Nothing is lost: both may exist. Inspect the original before doing anything \
+                 else; qshelf will not touch either path again."
             ),
             Error::Io { context, source } => write!(f, "error: {context}: {source}"),
             Error::Env(msg) => write!(f, "error: {msg}"),

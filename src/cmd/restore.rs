@@ -36,6 +36,20 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
 
     let manifest = Manifest::load(&item.manifest_path())?;
     let payload = item.payload_dir();
+    // R8: the guard comes BEFORE the walk. `describe_payload_dir` on a missing
+    // directory returned a bare ENOENT, so the documented crash shape — the
+    // move happened, the records did not — produced the one message this
+    // codebase works hardest never to hand out.
+    if !payload.exists() {
+        return Err(Error::refused_str(laws::ITEM_STATE, &item.name).with_detail(format!(
+            "its payload directory {} is gone. That is the documented shape of a run \
+             interrupted after the move: the goods are elsewhere and the records are \
+             incomplete. `qshelf close {}` reconciles the item; the manifest says where \
+             the payload came from",
+            payload.display(),
+            item.name
+        )));
+    }
     let actual = hash::describe_payload_dir(&payload)?;
     if actual.is_empty() {
         return Err(Error::refused_str(laws::ITEM_STATE, &item.name)

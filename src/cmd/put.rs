@@ -108,14 +108,39 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     ) {
         Ok(kind) => kind,
         Err(e) => {
-            // Nothing moved, so the record of a move must not survive. All
-            // three removals are single-file or non-recursive: the manifest
-            // this invocation wrote a moment ago, then two empty directories.
-            // If anything unexpected is in the way, it stays, and `list` shows
-            // it.
-            let _ = std::fs::remove_file(item.manifest_path());
-            let _ = std::fs::remove_dir(item.payload_dir());
-            let _ = std::fs::remove_dir(&item.dir);
+            // R3, the release gate. Two rules, in this order:
+            //
+            // 1. A `Published` error means the copy is IN THE VAULT, verified,
+            //    and only the source removal failed. Nothing may be cleaned up
+            //    at all — the manifest is the only thing that makes those
+            //    bytes restorable, and v0.2.1 deleted it first while reasoning
+            //    "nothing moved, so the record of a move must not survive",
+            //    which is false for exactly this error.
+            // 2. Otherwise the payload directory goes FIRST, with the
+            //    NON-recursive `remove_dir`, which fails if anything is in it.
+            //    The manifest is unlinked only once that has succeeded — that
+            //    is, only once we know there is no payload left for it to
+            //    describe. Provenance dies last, or not at all.
+            if matches!(e, crate::error::Error::Published { .. }) {
+                eprintln!(
+                    "{} the item {} and its MANIFEST.md have been KEPT — they describe the \
+                     published copy and are what makes it restorable; `qshelf list` shows it",
+                    style.yellow("note:"),
+                    item.name
+                );
+                return Err(e);
+            }
+            if std::fs::remove_dir(item.payload_dir()).is_ok() {
+                let _ = std::fs::remove_file(item.manifest_path());
+                let _ = std::fs::remove_dir(&item.dir);
+            } else {
+                eprintln!(
+                    "{} {} still holds something, so its manifest was KEPT — the item remains \
+                     in the vault with its provenance intact; inspect it with `qshelf list`",
+                    style.yellow("warning:"),
+                    item.payload_dir().display()
+                );
+            }
             return Err(e);
         }
     };

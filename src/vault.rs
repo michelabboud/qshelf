@@ -182,7 +182,14 @@ impl Vault {
         // to its targets. v0.2.0 refused to TAKE a file from /tmp but would
         // happily PUT one into a /tmp-rooted vault, which is worse: the source
         // is removed and the only copy sits somewhere a reboot eats.
-        let canonical = std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        //
+        // R1: resolved through the SAME function a restore destination uses.
+        // The old `canonicalize().unwrap_or(raw)` silently degraded to a
+        // lexical check whenever the root did not exist yet — which is the
+        // normal case when creating a vault — so `..` and a symlinked parent
+        // walked straight through. This is fable's B1 disease in its last den.
+        let canonical = crate::validate::resolve_destination(&self.root)
+            .unwrap_or_else(|_| self.root.clone());
         let tmp = std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
         if canonical.starts_with(&tmp) || canonical.starts_with("/tmp") {
             return Err(Error::refused(laws::VAULT_ROOT_IN_TMP, &self.root));
@@ -219,7 +226,7 @@ impl Vault {
         // it to 0700, create five entries in it, and add qshelf's DDL to an
         // unrelated SQLite file. One familiar name is not proof.
         if names.iter().any(|n| n == SENTINEL_FILE) {
-            return self.check_sentinel_version();
+            return self.check_sentinel(&canonical);
         }
 
         // Vaults created before v0.2.1 have no sentinel, and refusing them all
@@ -229,11 +236,21 @@ impl Vault {
         // state directories together. That combination is not something an
         // unrelated directory has by accident, which is the property the
         // single-marker rule lacked.
-        let complete_legacy_layout = names.iter().any(|n| n == "INDEX.md")
-            && State::ALL
-                .iter()
-                .all(|state| names.iter().any(|n| n == state.dir_name()));
-        if complete_legacy_layout {
+        // R2: by TYPE, not by name. `db` as a *file* used to pass this check,
+        // after which `ensure_dir` chmodded the root and created the missing
+        // directories before failing — so `status` against a non-vault did
+        // mutate something, contradicting its own test's name.
+        let index_is_a_file = canonical
+            .join("INDEX.md")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file());
+        let states_are_directories = State::ALL.iter().all(|state| {
+            canonical
+                .join(state.dir_name())
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir())
+        });
+        if index_is_a_file && states_are_directories {
             return Ok(());
         }
 
@@ -249,31 +266,58 @@ impl Vault {
         )
     }
 
-    /// Read the sentinel and refuse a vault laid out by a qshelf that speaks a
-    /// newer layout than this one.
-    fn check_sentinel_version(&self) -> Result<()> {
-        let path = self.root.join(SENTINEL_FILE);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            // Present but unreadable: it is still a sentinel, and refusing to
-            // read a file is not a reason to refuse the vault.
-            Err(_) => return Ok(()),
-        };
+    /// Validate the sentinel by TYPE and CONTENT, not by name.
+    ///
+    /// R2: v0.2.1 accepted any directory entry called `.qshelf-vault` —
+    /// junk, a directory, a symlink, an unreadable file, a version from the
+    /// future. A name is not evidence, which was the whole lesson of the
+    /// single-marker rule it replaced.
+    fn check_sentinel(&self, canonical: &Path) -> Result<()> {
+        let path = canonical.join(SENTINEL_FILE);
+
+        // No-follow: a symlink named like a sentinel is not a sentinel, and
+        // following one would let a link decide what this directory is.
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+            Error::refused(laws::VAULT_ROOT_UNSAFE, &self.root)
+                .with_detail(format!("its `{SENTINEL_FILE}` could not be examined: {e}"))
+        })?;
+        if !meta.is_file() {
+            return Err(
+                Error::refused(laws::VAULT_ROOT_UNSAFE, &self.root).with_detail(format!(
+                    "its `{SENTINEL_FILE}` is a {}, not a regular file",
+                    kind_name(&meta)
+                )),
+            );
+        }
+
+        let text = std::fs::read_to_string(&path).map_err(|e| {
+            Error::refused(laws::VAULT_ROOT_UNSAFE, &self.root)
+                .with_detail(format!("its `{SENTINEL_FILE}` could not be read: {e}"))
+        })?;
         let version = text
             .lines()
             .find_map(|l| l.trim().strip_prefix("layout-version:"))
             .and_then(|v| v.trim().parse::<u32>().ok());
+
         match version {
-            Some(v) if v <= LAYOUT_VERSION => Ok(()),
+            Some(v) if v == LAYOUT_VERSION => Ok(()),
+            Some(v) if v < LAYOUT_VERSION => Ok(()),
             Some(v) => Err(
                 Error::refused(laws::VAULT_ROOT_UNSAFE, &self.root).with_detail(format!(
-                    "its sentinel declares layout version {v}, and this qshelf speaks {LAYOUT_VERSION} \
-                     — a newer qshelf made this vault; upgrade rather than writing into it"
+                    "its sentinel declares layout version {v}, and this qshelf speaks \
+                     {LAYOUT_VERSION} — a newer qshelf made this vault; upgrade rather than \
+                     writing into it"
                 )),
             ),
-            // A sentinel without a parseable version is one a human wrote, which
-            // is exactly the documented way to adopt an existing vault.
-            None => Ok(()),
+            // v0.2.1 treated an unparseable sentinel as "a human wrote it" and
+            // adopted. A file that says nothing is not a statement.
+            None => Err(
+                Error::refused(laws::VAULT_ROOT_UNSAFE, &self.root).with_detail(format!(
+                    "its `{SENTINEL_FILE}` carries no `layout-version:` line, so it does not \
+                     say what it is. Write one: printf 'layout-version: {LAYOUT_VERSION}\\n' > {}",
+                    path.display()
+                )),
+            ),
         }
     }
 
@@ -288,11 +332,31 @@ impl Vault {
         // is written last of the structural entries and never rewritten, so a
         // vault an operator has annotated keeps their words.
         let sentinel = self.root.join(SENTINEL_FILE);
-        if !sentinel.exists() {
+        if std::fs::symlink_metadata(&sentinel).is_err() {
             let upgrading = self.index_path().exists();
-            fs::write(&sentinel, SENTINEL_CONTENT)
-                .ctx(format!("creating {}", sentinel.display()))?;
-            self.restrict_file(&sentinel)?;
+            // R2: `create_new` is O_EXCL, and O_NOFOLLOW refuses to write
+            // through a symlink someone left at the name. A sentinel is the
+            // thing that establishes trust in a directory; creating it must
+            // not be the step that trusts something.
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .mode(0o600)
+                .open(&sentinel)
+            {
+                Ok(mut file) => {
+                    file.write_all(SENTINEL_CONTENT.as_bytes())
+                        .ctx(format!("writing {}", sentinel.display()))?;
+                }
+                // Another lane won the race and wrote it; that is fine.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(Error::io(format!("creating {}", sentinel.display()), e));
+                }
+            }
             if upgrading {
                 self.warnings.push(format!(
                     "wrote {} — this vault predates v0.2.1 and is now marked as a vault, so \
@@ -586,6 +650,19 @@ impl Vault {
                     .collect()
             })
             .unwrap_or_default()
+    }
+}
+
+/// A human word for what a directory entry is, for refusal messages.
+fn kind_name(meta: &std::fs::Metadata) -> &'static str {
+    if meta.is_dir() {
+        "directory"
+    } else if meta.file_type().is_symlink() {
+        "symlink"
+    } else if meta.is_file() {
+        "regular file"
+    } else {
+        "special file"
     }
 }
 

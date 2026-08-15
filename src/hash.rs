@@ -225,6 +225,31 @@ fn read_dir_sorted(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+/// The first path under `root` whose file name is not valid UTF-8, if any.
+///
+/// Used by `validate_put` to refuse a tree it could only record lossily. A
+/// separate walk rather than a flag on `describe`, because `describe` is also
+/// used on payloads already in the vault — where refusing would strand goods
+/// that are already ours.
+pub fn first_non_utf8_name(root: &Path) -> Result<Option<PathBuf>> {
+    let meta = fs::symlink_metadata(root).ctx(format!("stat {}", root.display()))?;
+    if !meta.is_dir() {
+        return Ok(None);
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for child in read_dir_sorted(&dir)? {
+            if child.file_name().is_some_and(|n| n.to_str().is_none()) {
+                return Ok(Some(child));
+            }
+            if fs::symlink_metadata(&child).is_ok_and(|m| m.is_dir()) {
+                stack.push(child);
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Total byte size of an entry list (directories contribute nothing).
 pub fn total_size(entries: &[PayloadEntry]) -> u64 {
     entries

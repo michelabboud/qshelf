@@ -62,14 +62,20 @@ impl WarnEvent {
         } else {
             &self.sha256
         };
+        // EVERY field through `one_line`, not just the reason. A file NAME
+        // containing a newline forges a second line in the channel Michel
+        // reads — and qshelf deliberately supports newline filenames, so no
+        // attacker is required, only a suspicious file. v0.2.1's own test
+        // asserted "a warning is one line" while putting the newline in
+        // `reason`, the one field that was already collapsed.
         let mut line = format!(
             "qshelf {}: {} · {} · {} · sha256:{} · by {} · reason: {}",
             self.verb,
-            self.item,
-            self.original_path,
+            one_line(&self.item),
+            one_line(&self.original_path),
             crate::timefmt::fmt_size(self.size),
-            short,
-            self.by,
+            one_line(short),
+            one_line(&self.by),
             one_line(&self.reason),
         );
         if let Some(detail) = &self.detail {
@@ -185,34 +191,26 @@ impl WarnBackend for TelefoxBackend {
             WarnError::Unusable(format!("could not run `{}`: {e}", self.config.command))
         })?;
 
+        // R6: the write happens on a THREAD, so the deadline below covers it.
+        // v0.2.1 called `write_all` synchronously before starting the clock —
+        // and a child that never reads its stdin fills the pipe buffer, so the
+        // parent blocked in the write, before any timeout logic existed. The
+        // wedge that Q8 was raised to kill simply moved one line earlier.
+        //
         // A stdin write failure means the backend never received the warning,
         // so it is a failed delivery rather than something to shrug at. It is
         // still non-blocking — every path out of this function is reported and
         // swallowed by `Warner::warn`.
-        let mut delivery: Result<(), WarnError> = Ok(());
-        {
-            use std::io::Write as _;
-            match child.stdin.take() {
-                Some(mut pipe) => {
-                    if let Err(e) = pipe
-                        .write_all(message.as_bytes())
-                        .and_then(|()| pipe.write_all(b"\n"))
-                    {
-                        delivery = Err(WarnError::Failed(format!(
-                            "writing the warning to `{}`'s stdin failed: {e}",
-                            self.config.command
-                        )));
-                    }
-                    // Dropping the pipe closes it, which the child needs to see.
-                }
-                None => {
-                    delivery = Err(WarnError::Failed(format!(
-                        "`{}` gave no stdin to write the warning to",
-                        self.config.command
-                    )));
-                }
-            }
-        }
+        let writer = match child.stdin.take() {
+            Some(mut pipe) => Some(std::thread::spawn(move || -> std::io::Result<()> {
+                use std::io::Write as _;
+                pipe.write_all(message.as_bytes())?;
+                pipe.write_all(b"\n")?;
+                // Dropping the pipe closes it, which the child needs to see.
+                Ok(())
+            })),
+            None => None,
+        };
 
         // A bounded wait. ADR 0005 said a warning must never block the work;
         // v0.2.0 made that true of failures and of the exit code but not of
@@ -237,7 +235,25 @@ impl WarnBackend for TelefoxBackend {
                 }
             };
 
-        delivery?;
+        // The writer thread is joined only once the child has exited (or been
+        // killed), so the pipe is closed either way and the join cannot hang.
+        if let Some(handle) = writer {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    return Err(WarnError::Failed(format!(
+                        "writing the warning to `{}`'s stdin failed: {e}",
+                        self.config.command
+                    )));
+                }
+                Err(_) => {
+                    return Err(WarnError::Failed(format!(
+                        "the thread writing to `{}`'s stdin panicked",
+                        self.config.command
+                    )));
+                }
+            }
+        }
 
         if status.success() {
             Ok(())

@@ -67,7 +67,14 @@ impl Manifest {
             "- reason: {}\n",
             encode_field(&one_line(&self.reason))
         ));
-        out.push_str(&format!("- restore: {}\n", encode_field(&self.restore)));
+        // The ONE field that is not encoded, and the reason matters: this line
+        // is designed to be PASTED INTO A SHELL — QUARANTINE.md §2 designates
+        // it the procedure wherever the binary is absent. Encoding it doubles
+        // every backslash, so bash would receive `\\xc2` and name a different
+        // file than the one quarantined. It does not need encoding either:
+        // `shell_quote` emits ANSI-C `$'...'` for anything containing a
+        // control character, so the value is guaranteed to be one line already.
+        out.push_str(&format!("- restore: {}\n", self.restore));
         out.push_str(&format!("- notified: {}\n", encode_field(&self.notified)));
         out.push_str(&format!("- outcome: {}\n", encode_field(&self.outcome)));
 
@@ -139,12 +146,23 @@ impl Manifest {
             entries: Vec::new(),
         };
 
-        let mut seen_original_path = false;
+        // R5: a duplicate of ANY canonical field is refused, not just
+        // `original path`. First-wins is how the identity injection landed,
+        // and the reason it landed on that field was that it was the only one
+        // guarded — not that it was the only one reachable.
+        let mut seen: std::collections::BTreeSet<&'static str> = std::collections::BTreeSet::new();
+        let mut duplicate: Option<&'static str> = None;
+        let mut once = |name: &'static str, duplicate: &mut Option<&'static str>| {
+            if !seen.insert(name) {
+                *duplicate = Some(name);
+            }
+        };
         for line in text.lines() {
             let line = line.trim();
             if let Some(rest) = field(line, "when") {
                 manifest.when = rest.into();
             } else if let Some(rest) = field(line, "by") {
+                once("by", &mut duplicate);
                 manifest.by = decode_field(rest);
             } else if let Some(rest) = field(line, "original path") {
                 // Q7: a SECOND occurrence is refused outright rather than
@@ -152,26 +170,26 @@ impl Manifest {
                 // the identity injection landed: an injected line appeared
                 // ABOVE the real one. A manifest with two of these is not a
                 // manifest whose meaning anyone should guess at.
-                if seen_original_path {
-                    return Err(Error::env(format!(
-                        "{} has more than one `original path:` line — refusing to guess which \
-                         one is real. A manifest is a record, not a negotiation.",
-                        path.display()
-                    )));
-                }
-                seen_original_path = true;
+                once("original path", &mut duplicate);
                 manifest.original_path = decode_field(rest);
             } else if let Some(rest) = field(line, "sha256") {
+                once("sha256", &mut duplicate);
                 parse_hash_line(rest, &mut manifest);
             } else if let Some(rest) = field(line, "reason") {
+                once("reason", &mut duplicate);
                 manifest.reason = decode_field(rest);
             } else if let Some(rest) = field(line, "restore") {
-                manifest.restore = decode_field(rest);
+                once("restore", &mut duplicate);
+                // Not decoded, because it is not encoded — see `render`.
+                manifest.restore = rest.to_string();
             } else if let Some(rest) = field(line, "notified") {
-                manifest.notified = rest.into();
+                once("notified", &mut duplicate);
+                manifest.notified = decode_field(rest);
             } else if let Some(rest) = field(line, "outcome") {
+                once("outcome", &mut duplicate);
                 manifest.outcome = decode_field(rest);
             } else if let Some(rest) = field(line, "item") {
+                once("item", &mut duplicate);
                 manifest.item = decode_field(rest);
             } else if let Some(rest) = field(line, "note") {
                 manifest.notes.push(rest.into());
@@ -182,6 +200,14 @@ impl Manifest {
             {
                 manifest.entries.push(entry);
             }
+        }
+
+        if let Some(name) = duplicate {
+            return Err(Error::env(format!(
+                "{} has more than one `{name}:` line — refusing to guess which one is real. \
+                 A manifest is a record, not a negotiation.",
+                path.display()
+            )));
         }
 
         if manifest.original_path.is_empty() {
@@ -201,7 +227,7 @@ impl Manifest {
         if !text.ends_with('\n') {
             text.push('\n');
         }
-        text.push_str(&format!("- note: {}\n", one_line(note)));
+        text.push_str(&format!("- note: {}\n", encode_field(&one_line(note))));
         write_atomically(path, &text)
     }
 
@@ -212,7 +238,11 @@ impl Manifest {
         let mut wrote_outcome = false;
         for line in text.lines() {
             if line.trim_start().starts_with("- outcome:") {
-                out.push_str(&format!("- outcome: {outcome}\n"));
+                // R5: encoded, like every other write site. `set_outcome` is
+                // the one the round-2 encoding pass missed, and it is fed the
+                // restore DESTINATION — so a `--to` whose leaf contains a
+                // newline injected a manifest line after the fact.
+                out.push_str(&format!("- outcome: {}\n", encode_field(outcome)));
                 wrote_outcome = true;
             } else {
                 out.push_str(line);
@@ -220,12 +250,12 @@ impl Manifest {
             }
         }
         if !wrote_outcome {
-            out.push_str(&format!("- outcome: {outcome}\n"));
+            out.push_str(&format!("- outcome: {}\n", encode_field(outcome)));
         }
         if let Some(approved) = approved {
             out.push_str(&format!(
                 "\n## Approval (recorded verbatim)\n\n> {}\n",
-                one_line(approved)
+                encode_field(&one_line(approved))
             ));
         }
         write_atomically(path, &out)
@@ -381,7 +411,19 @@ pub fn shell_quote(path: &Path) -> String {
                 '\n' => out.push_str(r"\n"),
                 '\r' => out.push_str(r"\r"),
                 '\t' => out.push_str(r"\t"),
-                c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+                // L1: a C1 control (U+0080–U+009F) is TWO bytes in UTF-8, and
+                // bash's `$'\xHH'` emits exactly ONE byte — so a single
+                // escape named a DIFFERENT file than the one quarantined. This
+                // is the human-pasteable recovery line that QUARANTINE.md §2
+                // designates as the procedure where the binary is absent, so
+                // it must be right. Every byte of the encoding, one escape
+                // each.
+                c if c.is_control() => {
+                    let mut buf = [0u8; 4];
+                    for byte in c.encode_utf8(&mut buf).as_bytes() {
+                        out.push_str(&format!("\\x{byte:02x}"));
+                    }
+                }
                 c => out.push(c),
             }
         }
