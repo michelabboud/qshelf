@@ -64,10 +64,12 @@ allocation safe.
    exception, and it removes the original only after the copy has been
    re-hashed and matched. Failure leaves "nothing happened", never "half".
 4. **Nothing is ever overwritten.** `move_path` *claims* its destination
-   atomically (`O_EXCL` for a file, `mkdir` for a directory) rather than
-   checking and hoping — `rename(2)` silently replaces an existing
-   destination, so a preceding `stat` is not a guarantee; `restore` refuses when something now sits where the original
-   was; `ensure_layout` never rewrites an existing `README.md` or `INDEX.md`.
+   atomically — `O_EXCL` for a file, `mkdir` for a directory — rather than
+   checking and hoping, because `rename(2)` silently replaces an existing
+   destination and a preceding `stat` is therefore not a guarantee. `restore`
+   refuses when something now sits where the original was; `ensure_layout`
+   never rewrites an existing `README.md` or `INDEX.md`, and never adopts a
+   root that is not recognisably a vault.
 5. **Contents are never printed.** Name, path, size, hash — everywhere,
    including manifests (Rule 29). The vault is `0700`; a looser one is
    tightened, with a warning.
@@ -90,10 +92,12 @@ the expected case rather than the exotic one.
   ledger through a temp file and a `rename`, which swaps the inode a competitor
   would be holding. The lock is released on drop, including on panic and
   process death, so a crashed lane cannot wedge the vault.
-- **Item names** are claimed with `mkdir`. `allocate_item_dir` computes the
-  first free sequence across *all* states, then attempts creation; an
-  `AlreadyExists` means another lane won that number, and the loser takes the
-  next one. No lock is needed because the kernel already serialises `mkdir`.
+- **Item names** are claimed with `mkdir`, which the kernel already serialises:
+  `allocate_item_dir` computes the first free sequence across *all* states,
+  then attempts creation, and an `AlreadyExists` means another lane won that
+  number so the loser takes the next one. The scan itself additionally runs
+  under the ledger lock, because it reads four directories in sequence and a
+  concurrent state change mid-scan could otherwise hide a name from it.
 - **Nothing else is shared.** Two lanes operating on different items never
   contend; two lanes operating on the *same* item is an operator error that
   `rename` makes safe (the second `hold` finds nothing to move and says so).
