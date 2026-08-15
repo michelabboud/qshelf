@@ -109,6 +109,7 @@ means nothing between threads of one process.
 | `EXDEV` copy that does not verify | Original untouched, partial copy removed, exit 3. |
 | Partial copy that cannot be removed | Original untouched; a warning names the partial copy for manual removal. |
 | Ledger row missing on a status update | Reported in the verb's output; the manifest already carries the outcome. |
+| Crash after an approved deletion but before the item reaches `closed/` | The manifest already records the outcome and the verbatim approval; the item sits in `inbox/` with an empty payload. `close <item>` finishes the move. Nothing is lost, because the payload was the thing being deliberately destroyed. |
 | Payload edited or corrupted in the vault | `restore` refuses with exit 3 rather than putting unverified bytes back. |
 
 ## What it deliberately does not do
