@@ -92,7 +92,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         &index::Entry {
             date,
             item: item.name.clone(),
-            original_path: validation.target.display().to_string(),
+            // Encoded so a path containing a newline cannot split one ledger
+            // row into two.
+            original_path: manifest::encode_field(&validation.target.display().to_string()),
             by: ctx.identity.clone(),
             status: State::Inbox.index_status().to_string(),
         },

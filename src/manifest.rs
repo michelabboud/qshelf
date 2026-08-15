@@ -49,7 +49,10 @@ impl Manifest {
         out.push_str("# Quarantine manifest\n");
         out.push_str(&format!("- when: {}\n", self.when));
         out.push_str(&format!("- by: {}\n", self.by));
-        out.push_str(&format!("- original path: {}\n", self.original_path));
+        out.push_str(&format!(
+            "- original path: {}\n",
+            encode_field(&self.original_path)
+        ));
         out.push_str(&format!(
             "- sha256: {}  · size: {}  · mtime: {}\n",
             self.sha256, self.size, self.mtime
@@ -80,7 +83,7 @@ impl Manifest {
         for entry in &self.entries {
             out.push_str(&format!(
                 "| {} | {} | {} | {} |\n",
-                entry.rel,
+                encode_field(&entry.rel),
                 entry.kind.as_str(),
                 entry.size,
                 entry.sha256.as_deref().unwrap_or("—")
@@ -129,7 +132,7 @@ impl Manifest {
             } else if let Some(rest) = field(line, "by") {
                 manifest.by = rest.into();
             } else if let Some(rest) = field(line, "original path") {
-                manifest.original_path = rest.into();
+                manifest.original_path = decode_field(rest);
             } else if let Some(rest) = field(line, "sha256") {
                 parse_hash_line(rest, &mut manifest);
             } else if let Some(rest) = field(line, "reason") {
@@ -221,7 +224,7 @@ fn parse_entry_row(line: &str) -> Option<PayloadEntry> {
     }
     let kind = EntryKind::parse(cells[1])?;
     Some(PayloadEntry {
-        rel: cells[0].to_string(),
+        rel: decode_field(cells[0]),
         kind,
         size: cells[2].parse().ok()?,
         sha256: match cells[3] {
@@ -236,8 +239,82 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Quote a path for a shell command that a human will paste. Single quotes are
-/// literal in POSIX shells; an embedded quote is closed, escaped and reopened.
+/// Escape a path or name for a structured field.
+///
+/// A file name may contain a newline, a tab, or a `|`. Written raw, such a name
+/// splits a manifest field across lines or breaks a table row, and the manifest
+/// stops being loadable — which would mean a file that quarantines fine and
+/// then cannot be restored by the tool that took it. Names like that are
+/// exactly the ones most likely to want quarantining, so they are encoded here
+/// rather than refused.
+///
+/// The escape is unambiguous because the escape character itself is escaped
+/// first; [`decode_field`] is its exact inverse.
+pub fn encode_field(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            // `\|` would be wrong: the cell splitter looks for the character
+            // itself, so the escape must not contain one.
+            '|' => out.push_str(r"\x7c"),
+            // Any other control character becomes a visible escape rather than
+            // something that can move a terminal cursor around.
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Inverse of [`encode_field`].
+pub fn decode_field(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('|') => out.push('|'),
+            Some('x') => {
+                let hex: String = chars.by_ref().take(2).collect();
+                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    Some(c) => out.push(c),
+                    // Not an escape we wrote: keep it verbatim rather than
+                    // silently losing characters from a path.
+                    None => {
+                        out.push_str("\\x");
+                        out.push_str(&hex);
+                    }
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Quote a path for a shell command that a human will paste.
+///
+/// Three forms, in order of preference: bare when the path is boring, single
+/// quotes when it merely contains spaces or shell metacharacters, and ANSI-C
+/// (`$'…'`) when it contains a control character. The last case matters because
+/// a raw newline inside single quotes is valid shell but would split the
+/// manifest's `restore:` field across lines — the command must stay on one
+/// line *and* stay correct, and `$'…'` is the only form that does both.
 pub fn shell_quote(path: &Path) -> String {
     let raw = path.to_string_lossy();
     if !raw.is_empty()
@@ -246,6 +323,21 @@ pub fn shell_quote(path: &Path) -> String {
             .all(|c| c.is_ascii_alphanumeric() || "._-/@+:=,".contains(c))
     {
         return raw.into_owned();
+    }
+    if raw.chars().any(char::is_control) {
+        let mut out = String::with_capacity(raw.len() + 4);
+        for ch in raw.chars() {
+            match ch {
+                '\\' => out.push_str(r"\\"),
+                '\'' => out.push_str(r"\'"),
+                '\n' => out.push_str(r"\n"),
+                '\r' => out.push_str(r"\r"),
+                '\t' => out.push_str(r"\t"),
+                c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        return format!("$'{out}'");
     }
     format!("'{}'", raw.replace('\'', r"'\''"))
 }
@@ -400,6 +492,64 @@ mod tests {
     }
 
     #[test]
+    fn hostile_names_survive_the_manifest_round_trip() {
+        // A file name may contain a newline, a tab, or a pipe. Written raw,
+        // any of them would break the field or the table row and leave a file
+        // that could be quarantined but not restored.
+        for hostile in [
+            "plain.txt",
+            "with space.txt",
+            "with\nnewline.txt",
+            "with\ttab.txt",
+            "with|pipe.txt",
+            r"with\backslash.txt",
+            r"literal\nnot-a-newline.txt",
+            "ünïcödé-名前.txt",
+            "with\u{7}bell.txt",
+        ] {
+            let encoded = encode_field(hostile);
+            assert!(
+                !encoded.contains('\n'),
+                "{hostile:?} encoded to a multi-line field"
+            );
+            assert!(
+                !encoded.contains('|'),
+                "{hostile:?} encoded to a broken table cell"
+            );
+            assert_eq!(
+                decode_field(&encoded),
+                hostile,
+                "round trip failed for {hostile:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_newline_in_a_name_still_produces_a_loadable_manifest() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target/manifest-hostile");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut manifest = sample();
+        manifest.original_path = "/home/michel/a\nb|c\td.txt".into();
+        manifest.entries = vec![PayloadEntry {
+            rel: "a\nb|c\td.txt".into(),
+            kind: EntryKind::File,
+            size: 3,
+            sha256: Some("c".repeat(64)),
+        }];
+        let path = dir.join("MANIFEST.md");
+        manifest.write_to(&path).unwrap();
+
+        let loaded = Manifest::load(&path).unwrap();
+        assert_eq!(loaded.original_path, "/home/michel/a\nb|c\td.txt");
+        assert_eq!(loaded.entries.len(), 1, "the table row must still parse");
+        assert_eq!(loaded.entries[0].rel, "a\nb|c\td.txt");
+    }
+
+    #[test]
     fn shell_quoting_survives_hostile_file_names() {
         assert_eq!(shell_quote(Path::new("/a/b_c-1.txt")), "/a/b_c-1.txt");
         assert_eq!(shell_quote(Path::new("/a/b c.txt")), "'/a/b c.txt'");
@@ -412,5 +562,15 @@ mod tests {
             &PathBuf::from("/home/x/a b"),
         );
         assert_eq!(cmd, "mv '/vault/payload/a b' '/home/x/a b'");
+
+        // A control character forces ANSI-C quoting, so the fallback command
+        // stays on one line and stays correct.
+        let quoted = shell_quote(Path::new("/home/x/a\nb.txt"));
+        assert_eq!(quoted, r"$'/home/x/a\nb.txt'");
+        assert!(
+            !quoted.contains('\n'),
+            "the restore line must not span lines"
+        );
+        assert_eq!(shell_quote(Path::new("/home/x/a\tb")), r"$'/home/x/a\tb'");
     }
 }

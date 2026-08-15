@@ -340,3 +340,42 @@ fn git_check_ignore_is_recorded_as_evidence_not_as_permission() {
     // deleted, and it is still restorable.
     assert!(vault.payload_path("inbox", &item, ".env").exists());
 }
+
+#[test]
+fn a_file_whose_name_contains_a_newline_can_be_quarantined_and_restored() {
+    // Found by hand-testing v0.1.0: a raw newline in a file name split the
+    // manifest field and the payload table row, so the file quarantined
+    // cleanly and could then never be restored by the tool that took it.
+    let vault = TestVault::new("put-newline");
+    let hostile = "danger\nname|with\ttabs.txt";
+    let target = vault.write(hostile, "hostile but precious");
+
+    vault
+        .run([
+            "put",
+            hostile,
+            "--reason",
+            "a name designed to break records",
+        ])
+        .assert_ok();
+    let item = vault.only_item("inbox");
+    assert!(!target.exists());
+
+    // The manifest's canonical head and its table each stayed on one line.
+    let manifest = vault.manifest("inbox", &item);
+    let head_lines = manifest.lines().take(9).count();
+    assert_eq!(head_lines, 9, "the canonical head must still be 9 lines");
+    assert!(
+        manifest.contains(r"danger\nname\x7cwith\ttabs.txt"),
+        "{manifest}"
+    );
+    // And the ledger row did not become two rows.
+    assert_eq!(vault.index_rows().len(), 1);
+
+    // The round trip is what actually matters.
+    vault.run(["restore", &item]).assert_ok();
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "hostile but precious"
+    );
+}
