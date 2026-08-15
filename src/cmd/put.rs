@@ -51,12 +51,23 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let name = validation.file_name();
     let destination = item.payload_dir().join(&name);
 
-    let move_kind = movefs::move_path(
+    let move_kind = match movefs::move_path(
         &validation.target,
         &destination,
         &validation.entries,
         MoveOptions::from_env(),
-    )?;
+    ) {
+        Ok(kind) => kind,
+        Err(e) => {
+            // The item directory was claimed a moment ago and nothing ever
+            // landed in it. Both removals are `remove_dir`, which refuses a
+            // non-empty directory — so if anything did land there despite the
+            // error, it stays, and stays visible to `list`.
+            let _ = std::fs::remove_dir(item.payload_dir());
+            let _ = std::fs::remove_dir(&item.dir);
+            return Err(e);
+        }
+    };
 
     println!("{}", style.bold("quarantine — the move, alone"));
     detail(style, "item", &item.name);

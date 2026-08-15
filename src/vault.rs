@@ -235,7 +235,13 @@ impl Vault {
         };
         for entry in entries {
             let entry = entry.ctx(format!("reading an entry of {}", dir.display()))?;
-            if !entry.path().is_dir() {
+            // `symlink_metadata`, not `is_dir()`: a symlink placed in a state
+            // directory would otherwise be treated as an item, and `close
+            // --outcome deleted` would follow it out of the vault.
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if !meta.is_dir() {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -261,7 +267,9 @@ impl Vault {
             .unwrap_or_else(|| name.to_string());
         for state in State::ALL {
             let dir = self.state_dir(state).join(&name);
-            if dir.is_dir() {
+            // A symlink is not an item, for the same reason it is not a
+            // quarantine target: it is not the thing it points at.
+            if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
                 return Ok(Item { name, state, dir });
             }
         }
