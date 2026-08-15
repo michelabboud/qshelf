@@ -32,7 +32,8 @@ src/
 ├── error.rs       Error enum, Display, exit codes (2 refusal, 3 integrity)
 ├── vault.rs       root resolution, layout assertion, states, item naming
 ├── validate.rs    PHASE 1 — read-only inspection, and every refusal
-├── movefs.rs      PHASE 2 — rename(2), and the EXDEV copy-verify fallback
+├── fsident.rs     renameat2(RENAME_NOREPLACE) and inode identity (v0.2.1)
+├── movefs.rs      PHASE 2 — the no-replace move, and the EXDEV staging path
 ├── manifest.rs    MANIFEST.md, in QUARANTINE.md's own field order
 ├── index.rs       INDEX.md, under an advisory flock
 ├── hash.rs        SHA-256 and deterministic payload description
@@ -52,10 +53,10 @@ anything except two warnings that an operator must not miss.
 
 | verb | phase 1 (read-only) | phase 2 (the sole mutation) | phase 3 (record) |
 |---|---|---|---|
-| `put` | stat, hash, `git check-ignore`, every location law | `rename(2)`, or copy-verify-remove on `EXDEV` | manifest, ledger append |
-| `restore` | load manifest, re-hash payload, verify, check destination | `rename(2)` back | outcome, item → `closed/`, ledger status |
+| `put` | stat, hash, pin identity, `git check-ignore`, every location law | one no-replace rename, or stage-verify-publish-remove on `EXDEV` | manifest, ledger append |
+| `restore` | load manifest, resolve `--to` through put's resolver, apply every location law, re-hash and verify the payload | one no-replace rename back | outcome (naming the real destination), item → `closed/`, ledger status |
 | `hold` | state check | item dir → `held/` | outcome, ledger status |
-| `close --outcome deleted` | manifest readable, payload present, approval names Michel | `remove_dir_all(payload/)` | outcome + verbatim approval, item → `closed/`, ledger status |
+| `close --outcome deleted` | manifest readable, payload present AND verified against it, approval names Michel | `delete_payload(auth)` — the payload directory, nothing else | outcome + verbatim approval, item → `closed/`, ledger status |
 | `reindex` | walk the manifests | rebuild the derived index | — |
 | `list`, `status`, `laws` | everything | — | — |
 
@@ -160,7 +161,11 @@ means nothing between threads of one process.
 | Partial copy that cannot be removed | Original untouched; a warning names the partial copy for manual removal. |
 | Ledger row missing on a status update | Reported in the verb's output; the manifest already carries the outcome. |
 | Crash after an approved deletion but before the item reaches `closed/` | The manifest already records the outcome and the verbatim approval; the item sits in `inbox/` with an empty payload. `close <item>` finishes the move. Nothing is lost, because the payload was the thing being deliberately destroyed. |
-| Payload edited or corrupted in the vault | `restore` refuses with exit 3 rather than putting unverified bytes back. |
+| Payload edited or corrupted in the vault | `restore` refuses with exit 3 rather than putting unverified bytes back. **`close --outcome deleted` also refuses** — approval attaches to the bytes the manifest describes, so changed bytes are bytes nobody approved destroying. |
+| The source is swapped between validation and the move | Refused (`source-swapped`); nothing is moved or removed. |
+| A destination appears during an `EXDEV` copy | The staged copy is discarded and the original is untouched — publication uses the same no-replace rename. |
+| `config.toml` will not parse | A loud, line-numbered warning; the warning channel degrades to stderr and **every verb still works**. |
+| A warning backend hangs | Killed after `timeout_secs`; the operation is unaffected and the exit code unchanged. |
 | The derived index cannot be written | Reported on stderr; the operation succeeds and the exit code is unchanged. `status` then shows the index as stale. |
 | The derived index is corrupt or from a newer qshelf | Refused rather than touched; `reindex --drop` rebuilds it. No byte of payload is involved. |
 | The warning channel fails | A loud line saying THE QUARANTINE ITSELF SUCCEEDED. Exit code unchanged, vault unchanged. |
