@@ -14,6 +14,60 @@ still lives entirely in directories and manifests.
 This document describes the shape and, more importantly, the invariants. For
 the reasoning behind the shape, read the ADRs in [docs/adr/](docs/adr/).
 
+## Threat model — what qshelf defends against, and what it does not
+
+Written after two review rounds produced findings at very different distances
+from reality, and the triage line between them kept having to be re-derived.
+It is stated once, here, and every subsequent judgement cites it.
+
+**In model — qshelf is built to survive these:**
+
+- **Accidents.** A confused operator or agent pointing a verb at the wrong
+  path, a mistyped `QSHELF_ROOT`, a `..` in a programmatically composed
+  destination, a config typo.
+- **Hostile inputs.** File names containing newlines, tabs, pipes, leading
+  dashes or control characters; manifests and configs that do not parse;
+  paths that read like flags. These arrive routinely, because quarantining a
+  suspicious file is the tool's entire purpose.
+- **Concurrent lanes.** Several qshelf processes, cooperating but unaware of
+  each other, racing on the same vault or the same item. `ARCHITECTURE`'s
+  concurrency section treats this as the expected case, not the exotic one.
+- **Crashes and interruptions.** A lane killed between any two steps, a full
+  disk, a read-only mount, a power loss.
+
+**Out of model — a malicious process running as the same user.**
+
+Such a process does not need to trick qshelf: it can read, move and delete
+every byte qshelf can, directly, with no qshelf involved. A `0700` vault is a
+boundary against *other users*, not against its owner. Hardening qshelf against
+its own uid buys nothing an attacker cannot route around in one syscall, and
+the cost — fd-relative reimplementations of recursive operations, defensive
+re-checks in every loop — would be paid in the complexity of a tool that has to
+work correctly on the worst day of someone's week.
+
+**How the line is applied.** A finding is *accident-reachable* if an ordinary
+operator, an ordinary agent, or two cooperating lanes can produce it without
+anyone intending harm. Those are fixed. A finding that requires an actor
+deliberately racing qshelf to win a microsecond window is *adversary-only*:
+those are **documented at the site**, in the code, so the next reader knows the
+window is known rather than missed — and they are not chased.
+
+Three consequences worth stating plainly, because they are real and permanent:
+
+1. **POSIX has no "rename this inode" or "unlink this inode".** Every
+   destructive step is ultimately by pathname, so a TOCTOU window between the
+   final check and the act is irreducible. What the pinned handle in
+   `validate.rs` buys is that the check is *meaningful*: it prevents inode
+   recycling, so a swap is visible rather than masked by a reused number.
+   Where the parent directory is known, the step is taken `renameat`-relative
+   to a held parent descriptor, which closes the half of the window that comes
+   from re-walking the path.
+2. **The `--approved` gate is friction plus an audit record, not
+   authentication.** Any caller can write a string containing "Michel".
+3. **`flock` is advisory**, so a process that never takes the lock can still
+   write `INDEX.md`. The vault is local by law, which keeps us out of the NFS
+   cases where it is worse.
+
 ## The one-paragraph version
 
 A verb resolves its inputs, runs a **read-only validation phase** whose result
