@@ -1,9 +1,15 @@
 # Architecture
 
-`qshelf` is a small, single-process, stateless CLI. It has no daemon, no
-database, no network access, and no configuration file. Everything it knows is
-either on the command line, in the environment, or in the vault directory it is
-looking at.
+`qshelf` is a small, single-process, stateless CLI. It has no daemon and makes
+no network calls. Everything it knows is on the command line, in the
+environment, or in the vault directory it is looking at.
+
+Two things arrived in v0.2.0 that sound like exceptions and are not. There is a
+configuration file, but it configures exactly one thing — where warnings go —
+and its absence is the normal case. There is a SQLite database, but it is a
+derived index that no verb reads to make a decision and that `qshelf reindex`
+rebuilds from the markdown; delete it and nothing is lost. The tool's state
+still lives entirely in directories and manifests.
 
 This document describes the shape and, more importantly, the invariants. For
 the reasoning behind the shape, read the ADRs in [docs/adr/](docs/adr/).
@@ -113,8 +119,12 @@ the expected case rather than the exotic one.
   under the ledger lock, because it reads four directories in sequence and a
   concurrent state change mid-scan could otherwise hide a name from it.
 - **Nothing else is shared.** Two lanes operating on different items never
-  contend; two lanes operating on the *same* item is an operator error that
-  `rename` makes safe (the second `hold` finds nothing to move and says so).
+  contend. Two lanes on the *same* item is an operator error that `rename`
+  makes safe — and the loser is *told* what happened, naming the state the item
+  moved to when that can be established, rather than being handed a bare
+  ENOENT. Six racing processes are tested (`tests/debts.rs`); note that the
+  atomic-write temp file carries the process id, without which two lanes
+  writing one manifest would clobber each other's temp path.
 
 Both properties are tested with real processes rather than threads
 (`tests/concurrency.rs`), because `flock` is held per open file description and
