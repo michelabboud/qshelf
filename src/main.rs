@@ -185,8 +185,18 @@ fn main() -> ExitCode {
         clap::ColorChoice::Auto
     };
 
+    // The banner rides on `--help` too, not only on the bare front door: the
+    // help screen is where most people meet the tool, and a CLI that only
+    // announces itself when you give it no arguments is half-dressed.
+    //
+    // It has to be attached here rather than in the `#[command(...)]` attribute
+    // because whether to draw it in colour, and whether to draw block art at
+    // all, are runtime facts (TTY, NO_COLOR, --no-color, QSHELF_ASCII) and the
+    // attribute is a compile-time constant.
+    let help_style = Style::detect(no_color);
     let matches = <Cli as clap::CommandFactory>::command()
         .color(color)
+        .before_help(help::banner(&help_style, help::unicode_art()))
         .get_matches_from(argv);
     let cli = match <Cli as clap::FromArgMatches>::from_arg_matches(&matches) {
         Ok(cli) => cli,

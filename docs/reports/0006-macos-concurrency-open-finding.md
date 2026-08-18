@@ -1,0 +1,91 @@
+# 0006 — macOS: the concurrency suite refuses. Open finding.
+
+- **Date:** 2026-08-18 · **Status:** OPEN, at Michel's gate
+- **Found by:** the CI added in 0.2.3, on its first two pushes
+- **Affects:** macOS only. Linux is unaffected and fully green.
+
+## What is measured
+
+`.github/workflows/ci.yml` runs the suite on `ubuntu-latest` and
+`macos-latest`, debug and release. After the 0.3.0 fixes:
+
+| suite | ubuntu | macos |
+|---|---|---|
+| lib (unit) | 90/90 ✅ | **90/90 ✅** |
+| `tests/concurrency.rs` | ✅ | **2 failed** |
+| every other integration suite | ✅ | ✅ |
+
+The two failures, identically in debug and release:
+
+```
+concurrent_status_updates_do_not_lose_rows
+  tests/concurrency.rs:96 — assertion `left == right` failed:
+  expected success, got 2      left: 2   right: 0
+
+concurrent_puts_produce_distinct_items_and_intact_ledger_rows
+  tests/concurrency.rs:48 — lane 0 failed:      (empty stderr)
+```
+
+**Exit code 2 is a refusal**, not a crash — the child `qshelf` decided not to
+act and cited a law. So this is not a corruption or a panic: under concurrency
+on macOS, `put` declines. The vault is not at risk; the tool is being *more*
+conservative than expected, which is the correct direction to fail in.
+
+## What is NOT yet known
+
+Why. Two leads, neither confirmed — **stated as leads deliberately, because the
+finder has no macOS box and a conclusion reached by reading is weaker than one
+reached by probing**:
+
+1. **The harness has no `/dev/shm` on macOS.** `tests/common/mod.rs` puts its
+   base directory on `/dev/shm` — RAM-backed, and a genuinely different
+   filesystem from the repo, which is what makes the EXDEV test real — and
+   falls back to `target/` where it is absent. macOS has no `/dev/shm`, so
+   every macOS run takes the fallback, which no one has ever exercised under
+   concurrent lanes. If the fallback puts the vault and the workspace on the
+   *same* device where the test expects otherwise, or lands somewhere the
+   validation refuses, that alone would produce a refusal.
+2. **The no-replace method differs.** `renameat2(RENAME_NOREPLACE)` is
+   `#[cfg(target_os = "linux")]`; macOS takes the claim-and-verify fallback,
+   which is **not atomic** by design and documented as such. Concurrency is
+   precisely where a non-atomic no-replace would start refusing: two lanes
+   racing for the same destination, one of them correctly declining. If this is
+   the cause, the *code is behaving as documented* and the *test* encodes an
+   atomicity assumption only Linux satisfies — the same shape as the
+   `same_filesystem_moves_are_renames` defect fixed in 0.3.0.
+
+Lead 2 would mean the suite is asserting a Linux-only guarantee. Lead 1 would
+mean the harness is misplacing its files. They are distinguishable in one macOS
+run that prints the refusal's law and the chosen base directory — the refusal
+text is already emitted, and CI currently discards child stderr.
+
+## Why this is left open rather than guessed at
+
+The obvious move — restrict the macOS job to the lib suite so the dashboard
+goes green — would convert a real finding into a comfortable one. The README
+has claimed since v0.1.0 that "other Unixes compile and fall back to a
+documented, non-atomic no-replace path; they are untested". CI has now
+converted *untested* into **measured, and not working under concurrency**. That
+is worth more than a green tick.
+
+## The decision waiting for Michel
+
+1. **Chase it** — one CI round that surfaces the refusal's law and the resolved
+   base directory, which almost certainly names the cause outright. Cheap, and
+   it either fixes a test or reveals a genuine macOS behaviour gap.
+2. **Tier macOS explicitly** — run only the lib suite there, with the
+   limitation stated in the README and this report linked, and supersede
+   [ADR 0007](../adr/0007-windows-is-out-of-scope-and-ci-proves-it.md) to record
+   a three-tier platform policy (Linux supported · macOS partial · Windows out).
+3. **Drop macOS from CI** and revert the README to the honest "untested" — the
+   status quo ante, having learned something real.
+
+Recommended: **1**, then decide between 2 and 3 with the answer in hand. The
+run is nearly free and the ambiguity above is what makes 2 and 3 hard to choose
+between.
+
+## Meanwhile
+
+`main` is **red on macOS only**, deliberately and with a known cause, until this
+is decided. Linux — the supported platform — is green on every job, as is the
+Windows platform claim.

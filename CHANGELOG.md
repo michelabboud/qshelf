@@ -5,6 +5,41 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## [0.3.1] — 2026-08-18
+
+### Added
+
+- **The banner now rides on `--help`, not only on the bare front door.** Michel:
+  *"the colors are great, please add a banner"* — the help screen is where most
+  people actually meet a tool, and a CLI that only announces itself when given
+  no arguments is half-dressed. Attached to clap's command at runtime rather
+  than through the `#[command(...)]` attribute, because whether to draw it in
+  colour and whether to draw block art at all are runtime facts (TTY,
+  `NO_COLOR`, `--no-color`, `QSHELF_ASCII`) and the attribute is a compile-time
+  constant.
+- **`tests/dressing.rs`** — five integration tests against the *real binary*,
+  because the banner is attached in `main` and no unit test of the `help`
+  module can prove it reaches `--help` at all: the banner survives on `--help`,
+  `QSHELF_ASCII` drops the art but keeps the wordmark and version, a bare
+  invocation opens the front door with every verb findable and the attestation
+  requirement present, the front door reports the resolved root honouring
+  `QSHELF_ROOT`, and piped output is never coloured.
+
+### Documented
+
+- **[report 0006](docs/reports/0006-macos-concurrency-open-finding.md) — macOS
+  concurrency, OPEN at Michel's gate.** With 0.3.0's fixes the macOS lib suite
+  is green 90/90, but `tests/concurrency.rs` fails there with exit code **2 — a
+  refusal, not a crash**: under concurrency on macOS, `put` declines. Two
+  unconfirmed leads are written down as leads (no macOS box was available to
+  probe): the harness bases itself on `/dev/shm`, which macOS does not have, so
+  every macOS run takes an unexercised fallback; and `renameat2` being
+  Linux-only means macOS uses the deliberately non-atomic claim-and-verify
+  path, which is exactly where concurrent lanes would start refusing.
+  `main` is knowingly red on macOS only until Michel picks a direction —
+  deliberately not hidden behind a lib-only macOS job, because that would turn
+  a real finding into a comfortable green.
+
 ## [0.3.0] — 2026-08-18
 
 The kilt round — and the two bugs the new CI found on its first push.
@@ -661,6 +696,7 @@ has no `--force` escape, which is deliberate.
   `INDEX.md`. The vault is local by law, which keeps us clear of NFS `flock`
   unreliability.
 
+[0.3.1]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.1
 [0.3.0]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.0
 [0.2.3]: https://github.com/michelabboud/qshelf/releases/tag/v0.2.3
 [0.2.2]: https://github.com/michelabboud/qshelf/releases/tag/v0.2.2

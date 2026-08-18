@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "qshelf"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "clap",
  "libc",
