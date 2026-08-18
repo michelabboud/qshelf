@@ -5,6 +5,50 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## [0.2.3] — 2026-08-18
+
+The release-hygiene round: the tool had been misreporting its own version since
+0.2.2, and nothing was watching. CI now watches.
+
+### Fixed
+
+- **`qshelf --version` reported `0.2.1` while `VERSION` and the `v0.2.2` tag
+  both said `0.2.2`.** `Cargo.toml` was never bumped in the 0.2.2 commit, and
+  `cargo install` reads `Cargo.toml` — not `VERSION` — so *every* binary
+  installed since 0.2.2 has been lying about which build it is. For a tool
+  whose entire value is an audit trail, a binary that misnames itself
+  contaminates every manifest it writes (`by:` records the version). The three
+  sources are now gated against each other in CI, so this cannot recur
+  silently: a mismatch fails the build.
+- **The 0.2.2 changelog entry was appended to the bottom of the file**, below
+  the link-reference block, instead of at the top — and carried no `[0.2.2]:`
+  link reference. Keep a Changelog is newest-first; an entry nobody scrolls to
+  is an entry nobody reads. Relocated, and both link references restored.
+
+### Added
+
+- **`.github/workflows/ci.yml` — the first CI this repo has ever had.** fmt,
+  clippy (`-D warnings`), the full test suite in both debug and release, an
+  MSRV job pinned to the declared 1.89, `cargo audit`, and the version gate
+  above. Runs on **Linux** and **macOS**.
+- **A `windows-platform-claim` job.** qshelf does not build on Windows and
+  should not pretend to: its safety model *is* the Unix primitives —
+  `renameat2(RENAME_NOREPLACE)`, `O_NOFOLLOW`, `0700`/`0600` modes, and
+  `(dev, inode)` identity. A Windows build would ship a materially weaker
+  guarantee under the same name, which is the precise failure this tool exists
+  to prevent. Rather than leave that as prose, the job **measures** it: it
+  asserts the build fails on `windows-latest` *and* that the documentation
+  still declares Windows unsupported. The gate goes red the day either fact
+  changes — a port landing, or a doc drifting — which is exactly when a human
+  should be reading.
+
+## [0.2.2] — 2026-08-15
+
+### Added
+- `docs/guides/agent-skill.md` — the LLM-agent skill (mirror; canonical copy
+  lives at `~/.claude/skills/quarantine/SKILL.md`): decision tree, exact
+  commands, exit-code semantics, nine hard rules for agents.
+
 ## [0.2.1] — 2026-08-15 (round 4, the release round)
 
 Two final-gate instruments. Fable rebuilt the pre-fix binary out of tree and
@@ -567,13 +611,8 @@ has no `--force` escape, which is deliberate.
   `INDEX.md`. The vault is local by law, which keeps us clear of NFS `flock`
   unreliability.
 
+[0.2.3]: https://github.com/michelabboud/qshelf/releases/tag/v0.2.3
+[0.2.2]: https://github.com/michelabboud/qshelf/releases/tag/v0.2.2
 [0.2.1]: https://github.com/michelabboud/qshelf/releases/tag/v0.2.1
 [0.2.0]: https://github.com/michelabboud/qshelf/releases/tag/v0.2.0
 [0.1.0]: https://github.com/michelabboud/qshelf/releases/tag/v0.1.0
-
-## [0.2.2] — 2026-08-15
-
-### Added
-- `docs/guides/agent-skill.md` — the LLM-agent skill (mirror; canonical copy
-  lives at `~/.claude/skills/quarantine/SKILL.md`): decision tree, exact
-  commands, exit-code semantics, nine hard rules for agents.

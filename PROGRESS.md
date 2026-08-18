@@ -1,9 +1,25 @@
 # Progress
 
-**Current version:** 0.2.1 (2026-08-15) · **Status:** **released and tagged
-`v0.2.1`.** Four rounds, each gated by two independent instruments — one
-reading, one executing. The last round closed a blocker both found, and two
-claims that were in the documents but not in the bytes.
+**Current version:** 0.2.3 (2026-08-18) · **Status:** **released and tagged
+`v0.2.3`, and under CI for the first time.** Four rounds, each gated by two
+independent instruments — one reading, one executing. Round 4 closed a blocker
+both found, and two claims that were in the documents but not in the bytes.
+
+0.2.3 is the release-hygiene round. `Cargo.toml` had never been bumped for
+0.2.2, so every binary installed since then reported itself as `0.2.1` — in a
+tool whose output is an audit trail, that contaminated the `by:` line of every
+manifest it wrote. Nothing was watching, so the fix is not only the bump:
+`.github/workflows/ci.yml` now gates `VERSION`, `Cargo.toml` and the git tag
+against each other, and gates the changelog for a top-of-file entry with a link
+reference. The class of defect is closed, not the instance.
+
+CI runs fmt, clippy (`-D warnings`), the full suite in debug **and** release,
+an MSRV job that reads `rust-version` from the manifest rather than hardcoding
+it, `cargo audit`, and — per [ADR 0007](docs/adr/0007-windows-is-out-of-scope-and-ci-proves-it.md)
+— a Windows job that passes only while the build correctly *fails* there.
+macOS is now exercised on every push; the README has claimed since v0.1.0 that
+other Unixes fall back to a non-atomic no-replace path, and nothing had ever
+tested it.
 
 ## Where it stands
 

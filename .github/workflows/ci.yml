@@ -1,0 +1,328 @@
+# qshelf CI
+#
+# Design notes, because a safety tool's CI is part of its threat model:
+#
+# 1. **Only first-party actions.** `actions/checkout` and `actions/cache` and
+#    nothing else — no third-party toolchain or release actions, however
+#    popular. Every marketplace action is arbitrary code with a token in its
+#    environment, and this repo's whole premise is not trusting convenience.
+#    Rust is driven through `rustup`, which is preinstalled on every runner.
+# 2. **The version gate runs first and cheapest.** The 0.2.2 defect — an
+#    unbumped `Cargo.toml` shipping a binary that misnamed itself — was
+#    invisible for three days because nothing compared the three sources.
+# 3. **Windows is asserted, not assumed.** See the `windows-platform-claim`
+#    job at the bottom: the build is *required to fail* there, for the
+#    documented reason. A gate nobody has watched go red is not a gate.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A second push to the same ref cancels the first — except on tags, where a
+# release job may already be uploading artifacts.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # One-shot builders: the incremental cache is the largest thing a CI run
+  # writes and nothing ever reads it back.
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  # ---------------------------------------------------------------- version --
+  version:
+    name: version — VERSION == Cargo.toml == tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: The three sources must agree
+        run: |
+          set -euo pipefail
+
+          file_v="$(tr -d '[:space:]' < VERSION)"
+          cargo_v="$(cargo metadata --no-deps --format-version 1 \
+                     | jq -r '.packages[] | select(.name == "qshelf") | .version')"
+
+          echo "VERSION file : ${file_v}"
+          echo "Cargo.toml   : ${cargo_v}"
+
+          if [ "${file_v}" != "${cargo_v}" ]; then
+            echo "::error file=Cargo.toml::VERSION says ${file_v}, Cargo.toml says ${cargo_v}. cargo install reads Cargo.toml, so a drift here ships a binary that misreports itself into every manifest it writes."
+            exit 1
+          fi
+
+          # On a tag build the tag must agree too. `v` prefix is the convention.
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag_v="${GITHUB_REF_NAME#v}"
+            echo "git tag      : ${tag_v}"
+            if [ "${tag_v}" != "${file_v}" ]; then
+              echo "::error::tag ${GITHUB_REF_NAME} does not match VERSION ${file_v}"
+              exit 1
+            fi
+          fi
+
+          echo "All version sources agree on ${file_v}."
+
+      - name: The changelog must carry this version, newest-first
+        run: |
+          set -euo pipefail
+          v="$(tr -d '[:space:]' < VERSION)"
+
+          if ! grep -qF "## [${v}]" CHANGELOG.md; then
+            echo "::error file=CHANGELOG.md::no '## [${v}]' section — every release documents itself"
+            exit 1
+          fi
+
+          # Keep a Changelog is newest-first. The 0.2.2 entry was appended to
+          # the bottom of the file, below the link references, where nobody
+          # scrolls. Assert this version is the FIRST section in the file.
+          first="$(grep -m1 -oE '^## \[[0-9]+\.[0-9]+\.[0-9]+\]' CHANGELOG.md | tr -d '#[] ')"
+          if [ "${first}" != "${v}" ]; then
+            echo "::error file=CHANGELOG.md::topmost entry is [${first}], expected [${v}] — newest goes first"
+            exit 1
+          fi
+
+          if ! grep -qE "^\[${v}\]: https://" CHANGELOG.md; then
+            echo "::error file=CHANGELOG.md::missing the [${v}]: link reference"
+            exit 1
+          fi
+
+          echo "CHANGELOG documents ${v}, at the top, with a link reference."
+
+  # ------------------------------------------------------------------- lint --
+  lint:
+    name: lint — fmt + clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install stable with the lint components
+        run: |
+          rustup toolchain install stable --profile minimal \
+            --component rustfmt --component clippy --no-self-update
+          rustup default stable
+          rustc --version && cargo clippy --version
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: lint-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: lint-${{ runner.os }}-
+
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+
+      # Warnings are denied HERE and not in the test jobs: a new lint arriving
+      # with a stable rustc should fail the lint gate loudly, not quietly take
+      # the test gate down with it.
+      - name: cargo clippy -D warnings
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+  # ------------------------------------------------------------------- test --
+  test:
+    name: test — ${{ matrix.os }} / ${{ matrix.profile }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux is the supported platform. macOS is the "other Unixes compile
+        # and fall back to a non-atomic no-replace path" claim from the README
+        # — until now that fallback had never been exercised by anything.
+        os: [ubuntu-latest, macos-latest]
+        profile: [debug, release]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install stable
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: test-${{ runner.os }}-${{ matrix.profile }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: test-${{ runner.os }}-${{ matrix.profile }}-
+
+      # Release matters as its own job, not as a nicety: `overflow-checks` is
+      # deliberately ON in the release profile, and the deletion test hook is
+      # deliberately NOT cfg(debug_assertions) — integration tests spawn the
+      # built binary, so a debug-only run would silently lose that proof.
+      - name: cargo test (${{ matrix.profile }})
+        run: |
+          if [ "${{ matrix.profile }}" = "release" ]; then
+            cargo test --all-targets --release
+          else
+            cargo test --all-targets
+          fi
+        shell: bash
+
+      - name: The vault must never be the real one
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -e "$HOME/.quarantine" ]; then
+            echo "::error::the test run created $HOME/.quarantine — tests must stay inside QSHELF_ROOT"
+            exit 1
+          fi
+          echo "No real vault was touched."
+
+  # ------------------------------------------------------------------- msrv --
+  msrv:
+    name: msrv — builds on the declared 1.89
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install the declared minimum, read from Cargo.toml
+        run: |
+          set -euo pipefail
+          msrv="$(cargo metadata --no-deps --format-version 1 \
+                  | jq -r '.packages[] | select(.name == "qshelf") | .rust_version')"
+          echo "declared rust-version: ${msrv}"
+          rustup toolchain install "${msrv}" --profile minimal --no-self-update
+          echo "MSRV=${msrv}" >> "$GITHUB_ENV"
+
+      - name: cargo check on the MSRV
+        run: cargo "+${MSRV}" check --all-targets
+
+  # ------------------------------------------------------------------ audit --
+  audit:
+    name: audit — no known-CVE dependency
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-${{ runner.os }}-v1
+
+      - name: Install cargo-audit if the cache missed
+        run: |
+          command -v cargo-audit >/dev/null 2>&1 || cargo install cargo-audit --locked
+
+      - run: cargo audit --deny warnings
+
+  # ---------------------------------------------------- the Windows claim ----
+  windows-platform-claim:
+    name: windows — the unsupported claim, measured
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install stable
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+
+      # This job passes when the build FAILS. That is not a trick: qshelf's
+      # safety model is the Unix primitives themselves (renameat2 NOREPLACE,
+      # O_NOFOLLOW, 0700/0600, dev+inode identity), so a Windows build would
+      # ship a weaker guarantee under the same name. The gate exists so that
+      # the day someone ports it — or the day a dependency change makes it
+      # accidentally half-compile — a human is forced to read this file.
+      - name: The build must fail here, for the documented reason
+        shell: bash
+        run: |
+          set -uo pipefail
+          if cargo check --all-targets > windows-check.log 2>&1; then
+            echo "::error::qshelf COMPILED on Windows. That is not good news by default — the safety guarantees are Unix primitives. Either a real port landed (update README + this job) or the Unix-specific code was weakened. Read before shipping."
+            exit 1
+          fi
+
+          echo "--- build failed, as declared. Confirming the reason: ---"
+          tail -n 40 windows-check.log
+
+          if ! grep -qE "could not find .unix. in .os.|os::unix" windows-check.log; then
+            echo "::error::the Windows build failed, but NOT for the documented std::os::unix reason. That is an unexpected failure hiding behind an expected one — investigate."
+            exit 1
+          fi
+
+          echo "Confirmed unsupported for the documented reason."
+
+      - name: The documentation must still say so
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -qF "Windows is not supported" README.md || {
+            echo "::error file=README.md::the README no longer declares Windows unsupported, but the build still fails there. Docs and reality have drifted."
+            exit 1
+          }
+          echo "README still declares the claim this job measures."
+
+  # ---------------------------------------------------------------- release --
+  release:
+    name: release — ${{ matrix.os }} artifact
+    if: github.ref_type == 'tag'
+    needs: [version, lint, test, msrv, audit, windows-platform-claim]
+    permissions:
+      contents: write
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: x86_64-linux
+          - os: macos-latest
+            label: aarch64-macos
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install stable
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      - name: Build the release binary
+        run: cargo build --release --locked
+
+      - name: Package with a checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="$(tr -d '[:space:]' < VERSION)"
+          name="qshelf-${v}-${{ matrix.label }}"
+          mkdir -p "dist/${name}"
+          cp target/release/qshelf "dist/${name}/"
+          cp README.md LICENSE CHANGELOG.md "dist/${name}/"
+          tar -czf "dist/${name}.tar.gz" -C dist "${name}"
+          # A quarantine tool's own binary is exactly the kind of thing an
+          # operator should be able to verify before trusting it.
+          shasum -a 256 "dist/${name}.tar.gz" > "dist/${name}.tar.gz.sha256"
+          cat "dist/${name}.tar.gz.sha256"
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 \
+            || gh release create "${GITHUB_REF_NAME}" \
+                 --title "${GITHUB_REF_NAME}" --notes "See CHANGELOG.md."
+          gh release upload "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.sha256 --clobber

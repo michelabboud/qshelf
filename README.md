@@ -6,6 +6,8 @@ implementation of the fleet's quarantine procedure
 target, moves it into `~/.quarantine`, records where it came from and why, and
 prints the command that undoes the whole thing.
 
+[![CI](https://github.com/michelabboud/qshelf/actions/workflows/ci.yml/badge.svg)](https://github.com/michelabboud/qshelf/actions/workflows/ci.yml)
+
 Written by Michel Abboud. **Proprietary — All Rights Reserved** (see
 [LICENSE](LICENSE)).
 
@@ -74,7 +76,19 @@ Four dependencies, each vetted: `clap` and `sha2`
 ([report 0005](docs/reports/0005-libc-vetting.md)).
 
 **Supported platform: Linux.** Other Unixes compile and fall back to a
-documented, non-atomic no-replace path; they are untested.
+documented, non-atomic no-replace path; CI exercises macOS, but Linux is the
+platform the guarantees are written against.
+
+**Windows is not supported, and this is a design decision rather than a gap.**
+qshelf's safety is not a layer above the filesystem — it *is* the Unix
+primitives: `renameat2(RENAME_NOREPLACE)` for a move that cannot clobber,
+`O_NOFOLLOW` against symlink swaps, `0700`/`0600` modes for a private vault,
+and `(dev, inode)` for identity that survives a rename. Windows has analogues
+for some of these and no equivalent for others, so a Windows build would ship a
+materially weaker guarantee under the same name — which is the exact failure
+this tool exists to prevent. CI asserts the claim rather than merely printing
+it: the `windows-platform-claim` job fails if the build ever starts succeeding
+there, or if this paragraph disappears.
 
 ## The verbs
 

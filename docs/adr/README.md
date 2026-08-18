@@ -16,6 +16,7 @@ a new one, and the old record stays as history.
 | [0004](0004-derived-ledger.md) | SQLite joins as a derived record; markdown stays the truth | Accepted | 2026-08-15 |
 | [0005](0005-one-direction-warn.md) | The warning channel is outbound only, and inbound is unrepresentable | Accepted | 2026-08-15 |
 | [0006](0006-hand-rolled-config-that-degrades.md) | Keep the hand-rolled config parser, and make rejection harmless | Accepted | 2026-08-15 |
+| [0007](0007-windows-is-out-of-scope-and-ci-proves-it.md) | Windows is out of scope, and CI measures the claim | Accepted | 2026-08-18 |
 
 ## Format
 
