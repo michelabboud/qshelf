@@ -1,7 +1,10 @@
 # Progress
 
-**Current version:** 0.2.3 (2026-08-18) · **Status:** **released and tagged
-`v0.2.3`, and under CI for the first time.** Four rounds, each gated by two
+**Current version:** 0.3.0 (2026-08-18) · **Status:** **released and tagged
+`v0.3.0`, dressed, and under CI.** The CI added in 0.2.3 found two real test
+defects on its very first push — a scheduler-dependent race in the warning
+channel's test double, and a movefs assertion that hardcoded Linux — both fixed
+in 0.3.0, which also gives the tool its front door and coloured help. Four rounds, each gated by two
 independent instruments — one reading, one executing. Round 4 closed a blocker
 both found, and two claims that were in the documents but not in the bytes.
 

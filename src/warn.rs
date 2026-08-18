@@ -446,13 +446,26 @@ mod tests {
 
     #[test]
     fn a_backend_that_finishes_promptly_is_not_killed() {
+        // The double must CONSUME its stdin, not merely exit quickly.
+        //
+        // This test used `true`, which never reads stdin and exits at once —
+        // so the writer thread raced the child's exit and lost, taking EPIPE,
+        // which `send` correctly reports as a failed delivery. The result was
+        // a test whose outcome depended on the scheduler: green in a loaded
+        // parallel suite, red 25 times out of 25 when run alone, and red on
+        // GitHub's runners, where it was caught. The code was never wrong.
+        //
+        // `cat` finishes just as promptly and reads what it is given, which is
+        // what "a backend that finishes promptly" was always meant to mean.
+        // Its stdout is already `Stdio::null()`, so nothing is printed.
         let backend = TelefoxBackend::new(TelefoxConfig {
-            command: "true".into(),
+            command: "cat".into(),
             target: String::new(),
-            args: vec!["ignored".into()],
+            args: vec!["-".into()],
             timeout_secs: 30,
         });
-        assert!(backend.send(&event()).is_ok());
+        let r = backend.send(&event());
+        assert!(r.is_ok(), "prompt backend reported failure: {r:?}");
     }
 
     #[test]

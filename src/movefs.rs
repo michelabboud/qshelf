@@ -609,10 +609,21 @@ mod tests {
         let expected = hash::describe(&src).unwrap();
 
         let dest = dir.join("moved.txt");
-        assert_eq!(
-            move_path(auth(&src, &expected), &dest, MoveOptions::default()).unwrap(),
-            MoveKind::Rename(NoReplaceMethod::Kernel)
-        );
+        let kind = move_path(auth(&src, &expected), &dest, MoveOptions::default()).unwrap();
+
+        // WHICH no-replace method is a property of the kernel, not of the move.
+        // `renameat2(RENAME_NOREPLACE)` is Linux; every other Unix takes the
+        // documented claim-and-verify path. This assertion hardcoded `Kernel`,
+        // so it encoded "we only ever run on Linux" — true until CI added a
+        // macOS runner in 0.2.3, where it failed on the first push. The
+        // behaviour under test is that a same-filesystem move is a *rename*;
+        // the method is asserted per platform so a Linux box losing the kernel
+        // primitive is still caught.
+        #[cfg(target_os = "linux")]
+        assert_eq!(kind, MoveKind::Rename(NoReplaceMethod::Kernel));
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(kind, MoveKind::Rename(NoReplaceMethod::ClaimAndVerify));
+
         assert!(!src.exists());
         assert_eq!(fs::read(&dest).unwrap(), b"hello");
     }

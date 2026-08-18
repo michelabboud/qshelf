@@ -4,6 +4,7 @@
 //! turn an error into the right exit code. Every decision that matters lives in
 //! the library, where it can be tested without a process.
 
+use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -11,14 +12,33 @@ use std::process::ExitCode;
 use qshelf::cmd::{self, Ctx};
 use qshelf::config::Config;
 use qshelf::error::Error;
+use qshelf::help;
 use qshelf::style::Style;
 use qshelf::vault::{State, Vault};
 use qshelf::warn::Warner;
+
+/// clap's own palette, matched to the fleet house style so `--help` and the
+/// front door are visibly the same product: cyan headers, green literals,
+/// yellow placeholders, red errors.
+///
+/// clap disarms all of this by itself when stdout is not a terminal or
+/// `NO_COLOR` is set. `--no-color` needs separate handling because it is *our*
+/// flag and clap has already rendered `--help` by the time we could read it —
+/// see the `ColorChoice` the builder is given in `main`.
+const HELP_STYLES: Styles = Styles::styled()
+    .header(AnsiColor::Cyan.on_default().effects(Effects::BOLD))
+    .usage(AnsiColor::Cyan.on_default().effects(Effects::BOLD))
+    .literal(AnsiColor::Green.on_default())
+    .placeholder(AnsiColor::Yellow.on_default())
+    .valid(AnsiColor::Green.on_default())
+    .invalid(AnsiColor::Yellow.on_default().effects(Effects::BOLD))
+    .error(AnsiColor::Red.on_default().effects(Effects::BOLD));
 
 #[derive(Parser, Debug)]
 #[command(
     name = "qshelf",
     version,
+    styles = HELP_STYLES,
     about = "Quarantine files instead of deleting them — the mechanics of ~/.claude/QUARANTINE.md",
     long_about = "qshelf sets files aside in ~/.quarantine instead of deleting them.\n\n\
         Validation always runs first and alone; the move is always the sole mutating\n\
@@ -35,8 +55,10 @@ struct Cli {
     #[arg(long, global = true)]
     no_color: bool,
 
+    /// Optional so a bare `qshelf` opens the front door instead of clap's flag
+    /// dump. A first run should be told what to type, not handed a reference.
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -145,7 +167,31 @@ struct CloseArgs {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    // `--no-color` is our flag, but clap renders `--help` and its own errors
+    // during parsing — before any flag of ours has been read. Passing the
+    // choice into the builder is what makes `qshelf --no-color --help` actually
+    // plain; without this the flag would silently mean "plain, except for the
+    // one screen most likely to be piped into a file".
+    //
+    // Done through the builder rather than by setting NO_COLOR in the
+    // environment: `std::env::set_var` is unsafe in edition 2024 for good
+    // reason, and a CLI should not mutate its own process environment to talk
+    // to a library.
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let no_color = argv.iter().any(|a| a == "--no-color");
+    let color = if no_color {
+        clap::ColorChoice::Never
+    } else {
+        clap::ColorChoice::Auto
+    };
+
+    let matches = <Cli as clap::CommandFactory>::command()
+        .color(color)
+        .get_matches_from(argv);
+    let cli = match <Cli as clap::FromArgMatches>::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(e) => e.exit(),
+    };
     let style = Style::detect(cli.no_color);
 
     match run(cli, style) {
@@ -164,14 +210,27 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli, style: Style) -> Result<(), Error> {
+    // Bare `qshelf`: the front door. Like `laws` it must render on a machine
+    // where the vault cannot be created — a first run that fails to even
+    // *describe* the tool because `$HOME` is odd would be a poor introduction —
+    // so the root is resolved, never opened, and an unresolvable one is
+    // reported in place rather than raised.
+    let Some(command) = cli.command else {
+        let vault = Vault::resolve_root()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|e| format!("unresolved — {e}"));
+        print!("{}", help::front_door(&style, help::unicode_art(), &vault));
+        return Ok(());
+    };
+
     // `Laws` needs no vault: it must work on a machine where the vault cannot
     // be created, because it is the verb that explains why.
-    if let Command::Laws = cli.command {
+    if let Command::Laws = command {
         print_laws(&style);
         return Ok(());
     }
 
-    let by = match &cli.command {
+    let by = match &command {
         Command::Put(args) => args.by.clone(),
         _ => None,
     };
@@ -191,7 +250,7 @@ fn run(cli: Cli, style: Style) -> Result<(), Error> {
     };
     ctx.report_vault_warnings();
 
-    match cli.command {
+    match command {
         Command::Put(args) => cmd::put::run(
             &ctx,
             cmd::put::Args {

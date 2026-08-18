@@ -90,6 +90,18 @@ this tool exists to prevent. CI asserts the claim rather than merely printing
 it: the `windows-platform-claim` job fails if the build ever starts succeeding
 there, or if this paragraph disappears.
 
+## The front door
+
+Bare `qshelf` opens a curated page rather than a flag dump: the wordmark, the
+verbs grouped by intent, the resolved vault path, and `close --outcome deleted`
+set apart with its attestation requirement stated up front instead of buried in
+`--help`. `qshelf --help` is still the exhaustive reference, and
+`qshelf help <verb>` the per-verb one.
+
+Colour follows the same contract as every other surface here — on for a real
+terminal, off for `--no-color`, `NO_COLOR=1`, or a pipe, and never
+load-bearing. `QSHELF_ASCII=1` swaps the block art for a plain wordmark.
+
 ## The verbs
 
 | verb | what it does |

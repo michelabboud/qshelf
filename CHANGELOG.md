@@ -5,6 +5,56 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## [0.3.0] — 2026-08-18
+
+The kilt round — and the two bugs the new CI found on its first push.
+
+### Added
+
+- **A front door.** Bare `qshelf` now opens a curated page instead of clap's
+  flag dump: a gold block-art wordmark, the version, and the verbs grouped by
+  what you actually came to do — with `close --outcome deleted` set apart under
+  **THE ONE THAT DESTROYS**, carrying its attestation requirement on the front
+  page rather than buried in `--help`. The resolved vault path is printed, so
+  the first question a new operator asks is answered before they ask it.
+  Full reference is still `qshelf --help`.
+- **Coloured help.** clap now renders with the fleet palette — cyan headers,
+  green literals, yellow placeholders, red errors — so `--help` and the front
+  door read as one product rather than two.
+- **`QSHELF_ASCII`** degrades the block art to a plain wordmark, matching the
+  contract `nearly-headless-bro` and `mai-rusty-vault` already use.
+- `Style::gold`, `Style::force_color`, and `Vault::resolve_root` made public —
+  the last so the front door can say where the vault *would* be on a machine
+  where it cannot be created, exactly as `laws` already works.
+
+### Fixed — both found by the CI added in 0.2.3, on its first run
+
+- **`warn::tests::a_backend_that_finishes_promptly_is_not_killed` was a race,
+  green by luck.** The double was `true`, which never reads stdin and exits
+  immediately, so the writer thread raced the child's exit and took `EPIPE` —
+  which `send` correctly reports as a failed delivery. Outcome depended
+  entirely on the scheduler: green inside a loaded parallel suite, red 25 times
+  out of 25 run alone, red on GitHub's ubuntu release job. The double is now
+  `cat`, which finishes just as promptly and actually consumes its input —
+  which is what the test's name always claimed. Measured 20/20 green after.
+  **The production code was never wrong**; it did exactly what its comment says.
+- **`movefs::tests::same_filesystem_moves_are_renames` hardcoded Linux.** It
+  asserted `NoReplaceMethod::Kernel`, but `renameat2(RENAME_NOREPLACE)` is
+  `#[cfg(target_os = "linux")]` and every other Unix takes the documented
+  claim-and-verify path. The assertion encoded "we only ever run on Linux" and
+  failed the moment 0.2.3's CI added a macOS runner. Now asserted per platform,
+  so a Linux box that *loses* the kernel primitive is still caught.
+
+### Fixed — in the dressing itself
+
+- **The front door's second column was padded before it was painted.**
+  `format!("{:<38}", style.green(cmd))` counts ANSI escapes as characters, so
+  every coloured row landed nine columns short while every plain row — the only
+  kind a piped test sees — looked perfect. Padding is now computed from the
+  visible width. A regression test asserts that stripping the escapes from the
+  coloured render yields the plain render *exactly*: colour may not move a
+  single character. Proven red against the old code before the fix landed.
+
 ## [0.2.3] — 2026-08-18
 
 The release-hygiene round: the tool had been misreporting its own version since
@@ -611,6 +661,7 @@ has no `--force` escape, which is deliberate.
   `INDEX.md`. The vault is local by law, which keeps us clear of NFS `flock`
   unreliability.
 
+[0.3.0]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.0
 [0.2.3]: https://github.com/michelabboud/qshelf/releases/tag/v0.2.3
 [0.2.2]: https://github.com/michelabboud/qshelf/releases/tag/v0.2.2
 [0.2.1]: https://github.com/michelabboud/qshelf/releases/tag/v0.2.1

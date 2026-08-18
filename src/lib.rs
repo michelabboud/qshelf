@@ -16,6 +16,7 @@
 //! | [`manifest`] | `MANIFEST.md`, in `QUARANTINE.md`'s own format |
 //! | [`index`] | `INDEX.md`, under an advisory lock |
 //! | [`hash`] | SHA-256 and deterministic payload description |
+//! | [`help`] | the banner and the front door a bare `qshelf` opens with |
 //! | [`config`] | `~/.quarantine/config.toml`, a strict TOML subset |
 //! | [`warn`] | the outbound-only warning channel |
 //! | [`ledger`] | the derived SQLite index, rebuildable from the manifests |
@@ -32,6 +33,7 @@ pub mod config;
 pub mod error;
 pub mod fsident;
 pub mod hash;
+pub mod help;
 pub mod index;
 pub mod laws;
 pub mod ledger;

@@ -131,7 +131,13 @@ impl Vault {
         Ok(vault)
     }
 
-    fn resolve_root() -> Result<PathBuf> {
+    /// Where the vault *would* be, resolved from `QSHELF_ROOT` or `$HOME`.
+    ///
+    /// Pure resolution: this creates nothing and touches no filesystem state
+    /// beyond the checks it needs. `open()` is what builds the layout. Public
+    /// so surfaces that must render on a machine where the vault cannot be
+    /// created — the front door, like `laws` — can still say where it looked.
+    pub fn resolve_root() -> Result<PathBuf> {
         if let Some(raw) = std::env::var_os(ROOT_ENV) {
             let path = PathBuf::from(&raw);
             if path.as_os_str().is_empty() {

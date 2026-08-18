@@ -22,6 +22,10 @@ mod sgr {
     pub const GREEN: &str = "\x1b[32m";
     pub const YELLOW: &str = "\x1b[33m";
     pub const CYAN: &str = "\x1b[36m";
+    /// The fleet's banner gold — bold bright-yellow. Same code as
+    /// `nearly-headless-bro`'s `HelpColors::gold` and `mai-rusty-vault`'s
+    /// wizard, so the CLIs read as one family rather than six strangers.
+    pub const GOLD: &str = "\x1b[1;93m";
 }
 
 impl Style {
@@ -37,6 +41,13 @@ impl Style {
     /// Force a setting, for tests and for callers that already know.
     pub fn plain() -> Self {
         Style { color: false }
+    }
+
+    /// Colour on regardless of terminal or environment. For tests that need to
+    /// assert the escape sequences themselves; `detect` is what production
+    /// uses.
+    pub fn force_color() -> Self {
+        Style { color: true }
     }
 
     pub fn enabled(&self) -> bool {
@@ -68,6 +79,9 @@ impl Style {
     }
     pub fn cyan(&self, text: &str) -> String {
         self.paint(sgr::CYAN, text)
+    }
+    pub fn gold(&self, text: &str) -> String {
+        self.paint(sgr::GOLD, text)
     }
 
     /// The `status` banner. Width is fixed so the frame lines up regardless of
