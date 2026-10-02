@@ -1,7 +1,10 @@
 # Progress
 
-**Current version:** 0.3.0 (2026-08-18) · **Status:** **released and tagged
-`v0.3.0`, dressed, and under CI.** The CI added in 0.2.3 found two real test
+**Held, 2026-10-03:** the macOS version is paused. Michel: "pause the macos version for now." The concurrency finding in [report 0006](docs/reports/0006-macos-concurrency-open-finding.md) stays open, the macOS CI job stays red on purpose, and that work resumes only when he says so. It does not gate Linux work.
+
+**Current version:** 0.3.1 (2026-08-18) · **Status:** **released and tagged
+`v0.3.1`.** 0.3.1 put the banner on `--help` and wrote the macOS finding down.
+0.3.0 is the release under it: dressed, and under CI. The CI added in 0.2.3 found two real test
 defects on its very first push — a scheduler-dependent race in the warning
 channel's test double, and a movefs assertion that hardcoded Linux — both fixed
 in 0.3.0, which also gives the tool its front door and coloured help. Four rounds, each gated by two
@@ -112,7 +115,9 @@ were accepted as designed and documented rather than changed.
 
 ## Next, in rough priority order
 
-None of this is committed work — it is the list of things that would earn a
+The macOS version is paused (report 0006). It is not on this list.
+
+None of the items below is committed work — it is the list of things that would earn a
 next version, for Michel to pick from.
 
 1. **Fill in the telefox `args` template** once telefox grows a CLI. No qshelf

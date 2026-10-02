@@ -1,8 +1,19 @@
-# 0006 — macOS: the concurrency suite refuses. Open finding.
+# 0006 — macOS: the concurrency suite refuses. Paused.
 
-- **Date:** 2026-08-18 · **Status:** OPEN, at Michel's gate
+- **Date:** 2026-08-18 · **Status:** PAUSED 2026-10-03, at Michel's word. Resume only when he says so.
 - **Found by:** the CI added in 0.2.3, on its first two pushes
 - **Affects:** macOS only. Linux is unaffected and fully green.
+
+## Paused
+
+On 2026-10-03 Michel said: "pause the macos version for now."
+
+The finding stays as measured below. Nothing in it is withdrawn, fixed, or hidden.
+
+- No chase of the two leads, no change to what the macOS job runs, no removal of macOS from CI.
+- The three options further down stay the menu for the day this resumes.
+- `main` stays knowingly red on macOS only. Restricting that job to the lib suite was the move this report refused, and a pause is not that move.
+- Linux work is not gated on this finding.
 
 ## What is measured
 
@@ -68,7 +79,7 @@ documented, non-atomic no-replace path; they are untested". CI has now
 converted *untested* into **measured, and not working under concurrency**. That
 is worth more than a green tick.
 
-## The decision waiting for Michel
+## The decision, when this resumes
 
 1. **Chase it** — one CI round that surfaces the refusal's law and the resolved
    base directory, which almost certainly names the cause outright. Cheap, and
@@ -86,6 +97,6 @@ between.
 
 ## Meanwhile
 
-`main` is **red on macOS only**, deliberately and with a known cause, until this
-is decided. Linux — the supported platform — is green on every job, as is the
-Windows platform claim.
+`main` is **red on macOS only**, deliberately and with a known cause. That stays
+true while the pause is in force. Linux — the supported platform — is green on
+every job, as is the Windows platform claim.

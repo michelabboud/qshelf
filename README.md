@@ -77,7 +77,9 @@ Four dependencies, each vetted: `clap` and `sha2`
 
 **Supported platform: Linux.** Other Unixes compile and fall back to a
 documented, non-atomic no-replace path; CI exercises macOS, but Linux is the
-platform the guarantees are written against.
+platform the guarantees are written against. macOS support work is paused as of
+2026-10-03 ([report 0006](docs/reports/0006-macos-concurrency-open-finding.md)):
+the concurrency suite there is knowingly red, and that job is left red on purpose.
 
 **Windows is not supported, and this is a design decision rather than a gap.**
 qshelf's safety is not a layer above the filesystem — it *is* the Unix
