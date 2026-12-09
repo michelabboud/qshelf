@@ -1,6 +1,6 @@
 # Progress
 
-**Held, 2026-10-03:** the macOS version is paused. Michel: "pause the macos version for now." The concurrency finding in [report 0006](docs/reports/0006-macos-concurrency-open-finding.md) stays open, the macOS CI job stays red on purpose, and that work resumes only when he says so. It does not gate Linux work.
+**Resumed, 2026-12-09:** the macOS pause (2026-10-03, Michel: "pause the macos version for now") was lifted at Michel's word in the 2026-12-09 backlog approval ("all approved please go ahead"). [Report 0006](docs/reports/0006-macos-concurrency-open-finding.md) is resolved: lead 1 confirmed in CI logs and fixed in the harness, lead 2 refuted by the lanes passing, and the follow-on platform assumptions (temp_dir-as-/tmp, non-UTF-8 creation, /var canonicalization, the `mode_t` compile) fixed as measured. The macOS CI jobs are green, debug and release.
 
 **Current version:** 0.3.8 (2026-12-09) · **Status:** **checkpointed
 `checkpoint/0.3.8`, not released.** 0.3.8 fixes the macOS compile of the

@@ -1,8 +1,37 @@
-# 0006 — macOS: the concurrency suite refuses. Paused.
+# 0006 — macOS: the concurrency suite refuses. Resolved.
 
-- **Date:** 2026-08-18 · **Status:** PAUSED 2026-10-03, at Michel's word. Resume only when he says so.
+- **Date:** 2026-08-18 · **Status:** RESOLVED 2026-12-09. Paused 2026-10-03 at
+  Michel's word; resumed 2026-12-09 at Michel's word ("all approved please
+  go ahead"). Lead 1 confirmed and fixed; lead 2 refuted by the lanes
+  passing on macOS CI. The macOS jobs are green, debug and release.
 - **Found by:** the CI added in 0.2.3, on its first two pushes
 - **Affects:** macOS only. Linux is unaffected and fully green.
+
+## Resolved (2026-12-09)
+
+**Lead 1 was the cause, exactly as suspected.** With lane stderr piped (the
+diagnostic this report prescribed), the macOS log named
+`vault-root-in-repo`: no `/dev/shm`, harness fallback `target/it/…` inside
+the checkout, tool correctly refusing its own test vaults. Fix:
+`ram_base()` falls back to the OS temp directory where it escapes both the
+`/tmp` law and the repo (macOS `$TMPDIR` qualifies; Linux `/tmp` does not,
+and is rejected there).
+
+**Lead 2 did not materialise.** Both concurrency tests pass on macOS once
+the vaults exist — the claim-and-verify fallback holds under the racing
+lanes, whose destinations never collide (atomic `mkdir` allocates distinct
+item directories). The `MUST be refused` rows in "What would settle it"
+below were therefore never reached; the lanes themselves are the refutation.
+
+Follow-on platform assumptions surfaced one per CI round and were fixed as
+measured: `temp_dir()` is not `/tmp` on macOS (four tmp-law tests now use
+literal `/tmp`); macOS filesystems cannot create invalid-UTF-8 names
+(three creation tests gated to Linux, debts precedent); the restore
+landing-path assertion compared unresolved `/var/...` against the resolved
+`/private/var/...` print (now canonical-to-canonical); the real-device
+EXDEV test panics by design on single-filesystem machines (gated to Linux,
+forced variant covers macOS); and the Q4 `openat` mode passed as `mode_t`
+(`u16` on macOS, E0617 — now a `u32`).
 
 ## Paused
 
