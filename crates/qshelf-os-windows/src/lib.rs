@@ -471,7 +471,12 @@ pub fn remove_at(parent: &DirHandle, name: &OsStr) -> io::Result<()> {
 /// kernel-level either way, and several servicing tools expect it.
 fn set_owner_only_dacl(path: &Path) -> io::Result<()> {
     let w = wide(path);
-    let sddl = wide_text("D:P(A;;FA;;;OW)(A;;FA;;;SY)");
+    // OI+CI: the grant inherits to children, as a 0700 directory's
+    // contents are owner-only in effect. Without inheritance a child
+    // (a claim placeholder, a payload file) would carry an empty DACL
+    // and even its owner would be denied — measured as ERROR_ACCESS_DENIED
+    // in the racing-lanes test on windows-latest.
+    let sddl = wide_text("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)");
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
     // SAFETY: `sddl` is NUL-terminated and outlives the call; `sd` is
     // freed with LocalFree below on every path.
