@@ -27,7 +27,7 @@ use std::os::unix::fs::PermissionsExt;
 #[test]
 fn r1_a_tmp_root_that_does_not_exist_yet_is_still_refused_by_the_tmp_law() {
     let vault = TestVault::new("r1-tmp-absent");
-    let tmp = std::env::temp_dir();
+    let tmp = std::path::PathBuf::from("/tmp");
 
     // A symlink into /tmp, and a `..` route, each with an ABSENT leaf.
     let link = vault.work.join("tmplink");

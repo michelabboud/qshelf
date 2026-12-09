@@ -98,7 +98,7 @@ fn restore_to_obeys_the_location_laws_for_canonical_paths_control_only() {
     vault.run(["put", "a.txt", "--reason", "x"]).assert_ok();
     let item = vault.only_item("inbox");
 
-    let into_tmp = std::env::temp_dir().join("qshelf-should-never-land-here");
+    let into_tmp = std::path::PathBuf::from("/tmp").join("qshelf-should-never-land-here");
     vault
         .run(["restore", &item, "--to", into_tmp.to_str().unwrap()])
         .assert_refused("not-in-tmp");

@@ -19,7 +19,12 @@ use std::os::unix::fs::PermissionsExt;
 #[test]
 fn q1_a_tmp_rooted_vault_is_refused_not_warned() {
     let vault = TestVault::new("q1-tmp");
-    let tmp_vault = std::env::temp_dir().join(format!("qshelf-q1-{}", std::process::id()));
+    // Literal /tmp, not temp_dir(): on macOS TMPDIR is /var/folders/...,
+    // which the /tmp law deliberately does not cover, so a temp_dir() root
+    // is legitimately allowed there and this test would go green-for-nothing
+    // (measured on the macOS CI runner while resuming report 0006).
+    let tmp_vault =
+        std::path::PathBuf::from("/tmp").join(format!("qshelf-q1-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp_vault);
 
     let out = vault
@@ -387,7 +392,7 @@ fn q5_tmp_cannot_be_evaded_by_dot_dot() {
     vault.run(["put", "a.txt", "--reason", "x"]).assert_ok();
     let item = vault.only_item("inbox");
 
-    let tmp = std::env::temp_dir();
+    let tmp = std::path::PathBuf::from("/tmp");
     for destination in [
         tmp.join("qshelf-q5.txt"),
         tmp.join("sub/../qshelf-q5.txt"),

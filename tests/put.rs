@@ -163,7 +163,8 @@ fn a_missing_target_is_refused_before_anything_is_created() {
 #[test]
 fn tmp_is_refused_because_reboots_eat_it() {
     let vault = TestVault::new("put-tmp");
-    let probe = std::env::temp_dir().join(format!("qshelf-probe-{}", std::process::id()));
+    let probe =
+        std::path::PathBuf::from("/tmp").join(format!("qshelf-probe-{}", std::process::id()));
     std::fs::write(&probe, "x").unwrap();
 
     vault
