@@ -5,6 +5,32 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## [0.4.0] — 2026-12-09
+
+### Added
+
+- **`status --disk`** — per-item size breakdown (top 20 largest, human and
+  JSON), collected in the walk status already pays for.
+- **`review --state held`** — walk the held backlog (restore/leave only;
+  holding again would be theatre). Unreadable items anywhere now offer
+  leave/quit with a prompt that says exactly that.
+- **`qshelf completions <SHELL>`** — bash/zsh/fish/powershell/elvish
+  scripts generated from the CLI definition (new dependency
+  `clap_complete`, vetted in [report 0007](docs/reports/0007-clap-complete-vetting.md);
+  five dependencies total now).
+- **`qshelf db`** — consistent database copies into `db/`: SQLite through
+  the Online Backup API read-only, PostgreSQL through `pg_dump` (custom
+  format). Verified in staging before publish (integrity + row counts;
+  `pg_restore --list`), recorded in `INDEX.md` with its reason. The source
+  is never moved or written.
+
+### Internal
+
+- Agent-skill cheat sheet synced with the new verbs (laws count corrected
+  to 23 as measured). Release artifacts now include an x86_64 macOS build
+  cross-compiled on the arm64 runner. Telefox template re-checked: still
+  blocked upstream (no warn-sender CLI exists yet).
+
 ## [0.3.8] — 2026-12-09
 
 ### Fixed
@@ -820,6 +846,7 @@ has no `--force` escape, which is deliberate.
   `INDEX.md`. The vault is local by law, which keeps us clear of NFS `flock`
   unreliability.
 
+[0.4.0]: https://github.com/michelabboud/qshelf/releases/tag/v0.4.0
 [0.3.8]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.8
 [0.3.7]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.7
 [0.3.6]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.6

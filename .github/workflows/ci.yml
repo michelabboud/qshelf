@@ -288,8 +288,15 @@ jobs:
         include:
           - os: ubuntu-latest
             label: x86_64-linux
+            rust_target: ""
           - os: macos-latest
             label: aarch64-macos
+            rust_target: ""
+          # Intel macOS is cross-compiled on the arm64 runner (no Intel
+          # runners remain); pure-Rust, so rustc --target is the whole job.
+          - os: macos-latest
+            label: x86_64-macos
+            rust_target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v5
 
@@ -297,9 +304,12 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
+          if [ -n "${{ matrix.rust_target }}" ]; then
+            rustup target add "${{ matrix.rust_target }}"
+          fi
 
       - name: Build the release binary
-        run: cargo build --release --locked
+        run: cargo build --release --locked ${{ matrix.rust_target && format('--target {0}', matrix.rust_target) || '' }}
 
       - name: Package with a checksum
         shell: bash
@@ -308,7 +318,11 @@ jobs:
           v="$(tr -d '[:space:]' < VERSION)"
           name="qshelf-${v}-${{ matrix.label }}"
           mkdir -p "dist/${name}"
-          cp target/release/qshelf "dist/${name}/"
+          bin="target/release/qshelf"
+          if [ -n "${{ matrix.rust_target }}" ]; then
+            bin="target/${{ matrix.rust_target }}/release/qshelf"
+          fi
+          cp "$bin" "dist/${name}/"
           cp README.md LICENSE CHANGELOG.md "dist/${name}/"
           tar -czf "dist/${name}.tar.gz" -C dist "${name}"
           # A quarantine tool's own binary is exactly the kind of thing an

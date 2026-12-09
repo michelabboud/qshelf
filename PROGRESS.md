@@ -2,8 +2,11 @@
 
 **Resumed, 2026-12-09:** the macOS pause (2026-10-03, Michel: "pause the macos version for now") was lifted at Michel's word in the 2026-12-09 backlog approval ("all approved please go ahead"). [Report 0006](docs/reports/0006-macos-concurrency-open-finding.md) is resolved: lead 1 confirmed in CI logs and fixed in the harness, lead 2 refuted by the lanes passing, and the follow-on platform assumptions (temp_dir-as-/tmp, non-UTF-8 creation, /var canonicalization, the `mode_t` compile) fixed as measured. The macOS CI jobs are green, debug and release.
 
-**Current version:** 0.3.8 (2026-12-09) · **Status:** **released and tagged
-`v0.3.8`** (Linux + macOS arm64 artifacts on the GitHub release).
+**Current version:** 0.4.0 (2026-12-09) · **Status:** **checkpointed
+`checkpoint/0.4.0`, not released.** 0.4.0 adds `status --disk`,
+`review --state held`, `qshelf completions` (clap_complete, report 0007),
+and `qshelf db` (verified SQLite/PostgreSQL copies into `db/`). Last
+release: 0.3.8, tagged `v0.3.8` (Linux + macOS arm64 artifacts).
 0.3.8 fixes the macOS compile of the
 Q4 fallback. 0.3.7 fixes status's endless-STALE
 wording for unreadable manifests. 0.3.6 is the Q4 dirfd upgrade (ADR
@@ -147,9 +150,8 @@ next version, for Michel to pick from.
    including the mai PostgreSQL nod; dump-only, never writes): `qshelf db`
    for SQLite online-backup and `pg_dump` copies into `db/`, verified in
    staging before publish, source untouched.
-6. **Vault size accounting and reporting** — `status --disk` with per-item
-   breakdown, for the close-out line a large quarantine is supposed to
-   generate.
+6. ~~**Vault size accounting and reporting**~~ — **done in 0.4.0**
+   (`status --disk`, top-20 breakdown).
 7. ~~**`--json`** on `list` and `status`~~ — **done in 0.3.3.**
 8. ~~**A `restore --dry-run`**~~ — **done in 0.3.3.**
 9. ~~**The Q4 dirfd upgrade**~~ — **done in 0.3.6** (ADR 0008): destructive
