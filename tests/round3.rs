@@ -602,6 +602,10 @@ fn r9_the_fallback_mv_line_names_the_real_file_for_c1_bytes() {
 /// R9 / L5: a tree containing a non-UTF-8 inner name is refused, exactly as a
 /// non-UTF-8 top-level name is. Recording it lossily makes two distinct
 /// entries indistinguishable in the document a human reads in the worst hour.
+///
+/// Linux-only: macOS filesystems reject invalid-UTF-8 names at creation
+/// (EILSEQ), so the refusal is unreachable there — see tests/debts.rs.
+#[cfg(target_os = "linux")]
 #[test]
 fn r9_a_tree_with_a_non_utf8_inner_name_is_refused() {
     use std::ffi::OsStr;

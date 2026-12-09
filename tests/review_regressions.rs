@@ -156,6 +156,10 @@ fn a_root_that_is_not_a_vault_is_refused_before_anything_is_chmodded() {
 
 /// Finding #11: a non-UTF-8 name was recorded lossily, so the payload would
 /// have been restored to a different path from the one it came from.
+///
+/// Linux-only: macOS filesystems reject invalid-UTF-8 names at creation
+/// (EILSEQ), so the refusal is unreachable there — see tests/debts.rs.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_non_utf8_name_is_refused_rather_than_silently_renamed() {
     use std::ffi::OsStr;
