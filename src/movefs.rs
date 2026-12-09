@@ -885,8 +885,13 @@ mod tests {
     fn copy_tree_survives_a_deep_tree_on_a_small_stack() {
         let dir = scratch("deep-copy");
         let src = dir.join("tree");
+        // Depth fits macOS PATH_MAX (1024) there; see the disk_size test.
+        #[cfg(target_os = "linux")]
+        const DEPTH: usize = 1200;
+        #[cfg(not(target_os = "linux"))]
+        const DEPTH: usize = 400;
         let mut current = src.clone();
-        for _ in 0..1200 {
+        for _ in 0..DEPTH {
             current = current.join("d");
         }
         fs::create_dir_all(&current).unwrap();
@@ -900,7 +905,7 @@ mod tests {
             .unwrap();
         handle.join().unwrap().unwrap();
         let mut copied = dest;
-        for _ in 0..1200 {
+        for _ in 0..DEPTH {
             copied = copied.join("d");
         }
         assert_eq!(fs::read(copied.join("leaf.txt")).unwrap(), b"deep bytes");

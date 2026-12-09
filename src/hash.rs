@@ -394,8 +394,14 @@ mod tests {
         let dir = scratch("deep-disk");
         let deep = dir.join("top");
         fs::write(dir.join("top.txt"), b"abc").unwrap();
+        // Depth fits macOS PATH_MAX (1024) there; Linux gets the deeper tree
+        // that overflows the recursive form on this stack size.
+        #[cfg(target_os = "linux")]
+        const DEPTH: usize = 1200;
+        #[cfg(not(target_os = "linux"))]
+        const DEPTH: usize = 400;
         let mut current = deep.clone();
-        for _ in 0..1200 {
+        for _ in 0..DEPTH {
             current = current.join("d");
         }
         fs::create_dir_all(&current).unwrap();
