@@ -2,8 +2,9 @@
 
 **Held, 2026-10-03:** the macOS version is paused. Michel: "pause the macos version for now." The concurrency finding in [report 0006](docs/reports/0006-macos-concurrency-open-finding.md) stays open, the macOS CI job stays red on purpose, and that work resumes only when he says so. It does not gate Linux work.
 
-**Current version:** 0.3.7 (2026-12-09) · **Status:** **checkpointed
-`checkpoint/0.3.7`, not released.** 0.3.7 fixes status's endless-STALE
+**Current version:** 0.3.8 (2026-12-09) · **Status:** **checkpointed
+`checkpoint/0.3.8`, not released.** 0.3.8 fixes the macOS compile of the
+Q4 fallback. 0.3.7 fixes status's endless-STALE
 wording for unreadable manifests. 0.3.6 is the Q4 dirfd upgrade (ADR
 0008). 0.3.5 adds `qshelf review`. 0.3.4 adds
 `qshelf query` and

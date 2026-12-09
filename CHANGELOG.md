@@ -5,6 +5,14 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## [0.3.8] — 2026-12-09
+
+### Fixed
+
+- **macOS compile in the Q4 claim fallback.** The variadic `openat` mode was
+  passed as `libc::mode_t`, which is `u16` on macOS and rejected (E0617);
+  it is now a `u32` literal (`c_uint` on both platforms).
+
 ## [0.3.7] — 2026-12-09
 
 ### Fixed
@@ -812,6 +820,7 @@ has no `--force` escape, which is deliberate.
   `INDEX.md`. The vault is local by law, which keeps us clear of NFS `flock`
   unreliability.
 
+[0.3.8]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.8
 [0.3.7]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.7
 [0.3.6]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.6
 [0.3.5]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.5
