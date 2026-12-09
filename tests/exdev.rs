@@ -10,11 +10,17 @@
 //!
 //! If the real variant cannot run, it says so loudly rather than passing
 //! quietly: a skipped safety test that looks green is worse than a red one.
+//! That loudness is Linux-shaped: macOS CI offers the harness one filesystem
+//! (temp and repo), so `cross_device` returns `None` there by construction
+//! and the panic below would fire on every run — measured on the 0.3.3 CI
+//! runner. The real-device variant is therefore Linux-only; the forced
+//! variant below covers the identical copy path on every platform.
 
 mod common;
 
 use common::TestVault;
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_real_cross_filesystem_put_copies_verifies_and_removes() {
     let Some(vault) = TestVault::cross_device("exdev-real") else {
