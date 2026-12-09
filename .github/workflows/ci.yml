@@ -183,9 +183,9 @@ jobs:
       - name: cargo test (${{ matrix.profile }})
         run: |
           if [ "${{ matrix.profile }}" = "release" ]; then
-            cargo test --all-targets --release
+            cargo test --all-targets --release --no-fail-fast
           else
-            cargo test --all-targets
+            cargo test --all-targets --no-fail-fast
           fi
         shell: bash
 

@@ -736,7 +736,13 @@ mod tests {
             &PathBuf::from("/vault/payload/a b"),
             &PathBuf::from("/home/x/a b"),
         );
+        #[cfg(unix)]
         assert_eq!(cmd, "mv '/vault/payload/a b' '/home/x/a b'");
+        #[cfg(windows)]
+        assert_eq!(
+            cmd,
+            "Move-Item -LiteralPath '/vault/payload/a b' -Destination '/home/x/a b'"
+        );
 
         // A control character forces ANSI-C quoting, so the fallback command
         // stays on one line and stays correct.
