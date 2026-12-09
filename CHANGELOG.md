@@ -20,6 +20,10 @@ of truth and the git tag derived from it.
   keeps the `bundled` feature, and drops the wasm-bindgen chain
   (58 → 50 crates). See the re-check note at the top of
   [report 0004](docs/reports/0004-rusqlite-vetting.md).
+- **Licensed under MIT, and the repository is now public.** The example
+  output in the README and two docs genericizes home-directory paths; a
+  test leak-canary now uses an obviously fake value. A credential scan of
+  the tree and the full history found nothing real before the flip.
 
 No code changed; the CLI is identical. 205 tests green in debug and release,
 `cargo fmt --check`, `cargo clippy -- -D warnings` and `cargo audit` all

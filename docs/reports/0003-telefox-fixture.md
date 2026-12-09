@@ -22,8 +22,8 @@ $ echo $?
 1
 $ ls -la ~/.cargo/bin/ | grep -i telefox
 (no output)
-$ ls ~/projects/telefox/target/release/telefox
-ls: cannot access '/home/michel/projects/telefox/target/release/telefox': No such file or directory
+$ ls /home/you/projects/telefox/target/release/telefox
+ls: cannot access '/home/you/projects/telefox/target/release/telefox': No such file or directory
 ```
 
 `telefox --help` **could not be run**: no such executable exists on `PATH`, in

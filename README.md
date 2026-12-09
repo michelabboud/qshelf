@@ -8,8 +8,7 @@ prints the command that undoes the whole thing.
 
 [![CI](https://github.com/michelabboud/qshelf/actions/workflows/ci.yml/badge.svg)](https://github.com/michelabboud/qshelf/actions/workflows/ci.yml)
 
-Written by Michel Abboud. **Proprietary — All Rights Reserved** (see
-[LICENSE](LICENSE)).
+Written by Michel Abboud. **MIT** (see [LICENSE](LICENSE)).
 
 ```bash
 qshelf put .env --reason "the mtime contradicts the 'test output' story" --task gate10
@@ -17,7 +16,7 @@ qshelf put .env --reason "the mtime contradicts the 'test output' story" --task 
 
 ```
 validation — read-only, evaluated before anything moves
-  target    /home/michel/projects/visual-forge-mcp/.env
+  target    /home/you/projects/visual-forge-mcp/.env
   kind      file · 956 B
   mtime     2026-08-09T05:05:56Z
   sha256    64c496087e2ae9f45512a595b504564defd59d2e04a518e702c99055cdd167d2
@@ -27,9 +26,9 @@ quarantine — the move, alone
   item      2026-08-15_visual-forge-mcp_gate10_01
   move      rename(2), atomic, same filesystem
 record
-  manifest  /home/michel/.quarantine/inbox/2026-08-15_visual-forge-mcp_gate10_01/MANIFEST.md
+  manifest  /home/you/.quarantine/inbox/2026-08-15_visual-forge-mcp_gate10_01/MANIFEST.md
   index     appended · status inbox
-  fallback  mv /home/michel/.quarantine/inbox/.../payload/.env /home/michel/projects/visual-forge-mcp/.env
+  fallback  mv /home/you/.quarantine/inbox/.../payload/.env /home/you/projects/visual-forge-mcp/.env
 qshelf restore 2026-08-15_visual-forge-mcp_gate10_01
 ```
 
@@ -192,8 +191,8 @@ close-out report `QUARANTINE.md` §4 requires depends on somebody remembering.
 `put`, `restore` and `close --outcome deleted` each emit one line on **stderr**:
 
 ```
-qshelf put: 2026-08-15_x_gate10_01 · /home/michel/projects/x/.env · 956 B ·
-sha256:64c496087e2a · by michel@wizai · reason: the mtime contradicts the story
+qshelf put: 2026-08-15_x_gate10_01 · /home/you/projects/x/.env · 956 B ·
+sha256:64c496087e2a · by you@host · reason: the mtime contradicts the story
 ```
 
 Item, path, size, short hash, reason, who. **Never contents.**

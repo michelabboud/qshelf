@@ -63,7 +63,7 @@ fn put_restore_and_approved_deletion_each_announce_themselves() {
 #[test]
 fn a_warning_carries_metadata_and_never_contents() {
     let vault = TestVault::new("warn-hygiene");
-    let secret = "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI";
+    let secret = "AWS_SECRET_ACCESS_KEY=fake-canary-value-not-a-real-key";
     vault.write("creds.env", secret);
     let out = vault.run([
         "put",

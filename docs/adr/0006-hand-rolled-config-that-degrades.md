@@ -56,7 +56,7 @@ So the parser now rejects, strictly, everything the reviews named — and every
 rejection produces a loud stderr warning plus defaults, never a failed command:
 
 ```
-config: /home/michel/.quarantine/config.toml is not usable: line 2: `stderr`
+config: /home/you/.quarantine/config.toml is not usable: line 2: `stderr`
 must be a quoted string — qshelf's config has no bare values, numbers, booleans
 or dates — continuing with stderr-only warnings; every verb still works, and
 nothing else reads this file
