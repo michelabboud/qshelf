@@ -59,17 +59,21 @@ Three consequences worth stating plainly, because they are real and permanent:
    final check and the act is irreducible. What the pinned handle in
    `validate.rs` buys is that the check is *meaningful*: it prevents inode
    recycling, so a swap is visible rather than masked by a reused number.
-   **What the code actually does, stated rather than aspired to:** the window
-   is narrowed by re-verifying immediately before the act (microseconds, not
-   the whole approval-to-deletion span), by the `INDEX.md` `flock`, and by
-   atomic-`mkdir` item claims — which together mean two cooperating lanes never
-   target one payload. The `renameat`-relative-to-a-held-parent-descriptor
-   upgrade is **deferred, not implemented**: it would close the residual
-   path-relookup half, it requires reimplementing recursive removal fd-relative
-   in the one tool that must be right on the worst day, and the remaining
-   window is reachable only by an actor deliberately racing its own uid — which
-   is out of model above. It is documented at all three sites in
-   `src/movefs.rs` and `src/fsident.rs`, and tracked in `PROGRESS.md`.
+   **What the code actually does, stated rather than aspired to:** since the
+   Q4 upgrade (ADR 0008), every destructive step is taken relative to a held
+   parent descriptor — `renameat2`/`renameat`, `openat` claims, `unlinkat`
+   removals, and an iterative fd-relative tree removal in `fsident.rs` — so a
+   swapped parent component cannot redirect an act after its parent was
+   opened. The re-verify-immediately-before-the-act discipline remains (the
+   check and the act now share the held parent), as do the `INDEX.md` `flock`
+   and atomic-`mkdir` claims that keep cooperating lanes from targeting one
+   payload. The irreducible remainder is the terminal name lookup inside the
+   held directory: POSIX has no rename-by-inode, so an actor deliberately
+   racing its own uid to swap the final name in the microseconds before the
+   syscall can still win that much — which is out of model above. Tree
+   removal replays the descent from the held ancestor per visit instead of
+   holding a descriptor per level, so depth costs time, not descriptors
+   (the 1200-deep test runs on a 256 KiB stack).
 2. **The `--approved` gate is friction plus an audit record, not
    authentication.** Any caller can write a string containing "Michel".
 3. **`flock` is advisory**, so a process that never takes the lock can still

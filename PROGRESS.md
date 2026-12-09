@@ -145,11 +145,10 @@ next version, for Michel to pick from.
    generate.
 7. ~~**`--json`** on `list` and `status`~~ — **done in 0.3.3.**
 8. ~~**A `restore --dry-run`**~~ — **done in 0.3.3.**
-9. **The Q4 dirfd upgrade (deferred, tracked, documented at its three sites):**
-   take the destructive steps `renameat`/`unlinkat`-relative to a held parent
-   descriptor. Closes the residual path-relookup half of the POSIX window;
-   needs a fd-relative reimplementation of recursive removal. Fable endorsed
-   the deferral with evidence; the remaining window is adversary-only.
+9. ~~**The Q4 dirfd upgrade**~~ — **done in 0.3.6** (ADR 0008): destructive
+   steps are `renameat`/`unlinkat`-relative to held parents, with an
+   iterative fd-relative tree removal. The terminal name lookup inside the
+   held directory is the stated remainder.
 10. ~~**L6:** `movefs::copy_tree` and `hash::disk_size` recursive~~ —
     **done in 0.3.3**, each with a small-stack deep-tree test that aborts
     the recursive form.

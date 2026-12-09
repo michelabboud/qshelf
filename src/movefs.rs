@@ -117,17 +117,21 @@ pub fn move_path(
     Ok(MoveKind::CopyVerify)
 }
 
-/// Refuse if the path no longer names the inode validation pinned.
+/// Refuse if the name no longer names the inode validation pinned.
 ///
-/// **The residual window, named so the next reader knows it is known.** This
-/// checks by pathname and the caller then acts by pathname, so a replacement
-/// landing in between is not caught. POSIX offers no "rename this inode", and
-/// the `renameat`-relative upgrade is deferred (ARCHITECTURE, threat model,
-/// consequence 1): cooperating lanes cannot reach the window — they hold the
-/// ledger flock and claim item directories with atomic `mkdir` — and an actor
-/// deliberately racing its own uid is out of model.
+/// Q4: the check itself is fd-relative — the parent is held open and the
+/// identity read by `fstatat` inside it, so a swapped parent component
+/// cannot redirect the check. The act that follows uses the same held
+/// parent (`renameat`/`unlinkat` in `fsident`), leaving only the terminal
+/// name lookup inside a held directory: POSIX has no rename-by-inode, and a
+/// same-uid actor swapping the *name* in that microsecond window remains
+/// out of model (ARCHITECTURE, threat model, consequence 1). What the
+/// pinned handle still buys is detection: a recycled inode cannot hide,
+/// because the held descriptor keeps the original inode alive.
 fn verify_source_identity(src: &Path, pinned: FileIdentity) -> Result<()> {
-    let now = fsident::FileIdentity::of(src)
+    let (parent, name) = fsident::open_parent(src)
+        .map_err(|e| Error::io(format!("re-checking the identity of {}", src.display()), e))?;
+    let now = fsident::identity_at(&parent, &name)
         .map_err(|e| Error::io(format!("re-checking the identity of {}", src.display()), e))?;
     if now == pinned {
         return Ok(());
@@ -249,7 +253,7 @@ pub fn copy_verify_remove(
     }
     sync_parent(dest);
     if let Some(wrapper) = staging.parent() {
-        let _ = fs::remove_dir(wrapper);
+        let _ = remove_path_fd(wrapper);
     }
 
     // Only now, and alone: the original. Identity is checked one last time, as
@@ -266,13 +270,9 @@ pub fn copy_verify_remove(
             "the source changed identity after publication, so it was NOT removed: {e}"
         ),
     })?;
-    let meta =
-        fs::symlink_metadata(src).ctx(format!("stat {} before removing it", src.display()))?;
-    let removal = if meta.is_dir() {
-        fs::remove_dir_all(src)
-    } else {
-        fs::remove_file(src)
-    };
+    // Q4: the removal is fd-relative to the held parent — file, symlink, or
+    // tree alike (remove_at never follows a symlink out of the tree).
+    let removal = remove_path_fd(src);
     if let Err(e) = removal {
         // The verified copy is PUBLISHED and the original is in an unknown
         // state. A bare I/O error reads as "nothing happened", which here
@@ -497,13 +497,20 @@ fn sync_parent(path: &Path) {
     }
 }
 
+/// Remove a path (file, symlink, or tree) relative to its held parent
+/// descriptor. The one removal primitive the destructive steps share (Q4).
+fn remove_path_fd(path: &Path) -> std::io::Result<()> {
+    let (parent, name) = fsident::open_parent(path)?;
+    fsident::remove_at(&parent, &name)
+}
+
 /// Remove a staging tree AND the wrapper directory this process created for
 /// it. Only ever called on a path this process made, at a name nobody could
 /// have predicted — never on a path merely found.
 fn discard_staging(staging: &Path) {
     remove_partial(staging);
     if let Some(wrapper) = staging.parent() {
-        let _ = fs::remove_dir(wrapper);
+        let _ = remove_path_fd(wrapper);
     }
 }
 
@@ -527,11 +534,10 @@ fn staging_nonce() -> String {
 /// Remove a partial copy. Errors are reported to stderr rather than replacing
 /// the original error, which is always the more interesting one.
 fn remove_partial(dest: &Path) {
-    let outcome = match fs::symlink_metadata(dest) {
-        Ok(meta) if meta.is_dir() => fs::remove_dir_all(dest),
-        Ok(_) => fs::remove_file(dest),
-        Err(_) => return,
-    };
+    if fs::symlink_metadata(dest).is_err() {
+        return;
+    }
+    let outcome = remove_path_fd(dest);
     if let Err(e) = outcome {
         eprintln!(
             "warning: could not remove the unverified partial copy at {}: {e} — the ORIGINAL is untouched; remove the partial by hand",
@@ -591,14 +597,15 @@ pub fn delete_payload(auth: crate::validate::DeletionAuthorization) -> Result<()
     // between then and now a concurrent lane — or a crash-and-retry — can have
     // changed it, and bytes nobody approved destroying must not be destroyed.
     //
-    // The residual window between this check and `remove_dir_all` is the
-    // irreducible POSIX one (see ARCHITECTURE's threat model): there is no
-    // "unlink this inode" call. It is now microseconds rather than the whole
-    // approval-to-deletion span.
+    // The residual window between this check and the removal is now the
+    // terminal name lookup inside the held parent descriptor (Q4): there is
+    // no "unlink this inode" call, and that remainder is out of model (see
+    // ARCHITECTURE's threat model). It is microseconds rather than the whole
+    // approval-to-deletion span, and no parent swap can redirect it.
     let actual = hash::describe_payload_dir(&payload)?;
     verify_entries(auth.entries(), &actual, laws::PAYLOAD_INTEGRITY)?;
 
-    fs::remove_dir_all(&payload)
+    remove_path_fd(&payload)
         .map_err(|e| Error::io(format!("deleting the payload at {}", payload.display()), e))
 }
 

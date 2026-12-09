@@ -598,7 +598,17 @@ impl Vault {
                 dest.display()
             )));
         }
-        if let Err(e) = fs::rename(&item.dir, &dest) {
+        // Q4: fd-relative between the two held state directories, so a
+        // swapped state-dir component cannot redirect the move. The
+        // dest-exists check above stays advisory (renameat onto a non-empty
+        // directory fails anyway; onto an empty one it replaces — which is
+        // why an occupied destination is refused before, not after).
+        let renamed = (|| {
+            let (src_parent, src_name) = crate::fsident::open_parent(&item.dir)?;
+            let (dst_parent, dst_name) = crate::fsident::open_parent(&dest)?;
+            crate::fsident::rename_at(&src_parent, &src_name, &dst_parent, &dst_name)
+        })();
+        if let Err(e) = renamed {
             if e.kind() == std::io::ErrorKind::NotFound {
                 return Err(Error::env(self.explain_vanished(item, state)));
             }

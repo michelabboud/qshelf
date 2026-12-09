@@ -7,10 +7,11 @@
 //! happily carry out the decision on the impostor, or silently destroy whatever
 //! now sits at the destination.
 
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::io;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::Path;
 
 /// A file's identity: the pair that is unique on a running system, and that a
@@ -89,9 +90,29 @@ pub enum NoReplaceMethod {
 /// so a caller can report the difference honestly rather than claim a
 /// guarantee it did not get.
 pub fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<(RenameOutcome, NoReplaceMethod)> {
+    // Q4: both parents are held as descriptors for the whole operation, and
+    // every syscall below is relative to one of them. A swapped parent
+    // component therefore cannot redirect the rename after the parents have
+    // been opened — the residual window ARCHITECTURE used to defer. The
+    // final names are still looked up inside the held directories (POSIX has
+    // no rename-by-inode), which is the irreducible remainder.
+    let (src_parent, src_name) = open_parent(src)?;
+    let (dst_parent, dst_name) = open_parent(dst)?;
+    rename_noreplace_at(&src_parent, &src_name, &dst_parent, &dst_name)
+}
+
+/// [`rename_noreplace`] with the parents already held. Callers that act
+/// repeatedly inside one directory (the vault's state dirs) hold one
+/// descriptor and reuse it.
+pub fn rename_noreplace_at(
+    src_parent: &std::fs::File,
+    src_name: &OsStr,
+    dst_parent: &std::fs::File,
+    dst_name: &OsStr,
+) -> io::Result<(RenameOutcome, NoReplaceMethod)> {
     #[cfg(target_os = "linux")]
     {
-        match renameat2_noreplace(src, dst) {
+        match renameat2_at(src_parent, src_name, dst_parent, dst_name) {
             Ok(outcome) => return Ok((outcome, NoReplaceMethod::Kernel)),
             Err(e) if is_unsupported(&e) => {}
             Err(e) => return Err(e),
@@ -101,28 +122,55 @@ pub fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<(RenameOutcome, No
     // filesystem that returns EINVAL for it — the claim-and-verify fallback
     // below is the whole implementation, and `NoReplaceMethod` says so out
     // loud rather than letting a caller assume atomicity it did not get.
-    claim_and_rename(src, dst).map(|o| (o, NoReplaceMethod::ClaimAndVerify))
+    claim_and_rename_at(src_parent, src_name, dst_parent, dst_name)
+        .map(|o| (o, NoReplaceMethod::ClaimAndVerify))
+}
+
+/// Open `path`'s parent as a directory descriptor (no-follow: a symlinked
+/// parent is refused by the open itself, `ELOOP`) and return it with the
+/// final path component. The descriptor pins the directory's inode, so
+/// redirects of the parent path after this call cannot affect fd-relative
+/// operations on it.
+pub fn open_parent(path: &Path) -> io::Result<(std::fs::File, std::ffi::OsString)> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?
+        .to_os_string();
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(parent)?;
+    Ok((file, name))
+}
+
+fn c_string(name: &OsStr) -> io::Result<CString> {
+    CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))
 }
 
 /// `EXDEV` — "invalid cross-device link".
 pub const EXDEV: i32 = 18;
 
 #[cfg(target_os = "linux")]
-fn renameat2_noreplace(src: &Path, dst: &Path) -> io::Result<RenameOutcome> {
-    let src_c = CString::new(src.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
-    let dst_c = CString::new(dst.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+fn renameat2_at(
+    src_parent: &std::fs::File,
+    src_name: &OsStr,
+    dst_parent: &std::fs::File,
+    dst_name: &OsStr,
+) -> io::Result<RenameOutcome> {
+    let src_c = c_string(src_name)?;
+    let dst_c = c_string(dst_name)?;
 
     // SAFETY: both pointers are valid, NUL-terminated C strings that outlive
-    // the call, and AT_FDCWD is the documented way to interpret them relative
-    // to the current directory. `renameat2` mutates nothing this process owns
+    // the call, and the descriptors are owned Files held by the caller for
+    // the call's duration. `renameat2` mutates nothing this process owns
     // beyond performing the rename it is asked for.
     let rc = unsafe {
         libc::renameat2(
-            libc::AT_FDCWD,
+            src_parent.as_raw_fd(),
             src_c.as_ptr(),
-            libc::AT_FDCWD,
+            dst_parent.as_raw_fd(),
             dst_c.as_ptr(),
             libc::RENAME_NOREPLACE,
         )
@@ -148,75 +196,323 @@ fn is_unsupported(e: &io::Error) -> bool {
     )
 }
 
-fn claim_and_rename(src: &Path, dst: &Path) -> io::Result<RenameOutcome> {
-    let src_is_dir = std::fs::symlink_metadata(src)?.is_dir();
+fn stat_at(dirfd: libc::c_int, name: &OsStr) -> io::Result<libc::stat> {
+    let name_c = c_string(name)?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `st` is a valid out-pointer for the call's duration; the name
+    // C string outlives it; `dirfd` is a caller-held descriptor.
+    let rc = unsafe { libc::fstatat(dirfd, name_c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+// The casts are load-bearing on macOS, where st_dev is i32; clippy on
+// Linux (u64 there) calls them redundant, so the allow is scoped here.
+#[allow(clippy::unnecessary_cast)]
+fn identity_of(st: &libc::stat) -> FileIdentity {
+    FileIdentity {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+    }
+}
+
+fn is_dir_stat(st: &libc::stat) -> bool {
+    (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+}
+
+/// Identity of `name` inside `parent`, symlink not followed.
+pub fn identity_at(parent: &std::fs::File, name: &OsStr) -> io::Result<FileIdentity> {
+    Ok(identity_of(&stat_at(parent.as_raw_fd(), name)?))
+}
+
+fn claim_and_rename_at(
+    src_parent: &std::fs::File,
+    src_name: &OsStr,
+    dst_parent: &std::fs::File,
+    dst_name: &OsStr,
+) -> io::Result<RenameOutcome> {
+    let src_is_dir = is_dir_stat(&stat_at(src_parent.as_raw_fd(), src_name)?);
+    let dst_c = c_string(dst_name)?;
+    let src_c = c_string(src_name)?;
+    let dst_fd = dst_parent.as_raw_fd();
+    let src_fd = src_parent.as_raw_fd();
 
     if src_is_dir {
-        // `mkdir` is itself atomic and fails if anything is there. `rename`
-        // onto an EMPTY directory is permitted, so the placeholder is exactly
-        // what we need — and a directory cannot be swapped for a file without
-        // the rename failing.
-        match std::fs::create_dir(dst) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+        // `mkdirat` is itself atomic and fails if anything is there.
+        // `renameat` onto an EMPTY directory is permitted, so the placeholder
+        // is exactly what we need — and a directory cannot be swapped for a
+        // file without the rename failing.
+        // SAFETY: name C strings outlive the calls; descriptors are held.
+        let rc = unsafe { libc::mkdirat(dst_fd, dst_c.as_ptr(), 0o777) };
+        if rc != 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EEXIST) {
                 return Ok(RenameOutcome::Occupied);
             }
-            Err(e) => return Err(e),
+            return Err(e);
         }
-        let claimed = FileIdentity::of(dst)?;
-        return match std::fs::rename(src, dst) {
-            Ok(()) => Ok(RenameOutcome::Renamed),
-            Err(e) if e.raw_os_error() == Some(EXDEV) => {
-                let _ = std::fs::remove_dir(dst);
-                Ok(RenameOutcome::CrossDevice)
-            }
-            Err(e) => {
-                // Only clean up a placeholder that is still ours.
-                if FileIdentity::of(dst).is_ok_and(|now| now == claimed) {
-                    let _ = std::fs::remove_dir(dst);
-                }
-                Err(e)
-            }
+        let claimed = identity_of(&stat_at(dst_fd, dst_name)?);
+        let still_ours = |name: &OsStr| -> bool {
+            stat_at(dst_fd, name).is_ok_and(|st| identity_of(&st) == claimed)
         };
+        let rc = unsafe { libc::renameat(src_fd, src_c.as_ptr(), dst_fd, dst_c.as_ptr()) };
+        if rc == 0 {
+            return Ok(RenameOutcome::Renamed);
+        }
+        let e = io::Error::last_os_error();
+        if still_ours(dst_name) {
+            unsafe {
+                libc::unlinkat(dst_fd, dst_c.as_ptr(), libc::AT_REMOVEDIR);
+            };
+        }
+        if e.raw_os_error() == Some(EXDEV) {
+            return Ok(RenameOutcome::CrossDevice);
+        }
+        return Err(e);
     }
 
-    // O_EXCL: the creation and the existence check are one act.
-    let handle = match std::fs::File::options()
-        .write(true)
-        .create_new(true)
-        .open(dst)
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(RenameOutcome::Occupied),
-        Err(e) => return Err(e),
+    // O_EXCL via openat: the creation and the existence check are one act.
+    // SAFETY: as above; the returned descriptor is adopted into a File, which
+    // owns and closes it.
+    let handle_fd = unsafe {
+        libc::openat(
+            dst_fd,
+            dst_c.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::mode_t,
+        )
     };
+    if handle_fd < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::AlreadyExists || e.raw_os_error() == Some(libc::EEXIST) {
+            return Ok(RenameOutcome::Occupied);
+        }
+        return Err(e);
+    }
+    let handle = unsafe { std::fs::File::from_raw_fd(handle_fd) };
     let claimed = FileIdentity::of_handle(&handle)?;
 
     // Re-verify immediately before the rename: if another actor replaced our
     // placeholder, the path now names a different inode and we must not
     // rename over it.
-    let at_path = FileIdentity::of(dst)?;
+    let at_path = identity_at(dst_parent, dst_name)?;
     if at_path != claimed {
         // Do NOT remove it — it is not ours any more.
         return Ok(RenameOutcome::Occupied);
     }
     drop(handle);
 
-    match std::fs::rename(src, dst) {
-        Ok(()) => Ok(RenameOutcome::Renamed),
-        Err(e) if e.raw_os_error() == Some(EXDEV) => {
-            if FileIdentity::of(dst).is_ok_and(|now| now == claimed) {
-                let _ = std::fs::remove_file(dst);
+    // SAFETY: as above.
+    let rc = unsafe { libc::renameat(src_fd, src_c.as_ptr(), dst_fd, dst_c.as_ptr()) };
+    if rc == 0 {
+        return Ok(RenameOutcome::Renamed);
+    }
+    let e = io::Error::last_os_error();
+    if stat_at(dst_fd, dst_name).is_ok_and(|st| identity_of(&st) == claimed) {
+        unsafe {
+            libc::unlinkat(dst_fd, dst_c.as_ptr(), 0);
+        };
+    }
+    if e.raw_os_error() == Some(EXDEV) {
+        return Ok(RenameOutcome::CrossDevice);
+    }
+    Err(e)
+}
+
+/// Plain fd-relative rename, for state changes where the destination must
+/// simply be free (the caller checked). No no-replace promise beyond that.
+pub fn rename_at(
+    src_parent: &std::fs::File,
+    src_name: &OsStr,
+    dst_parent: &std::fs::File,
+    dst_name: &OsStr,
+) -> io::Result<()> {
+    let src_c = c_string(src_name)?;
+    let dst_c = c_string(dst_name)?;
+    // SAFETY: C strings outlive the call; descriptors are caller-held.
+    let rc = unsafe {
+        libc::renameat(
+            src_parent.as_raw_fd(),
+            src_c.as_ptr(),
+            dst_parent.as_raw_fd(),
+            dst_c.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Remove `name` inside `parent` — a file, a symlink, or a whole directory
+/// tree — entirely relative to the held descriptor. Symlinks are unlinked,
+/// never followed: classification is by `fstatat` (no-follow) before any
+/// open, because opening a symlink with `O_NOFOLLOW` (and without `O_PATH`)
+/// fails with `ELOOP` rather than describing the link — stat first, then
+/// open only what is proven to be a directory.
+///
+/// Descent replays the component chain from `parent` for each visit rather
+/// than holding one descriptor per level, so depth costs time, not
+/// descriptors — a 400-deep tree deletes under a 256-descriptor process
+/// limit where fd-per-level would exhaust it. Iterative, post-order: a
+/// directory is `rmdir`'d only after its children are gone.
+pub fn remove_at(parent: &std::fs::File, name: &OsStr) -> io::Result<()> {
+    enum Task {
+        Visit(Vec<std::ffi::OsString>),
+        FinishDir(Vec<std::ffi::OsString>),
+    }
+    let mut stack = vec![Task::Visit(vec![name.to_os_string()])];
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Visit(comps) => {
+                let (prefix, last) = comps.split_at(comps.len() - 1);
+                let (_owned, parent_fd) = descend_parent(parent, prefix)?;
+                let st = stat_at(parent_fd, &last[0])?;
+                if !is_dir_stat(&st) {
+                    let last_c = c_string(&last[0])?;
+                    // SAFETY: parent_fd is the caller's descriptor or
+                    // `owned`, alive until end of this arm; the C string
+                    // outlives the call.
+                    let rc = unsafe { libc::unlinkat(parent_fd, last_c.as_ptr(), 0) };
+                    if rc != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    continue;
+                }
+                let children = {
+                    let last_c = c_string(&last[0])?;
+                    // SAFETY: proven a directory by stat_at above; fresh
+                    // descriptor adopted into a File and dropped after the
+                    // read, which dups before fdopendir.
+                    let fd = unsafe {
+                        libc::openat(
+                            parent_fd,
+                            last_c.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if fd < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    let dir_file = unsafe { std::fs::File::from_raw_fd(fd) };
+                    read_entry_names(&dir_file)?
+                };
+                stack.push(Task::FinishDir(comps.clone()));
+                for child in children.into_iter().rev() {
+                    let mut sub = comps.clone();
+                    sub.push(child);
+                    stack.push(Task::Visit(sub));
+                }
             }
-            Ok(RenameOutcome::CrossDevice)
-        }
-        Err(e) => {
-            if FileIdentity::of(dst).is_ok_and(|now| now == claimed) {
-                let _ = std::fs::remove_file(dst);
+            Task::FinishDir(comps) => {
+                let (prefix, last) = comps.split_at(comps.len() - 1);
+                let (_owned, parent_fd) = descend_parent(parent, prefix)?;
+                let last_c = c_string(&last[0])?;
+                // SAFETY: as above.
+                let rc = unsafe { libc::unlinkat(parent_fd, last_c.as_ptr(), libc::AT_REMOVEDIR) };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
-            Err(e)
         }
     }
+    Ok(())
+}
+
+/// Descend `prefix` (possibly empty) from `parent` by successive
+/// `openat(O_DIRECTORY|O_NOFOLLOW)`, returning the deepest descriptor: the
+/// caller's own when the prefix is empty, else the owned intermediate the
+/// caller must keep alive while using it.
+fn descend_parent(
+    parent: &std::fs::File,
+    prefix: &[std::ffi::OsString],
+) -> io::Result<(Option<std::fs::File>, libc::c_int)> {
+    let mut current_fd = parent.as_raw_fd();
+    let mut owned: Option<std::fs::File> = None;
+    for comp in prefix {
+        let comp_c = c_string(comp)?;
+        // SAFETY: comp_c outlives the call; current_fd is a held descriptor
+        // (caller's, or the previous iteration's owned File).
+        let fd = unsafe {
+            libc::openat(
+                current_fd,
+                comp_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a fresh descriptor owned by this call.
+        // Replacing `owned` drops (closes) the previous intermediate, which
+        // is safe: only the deepest descriptor is used afterwards.
+        owned = Some(unsafe { std::fs::File::from_raw_fd(fd) });
+        current_fd = fd;
+    }
+    Ok((owned, current_fd))
+}
+
+/// Entry names of an open directory, `.`/`..` excluded, via a dup'd
+/// descriptor: `fdopendir` owns the descriptor it is given, and the
+/// caller's `File` must stay open for the stat the caller already took.
+fn read_entry_names(dir: &std::fs::File) -> io::Result<Vec<std::ffi::OsString>> {
+    // SAFETY: dup gives a fresh descriptor fdopendir may own and closedir
+    // will close. Null from fdopendir means no ownership was taken, and the
+    // dup is closed by hand on that path.
+    let dup_fd = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        let e = io::Error::last_os_error();
+        unsafe {
+            libc::close(dup_fd);
+        };
+        return Err(e);
+    }
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: `dirp` is a live DIR stream owned here; errno is cleared
+        // before each call so end-of-stream (null, errno 0) is told apart
+        // from failure (null, errno set), per readdir(3). The errno symbol
+        // differs by libc (glibc vs BSD), hence the cfg.
+        #[cfg(target_os = "macos")]
+        unsafe {
+            *libc::__error() = 0;
+        }
+        #[cfg(not(target_os = "macos"))]
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            let errno = io::Error::last_os_error();
+            if errno.raw_os_error() == Some(0) {
+                break;
+            }
+            unsafe {
+                libc::closedir(dirp);
+            };
+            return Err(errno);
+        }
+        // SAFETY: readdir returned a live dirent in stream-owned storage,
+        // valid until the next readdir call; d_name is NUL-terminated.
+        let name = unsafe {
+            let cstr = std::ffi::CStr::from_ptr((*ent).d_name.as_ptr());
+            std::ffi::OsString::from_vec(cstr.to_bytes().to_vec())
+        };
+        if name != "." && name != ".." {
+            names.push(name);
+        }
+    }
+    // SAFETY: `dirp` is still owned here; closedir releases it and the dup.
+    unsafe {
+        libc::closedir(dirp);
+    };
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -368,5 +664,64 @@ mod tests {
             FileIdentity::of_handle(&file).unwrap(),
             FileIdentity::of(&path).unwrap()
         );
+    }
+
+    /// Q4: fd-relative tree removal never follows a symlink out of the tree.
+    /// The victim outside must survive byte-for-byte, and a symlink AS the
+    /// removal root is unlinked, not chased.
+    #[test]
+    fn remove_at_never_follows_symlinks_out_of_the_tree() {
+        let dir = scratch("remove-tree");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"do not delete").unwrap();
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        std::fs::write(tree.join("sub/data.txt"), b"payload").unwrap();
+        std::os::unix::fs::symlink(&victim, tree.join("escape")).unwrap();
+        std::os::unix::fs::symlink(dir.join("tree"), tree.join("self-loop")).unwrap();
+
+        let (parent, name) = open_parent(&tree).unwrap();
+        remove_at(&parent, &name).unwrap();
+        assert!(!tree.exists(), "the tree is gone");
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"do not delete",
+            "the symlink target outside the tree must survive"
+        );
+
+        let link = dir.join("root-link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let (parent, name) = open_parent(&link).unwrap();
+        remove_at(&parent, &name).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "the link itself is removed"
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"do not delete");
+    }
+
+    /// Q4: descent replays from the held parent instead of holding a
+    /// descriptor per level, so a deep tree removes on a small stack with
+    /// few descriptors where fd-per-level recursion would exhaust both.
+    #[test]
+    fn remove_at_handles_a_deep_tree_on_a_small_stack() {
+        let dir = scratch("remove-deep");
+        let mut current = dir.join("tree");
+        for _ in 0..400 {
+            current = current.join("d");
+        }
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(current.join("leaf"), b"x").unwrap();
+        let tree = dir.join("tree");
+        let tree_in_thread = tree.clone();
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let (parent, name) = open_parent(&tree_in_thread).unwrap();
+                remove_at(&parent, &name)
+            })
+            .unwrap();
+        handle.join().unwrap().unwrap();
+        assert!(!tree.exists(), "the deep tree is gone");
     }
 }
