@@ -103,6 +103,37 @@ impl Row {
     }
 }
 
+/// Filters for [`Ledger::search`]. Every field optional; set fields AND
+/// together. Dates are `YYYY-MM-DD` bounds on `quarantined_at`.
+#[derive(Debug, Clone, Default)]
+pub struct SearchFilter {
+    pub system: Option<String>,
+    pub task: Option<String>,
+    pub state: Option<String>,
+    pub outcome: Option<String>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+}
+
+fn row_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
+    Ok(Row {
+        item: row.get(0)?,
+        state: row.get(1)?,
+        original_path: row.get(2)?,
+        size: row.get(3)?,
+        sha256: row.get(4)?,
+        reason: row.get(5)?,
+        by_whom: row.get(6)?,
+        quarantined_at: row.get(7)?,
+        mtime: row.get(8)?,
+        outcome: row.get(9)?,
+        task: row.get(10)?,
+        system: row.get(11)?,
+        entry_count: row.get(12)?,
+        manifest_path: row.get(13)?,
+    })
+}
+
 pub struct Ledger {
     connection: Connection,
     path: PathBuf,
@@ -261,24 +292,7 @@ impl Ledger {
             )
             .map_err(|e| sql_error("querying", &self.path, e))?;
         let rows = statement
-            .query_map([], |row| {
-                Ok(Row {
-                    item: row.get(0)?,
-                    state: row.get(1)?,
-                    original_path: row.get(2)?,
-                    size: row.get(3)?,
-                    sha256: row.get(4)?,
-                    reason: row.get(5)?,
-                    by_whom: row.get(6)?,
-                    quarantined_at: row.get(7)?,
-                    mtime: row.get(8)?,
-                    outcome: row.get(9)?,
-                    task: row.get(10)?,
-                    system: row.get(11)?,
-                    entry_count: row.get(12)?,
-                    manifest_path: row.get(13)?,
-                })
-            })
+            .query_map([], row_from)
             .map_err(|e| sql_error("querying", &self.path, e))?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| sql_error("reading rows from", &self.path, e))?;
@@ -303,6 +317,65 @@ impl Ledger {
         self.connection
             .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
             .map_err(|e| sql_error("counting rows in", &self.path, e))
+    }
+
+    /// Rows matching every filter that is set. This is the one read path
+    /// that exists to be read: `qshelf query` presents the index, and says
+    /// so when the index disagrees with the disk. No verb *decides* from
+    /// these rows (ADR 0004) — filtering for a human is not deciding.
+    ///
+    /// Every value binds as a parameter; the only text assembled into the
+    /// SQL is fixed fragments chosen by which filters are present, never
+    /// caller input. Date bounds compare lexicographically, which is
+    /// correct for the ISO timestamps manifests record.
+    pub fn search(&self, filter: &SearchFilter) -> Result<Vec<Row>> {
+        let mut sql = String::from(
+            "SELECT item, state, original_path, size, sha256, reason, by_whom, \
+             quarantined_at, mtime, outcome, task, system, entry_count, manifest_path \
+             FROM items",
+        );
+        let mut clauses: Vec<&str> = Vec::new();
+        let mut values: Vec<String> = Vec::new();
+        if let Some(system) = &filter.system {
+            clauses.push("system = ?");
+            values.push(system.clone());
+        }
+        if let Some(task) = &filter.task {
+            clauses.push("task = ?");
+            values.push(task.clone());
+        }
+        if let Some(state) = &filter.state {
+            clauses.push("state = ?");
+            values.push(state.clone());
+        }
+        if let Some(outcome) = &filter.outcome {
+            clauses.push("outcome LIKE '%' || ? || '%'");
+            values.push(outcome.clone());
+        }
+        if let Some(since) = &filter.since {
+            clauses.push("quarantined_at >= ?");
+            values.push(since.clone());
+        }
+        if let Some(until) = &filter.until {
+            clauses.push("quarantined_at <= ?");
+            values.push(format!("{until}T~"));
+        }
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        sql.push_str(" ORDER BY quarantined_at, item");
+
+        let mut statement = self
+            .connection
+            .prepare(&sql)
+            .map_err(|e| sql_error("querying", &self.path, e))?;
+        let rows = statement
+            .query_map(rusqlite::params_from_iter(values.iter()), row_from)
+            .map_err(|e| sql_error("querying", &self.path, e))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| sql_error("reading rows from", &self.path, e))?;
+        Ok(rows)
     }
 
     /// Remove a row. Used when an item's directory is gone.

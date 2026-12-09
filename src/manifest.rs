@@ -197,6 +197,20 @@ impl Manifest {
             } else if let Some(rest) = field(line, "item") {
                 once("item", &mut duplicate);
                 manifest.item = decode_field(rest);
+            } else if let Some(rest) = field(line, "task") {
+                // `- task: <t> · system: <s>` — one written line carrying two
+                // fields, so one duplicate guard covers both. A hand-written
+                // manifest with only `task:` parses with system left empty.
+                once("task", &mut duplicate);
+                match rest.split_once(" · system:") {
+                    Some((task, system)) => {
+                        manifest.task = decode_field(task.trim());
+                        manifest.system = decode_field(system.trim());
+                    }
+                    None => {
+                        manifest.task = decode_field(rest);
+                    }
+                }
             } else if let Some(rest) = field(line, "note") {
                 manifest.notes.push(rest.into());
             } else if let Some(rest) = field(line, "approved (verbatim)") {
@@ -593,6 +607,12 @@ mod tests {
         assert_eq!(loaded.mtime, original.mtime);
         assert_eq!(loaded.entries, original.entries);
         assert_eq!(loaded.outcome, "");
+        // The combined `- task: … · system: …` line is written but was never
+        // parsed, so both fields loaded empty and every ledger row carried
+        // empty system/task — invisible until `query` tried to filter on
+        // them. Same dead-field shape as `approved` before round 3.
+        assert_eq!(loaded.task, original.task);
+        assert_eq!(loaded.system, original.system);
     }
 
     #[test]
