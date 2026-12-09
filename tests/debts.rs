@@ -98,6 +98,13 @@ fn newlines_tabs_and_pipes_together_still_round_trip() {
 /// (a) Non-UTF-8 bytes in a name are representable on Linux, and qshelf
 /// refuses them rather than recording them lossily — a documented, deliberate
 /// limit rather than a silent rename. The refusal must point at the way out.
+///
+/// Linux-only, deliberately: macOS filesystems cannot even CREATE such a
+/// name (`fs::write` fails with EILSEQ, code 92, measured on the macOS CI
+/// runner in report 0006's wake), so the refusal is unreachable there — a
+/// name the filesystem rejects needs no law. Same shape as the 0.3.0
+/// per-platform assertion: the behaviour is asserted wherever it can occur.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_non_utf8_name_is_refused_with_the_hand_procedure_named() {
     use std::ffi::OsStr;
