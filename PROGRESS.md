@@ -2,8 +2,12 @@
 
 **Held, 2026-10-03:** the macOS version is paused. Michel: "pause the macos version for now." The concurrency finding in [report 0006](docs/reports/0006-macos-concurrency-open-finding.md) stays open, the macOS CI job stays red on purpose, and that work resumes only when he says so. It does not gate Linux work.
 
-**Current version:** 0.3.1 (2026-08-18) · **Status:** **released and tagged
-`v0.3.1`.** 0.3.1 put the banner on `--help` and wrote the macOS finding down.
+**Current version:** 0.3.2 (2026-12-09) · **Status:** **checkpointed
+`checkpoint/0.3.2`, not released.** 0.3.2 is a dependency update only (no
+code change): lockfile pass plus `rusqlite` 0.40.2 → 0.43.0 to clear
+RUSTSEC-2026-0459 in the vendored SQLite. A `v0.3.2` release waits on the
+macOS pause below, since the release job gates on the macOS suite. Last
+release: 0.3.1, tagged `v0.3.1`. 0.3.1 put the banner on `--help` and wrote the macOS finding down.
 0.3.0 is the release under it: dressed, and under CI. The CI added in 0.2.3 found two real test
 defects on its very first push — a scheduler-dependent race in the warning
 channel's test double, and a movefs assertion that hardcoded Linux — both fixed

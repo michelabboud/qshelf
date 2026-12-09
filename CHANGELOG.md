@@ -5,6 +5,28 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## [0.3.2] — 2026-12-09
+
+### Changed
+
+- **Dependencies updated.** `clap` 4.6.6 → 4.6.10, `sha2` 0.11.0 → 0.11.3,
+  `libc` 0.2.189 → 0.2.191, and their transitives (35 packages in the
+  lockfile pass). No `Cargo.toml` range moved for these three.
+- **`rusqlite` 0.40.2 → 0.43.0** (`libsqlite3-sys` 0.38.2 → 0.40.0). This one
+  needed a manifest bump: RUSTSEC-2026-0459 (CVE-2026-119375 in the vendored
+  SQLite) affects `libsqlite3-sys < 0.39.0`, and the 0.40.2 pin caps that
+  crate at 0.38.2, so `cargo audit` failed. 0.43.0 declares
+  `rust-version 1.89.0` — equal to qshelf's floor, so MSRV is unchanged —
+  keeps the `bundled` feature, and drops the wasm-bindgen chain
+  (58 → 50 crates). See the re-check note at the top of
+  [report 0004](docs/reports/0004-rusqlite-vetting.md).
+
+No code changed; the CLI is identical. 205 tests green in debug and release,
+`cargo fmt --check`, `cargo clippy -- -D warnings` and `cargo audit` all
+clean. Checkpointed as `checkpoint/0.3.2`, not released: the macOS pause
+(report 0006) keeps the release job's macOS test gate red, and a `v0.3.2`
+tag would publish from it.
+
 ## [0.3.1] — 2026-08-18
 
 ### Added
@@ -696,6 +718,7 @@ has no `--force` escape, which is deliberate.
   `INDEX.md`. The vault is local by law, which keeps us clear of NFS `flock`
   unreliability.
 
+[0.3.2]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.2
 [0.3.1]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.1
 [0.3.0]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.0
 [0.2.3]: https://github.com/michelabboud/qshelf/releases/tag/v0.2.3

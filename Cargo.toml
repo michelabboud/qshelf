@@ -4,7 +4,7 @@ name = "qshelf"
 # and the git tag is derived from it. `cargo install` reads THIS field, not
 # VERSION, so a drift here makes every installed binary misreport itself
 # (that was the 0.2.2 defect). CI gates all three against each other.
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.89"
 authors = ["Michel Abboud <29182417+michelabboud@users.noreply.github.com>"]
@@ -23,7 +23,7 @@ sha2 = "0.11.0"
 # compiles a vendored SQLite, so no system libsqlite3 is needed at runtime —
 # it costs a C compiler at build time. Vetted 2026-08-15:
 # docs/reports/0004-rusqlite-vetting.md.
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 # `renameat2(RENAME_NOREPLACE)` and O_NOFOLLOW — the kernel primitives std does
 # not expose. Already in the tree transitively, so this costs nothing new.
 # Vetted 2026-08-15: docs/reports/0005-libc-vetting.md.

@@ -1,5 +1,15 @@
 # Dependency vetting — rusqlite (qshelf v0.2.0)
 
+**Re-check 2026-12-09:** pin moved to `rusqlite 0.43.0` / `libsqlite3-sys
+0.40.0`. Reason: RUSTSEC-2026-0459 (CVE-2026-119375 in the vendored SQLite,
+`libsqlite3-sys < 0.39.0`) — `cargo audit` failed on the 0.40.2 pin, which
+caps `libsqlite3-sys` at 0.38.2. `0.43.0` declares `rust-version 1.89.0`,
+equal to qshelf's floor, so MSRV is unchanged. It keeps the
+`bundled` feature, and drops the wasm-bindgen chain (58 → 50 crates).
+Verified live: `cargo audit` clean, full suite green in debug and release
+(205 tests). The vetting below is the 2026-08-15 record and is kept as
+written; its pin (`0.40.2`) is superseded by this note.
+
 **Vetted:** 2026-08-15 · **Toolchain:** Rust 1.95, edition 2024, Linux ·
 **Decision recorded in:** [ADR 0004](../adr/0004-derived-ledger.md)
 
