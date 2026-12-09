@@ -259,26 +259,31 @@ pub fn total_size(entries: &[PayloadEntry]) -> u64 {
         .sum()
 }
 
-/// Recursive byte size of a path, for `status` and `list` accounting. Errors
-/// are swallowed *per entry* on purpose: a size column must never be the reason
+/// Byte size of a path, for `status` and `list` accounting. Errors are
+/// swallowed *per entry* on purpose: a size column must never be the reason
 /// an operator cannot see their vault.
+///
+/// Iterative, like [`walk`]: this runs over every payload in the vault on
+/// `status`/`list`, so a pathological depth must not be able to blow the
+/// stack of a read-only listing (L6 — it used to recurse here).
 pub fn disk_size(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if meta.is_dir() {
-        let Ok(children) = fs::read_dir(path) else {
-            return 0;
+    let mut total: u64 = 0;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&current) else {
+            continue;
         };
-        children
-            .filter_map(|c| c.ok())
-            .map(|c| disk_size(&c.path()))
-            .sum()
-    } else if meta.file_type().is_symlink() {
-        0
-    } else {
-        meta.size()
+        if meta.is_dir() {
+            if let Ok(children) = fs::read_dir(&current) {
+                for child in children.flatten() {
+                    stack.push(child.path());
+                }
+            }
+        } else if !meta.file_type().is_symlink() {
+            total += meta.size();
+        }
     }
+    total
 }
 
 #[cfg(test)]
@@ -377,6 +382,30 @@ mod tests {
         assert_eq!(entries[0].rel, ".env");
         assert_eq!(entries[0].kind, EntryKind::File);
         assert_eq!(entries[0].size, 7);
+    }
+
+    /// L6: `disk_size` used to recurse where `walk` was deliberately made
+    /// iterative. On a small stack a deep tree overflows the recursive form
+    /// (the process aborts — that abort is the red this test exists to show);
+    /// the iterative form walks on the heap and does not care about stack
+    /// depth at all.
+    #[test]
+    fn disk_size_survives_a_deep_tree_on_a_small_stack() {
+        let dir = scratch("deep-disk");
+        let deep = dir.join("top");
+        fs::write(dir.join("top.txt"), b"abc").unwrap();
+        let mut current = deep.clone();
+        for _ in 0..1200 {
+            current = current.join("d");
+        }
+        fs::create_dir_all(&current).unwrap();
+        fs::write(current.join("leaf"), b"1234567").unwrap();
+        let root = dir.clone();
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || disk_size(&root))
+            .unwrap();
+        assert_eq!(handle.join().unwrap(), 10, "3 + 7 bytes at both depths");
     }
 
     #[test]

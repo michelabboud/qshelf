@@ -14,7 +14,7 @@
 
 use std::fs::{self, File};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, IoContext, Result};
 use crate::fsident::{self, FileIdentity, NoReplaceMethod, RenameOutcome};
@@ -358,9 +358,52 @@ fn strip_root(rel: &str) -> &str {
     }
 }
 
-/// Recursive copy that preserves mode and mtime, and flushes every file to
-/// stable storage before it counts as copied.
+/// Work stack for the iterative copy. `FinishDir` is the post-order step: it
+/// runs after every child beneath it has been copied.
+enum CopyTask {
+    Copy(PathBuf, PathBuf),
+    FinishDir(PathBuf, fs::Metadata),
+}
+
+/// Copy a tree preserving mode and mtime, flushing every file to stable
+/// storage before it counts as copied. Iterative (L6): an explicit stack
+/// with a post-order `FinishDir` task, so depth lives on the heap. The
+/// finish step must stay post-order — a directory's final mode and times are
+/// restored only after its children are copied, because a mode tightened
+/// early (say 0500) would refuse the very entries still to be created.
 fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
+    let mut stack = vec![CopyTask::Copy(src.to_path_buf(), dest.to_path_buf())];
+    while let Some(task) = stack.pop() {
+        let (src, dest) = match task {
+            CopyTask::FinishDir(dir_dest, meta) => {
+                fs::set_permissions(
+                    &dir_dest,
+                    fs::Permissions::from_mode(meta.permissions().mode()),
+                )
+                .ctx(format!("restoring the mode of {}", dir_dest.display()))?;
+                set_times(&dir_dest, &meta);
+                // H3: fsync EVERY created directory, not just the outer
+                // parent, so a power loss after the source is removed cannot
+                // leave the published tree missing entries whose files were
+                // themselves synced. (This line has been lost once before by
+                // a rewrite and claimed by two rounds of documents; it is
+                // checked to be in the bytes. Durability itself cannot be
+                // falsified without power-loss hardware.)
+                if let Ok(handle) = File::open(&dir_dest) {
+                    let _ = handle.sync_all();
+                }
+                continue;
+            }
+            CopyTask::Copy(src, dest) => (src, dest),
+        };
+        copy_one(&src, &dest, &mut stack)?;
+    }
+    Ok(())
+}
+
+/// One step of the iterative copy: a symlink or file is copied outright; a
+/// directory is created and its finish task plus children are stacked.
+fn copy_one(src: &Path, dest: &Path, stack: &mut Vec<CopyTask>) -> Result<()> {
     let meta = fs::symlink_metadata(src).ctx(format!("stat {}", src.display()))?;
     let file_type = meta.file_type();
 
@@ -384,31 +427,14 @@ fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
             .map(|e| e.path())
             .collect();
         children.sort();
-        for child in children {
+        stack.push(CopyTask::FinishDir(dest.to_path_buf(), meta));
+        // Reversed so the pop order is the old recursive sorted order.
+        for child in children.into_iter().rev() {
             let name = child
                 .file_name()
                 .ok_or_else(|| Error::env(format!("{} has no file name", child.display())))?;
-            copy_tree(&child, &dest.join(name))?;
-        }
-        fs::set_permissions(dest, fs::Permissions::from_mode(meta.permissions().mode()))
-            .ctx(format!("restoring the mode of {}", dest.display()))?;
-        set_times(dest, &meta);
-        // H3: fsync EVERY created directory, not just the outer parent. On a
-        // filesystem that needs a directory fsync to make an entry durable, a
-        // power loss after the source was removed could otherwise leave the
-        // published tree missing entries whose files were themselves synced.
-        //
-        // This is the second time this line has been written: round 2 added it
-        // and round 2's own rewrite of the file branch below silently removed
-        // it again, while two rounds of documents claimed it. Recorded here
-        // because the failure mode was a patch that did not land, not a design
-        // anyone argued against.
-        //
-        // Honest limit: durability cannot be falsified without power-loss
-        // hardware, so this has no red proof and never will. What can be
-        // checked is that the call is in the bytes — it is, on this line.
-        if let Ok(handle) = File::open(dest) {
-            let _ = handle.sync_all();
+            let target = dest.join(name);
+            stack.push(CopyTask::Copy(child, target));
         }
         return Ok(());
     }
@@ -849,6 +875,44 @@ mod tests {
         );
         assert_eq!(fs::read(&src).unwrap(), b"an impostor");
         drop(pin);
+    }
+
+    /// L6: `copy_tree` used to recurse where `hash::walk` was deliberately
+    /// made iterative. Same proof shape as the `disk_size` test: a deep tree
+    /// on a small stack aborts the recursive form and passes the iterative
+    /// one, which also checks the leaf bytes and a mid-tree mode survived.
+    #[test]
+    fn copy_tree_survives_a_deep_tree_on_a_small_stack() {
+        let dir = scratch("deep-copy");
+        let src = dir.join("tree");
+        let mut current = src.clone();
+        for _ in 0..1200 {
+            current = current.join("d");
+        }
+        fs::create_dir_all(&current).unwrap();
+        fs::write(current.join("leaf.txt"), b"deep bytes").unwrap();
+        fs::set_permissions(src.join("d"), fs::Permissions::from_mode(0o751)).unwrap();
+        let dest = dir.join("copy");
+        let (src2, dest2) = (src.clone(), dest.clone());
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || copy_tree(&src2, &dest2))
+            .unwrap();
+        handle.join().unwrap().unwrap();
+        let mut copied = dest;
+        for _ in 0..1200 {
+            copied = copied.join("d");
+        }
+        assert_eq!(fs::read(copied.join("leaf.txt")).unwrap(), b"deep bytes");
+        assert_eq!(
+            fs::metadata(dir.join("copy/d"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o751,
+            "directory modes survive the deep copy"
+        );
     }
 
     #[test]
