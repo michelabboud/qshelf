@@ -5,6 +5,36 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## [0.3.3] — 2026-12-09
+
+### Added
+
+- **`restore --dry-run`** — full validation (payload integrity, location
+  laws, destination free, parent present), then a stop before the move.
+  Nothing moves, is recorded, or is announced; every refusal a real restore
+  would hit fires here first.
+- **`--json` on `list` and `status`** — one compact JSON object per run,
+  numbers as numbers (`payload_bytes`, `age_seconds`, totals), hand-rolled
+  escaping (the vetted dependency set stays at four). Human output is
+  unchanged: both verbs now collect once and render either way.
+
+### Fixed
+
+- **L6: `hash::disk_size` and `movefs::copy_tree` are iterative.** Both
+  recursed where `hash::walk` was deliberately stack-based; `disk_size`
+  runs inside every `status`/`list`. Each ships a deep-tree test on a small
+  stack that aborts the recursive form and passes the iterative one.
+
+### Internal
+
+- **Report 0006 resumed at Michel's word, and lead 1 is confirmed.** The
+  macOS concurrency refusals cited `vault-root-in-repo`: with no `/dev/shm`,
+  the test harness fell back to `target/` inside the checkout and the tool
+  correctly refused its own test vaults. `ram_base()` now falls back to the
+  OS temp directory where it escapes both the `/tmp` law and the repo.
+  Lane stderr is piped in the concurrency suite so refusals name their law.
+  The non-UTF-8-name test is gated to Linux, where such names can exist.
+
 ## [0.3.2] — 2026-12-09
 
 ### Changed
@@ -722,6 +752,7 @@ has no `--force` escape, which is deliberate.
   `INDEX.md`. The vault is local by law, which keeps us clear of NFS `flock`
   unreliability.
 
+[0.3.3]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.3
 [0.3.2]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.2
 [0.3.1]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.1
 [0.3.0]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.0

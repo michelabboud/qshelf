@@ -2,11 +2,13 @@
 
 **Held, 2026-10-03:** the macOS version is paused. Michel: "pause the macos version for now." The concurrency finding in [report 0006](docs/reports/0006-macos-concurrency-open-finding.md) stays open, the macOS CI job stays red on purpose, and that work resumes only when he says so. It does not gate Linux work.
 
-**Current version:** 0.3.2 (2026-12-09) · **Status:** **checkpointed
-`checkpoint/0.3.2`, not released.** 0.3.2 is a dependency update only (no
-code change): lockfile pass plus `rusqlite` 0.40.2 → 0.43.0 to clear
-RUSTSEC-2026-0459 in the vendored SQLite. A `v0.3.2` release waits on the
-macOS pause below, since the release job gates on the macOS suite. Last
+**Current version:** 0.3.3 (2026-12-09) · **Status:** **checkpointed
+`checkpoint/0.3.3`, not released.** 0.3.3 adds `restore --dry-run` and
+`--json` on `list`/`status`, makes `disk_size` and `copy_tree` iterative
+(L6), and resumes the macOS work below: report 0006's lead 1 confirmed in
+CI logs (`vault-root-in-repo` from the harness fallback) and fixed.
+0.3.2 (checkpointed earlier the same day) was the dependency update.
+A release tag waits on a fully green CI run, macOS included. Last
 release: 0.3.1, tagged `v0.3.1`. 0.3.1 put the banner on `--help` and wrote the macOS finding down.
 0.3.0 is the release under it: dressed, and under CI. The CI added in 0.2.3 found two real test
 defects on its very first push — a scheduler-dependent race in the warning
@@ -142,19 +144,16 @@ next version, for Michel to pick from.
 6. **Vault size accounting and reporting** — `status --disk` with per-item
    breakdown, for the close-out line a large quarantine is supposed to
    generate.
-7. **`--json`** on `list` and `status`, for agents that would rather parse than
-   scrape.
-8. **A `restore --dry-run`** that verifies the payload and reports what would
-   happen without moving anything.
+7. ~~**`--json`** on `list` and `status`~~ — **done in 0.3.3.**
+8. ~~**A `restore --dry-run`**~~ — **done in 0.3.3.**
 9. **The Q4 dirfd upgrade (deferred, tracked, documented at its three sites):**
    take the destructive steps `renameat`/`unlinkat`-relative to a held parent
    descriptor. Closes the residual path-relookup half of the POSIX window;
    needs a fd-relative reimplementation of recursive removal. Fable endorsed
    the deferral with evidence; the remaining window is adversary-only.
-10. **L6 (deferred, tracked):** `movefs::copy_tree` and `hash::disk_size` are
-   still recursive where `hash::walk` was deliberately made iterative. A
-   consistency defect against the codebase's own stated reasoning; it needs a
-   pathological depth to bite, and `disk_size` runs in `status`/`list`.
+10. ~~**L6:** `movefs::copy_tree` and `hash::disk_size` recursive~~ —
+    **done in 0.3.3**, each with a small-stack deep-tree test that aborts
+    the recursive form.
 
 ## History
 
