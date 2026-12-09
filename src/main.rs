@@ -74,7 +74,7 @@ enum Command {
     /// Finish an item. With --outcome deleted, the only verb that destroys.
     Close(CloseArgs),
     /// One-screen summary of the vault.
-    Status,
+    Status(StatusArgs),
     /// Rebuild the derived SQLite ledger from the manifests on disk.
     Reindex(ReindexArgs),
     /// Print every law this tool enforces.
@@ -120,6 +120,10 @@ struct ListArgs {
     /// List db/ instead of inbox/.
     #[arg(long, group = "which")]
     db: bool,
+
+    /// Machine-readable output: one JSON object instead of the human page.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -129,6 +133,18 @@ struct RestoreArgs {
     /// Restore somewhere else, when the original path is occupied or gone.
     #[arg(long)]
     to: Option<PathBuf>,
+
+    /// Verify the payload and report where it would land, without moving
+    /// anything. Every refusal that applies to a real restore applies here.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Args, Debug)]
+struct StatusArgs {
+    /// Machine-readable output: one JSON object instead of the human page.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -281,13 +297,14 @@ fn run(cli: Cli, style: Style) -> Result<(), Error> {
             } else {
                 State::Inbox
             };
-            cmd::list::run(&ctx, state)
+            cmd::list::run(&ctx, state, args.json)
         }
         Command::Restore(args) => cmd::restore::run(
             &ctx,
             cmd::restore::Args {
                 item: args.item,
                 to: args.to,
+                dry_run: args.dry_run,
             },
         ),
         Command::Hold(args) => cmd::close::hold(&ctx, &args.item),
@@ -299,7 +316,7 @@ fn run(cli: Cli, style: Style) -> Result<(), Error> {
                 approved: args.approved,
             },
         ),
-        Command::Status => cmd::status::run(&ctx),
+        Command::Status(args) => cmd::status::run(&ctx, args.json),
         Command::Reindex(args) => cmd::reindex::run(&ctx, args.drop),
         Command::Laws => unreachable!("handled before the vault is opened"),
     }

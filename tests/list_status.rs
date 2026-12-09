@@ -185,3 +185,88 @@ fn an_unusable_vault_root_fails_cleanly_rather_than_panicking() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("absolute path"));
 }
+
+#[test]
+fn list_json_on_an_empty_vault_is_still_one_json_object() {
+    let vault = TestVault::new("list-json-empty");
+    let out = vault.run(["list", "--json"]);
+    out.assert_ok();
+    let body = out.stdout.trim();
+    assert!(body.starts_with('{') && body.ends_with('}'), "{body}");
+    assert!(body.contains("\"state\":\"inbox\""), "{body}");
+    assert!(body.contains("\"items\":[]"), "{body}");
+    assert_eq!(out.stdout.lines().count(), 1, "one line, not a page");
+}
+
+#[test]
+fn list_json_carries_the_fields_and_escapes_them() {
+    let vault = TestVault::new("list-json");
+    vault.write("a.txt", "hello");
+    vault
+        .run(["put", "a.txt", "--reason", "say \"hi\"\nthen tidy up"])
+        .assert_ok();
+    let item = vault.only_item("inbox");
+
+    let out = vault.run(["list", "--json"]);
+    out.assert_ok();
+    assert_eq!(out.stdout.lines().count(), 1, "one line:\n{}", out.stdout);
+    assert!(
+        out.stdout.contains(&format!("\"item\":\"{item}\"")),
+        "{}",
+        out.stdout
+    );
+    assert!(out.stdout.contains("\"payload_bytes\":5"), "{}", out.stdout);
+    assert!(out.stdout.contains("\"manifest\":\"ok\""), "{}", out.stdout);
+    // The quote and the newline in the reason arrive escaped, so a parser —
+    // not a human squinting at columns — is the way in.
+    assert!(
+        out.stdout.contains("say \\\"hi\\\""),
+        "quotes must be escaped:\n{}",
+        out.stdout
+    );
+    assert!(
+        !out.stdout.contains("\"reason\":\"say \""),
+        "an unescaped quote would break the object:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("\"index_stale\":false"),
+        "a fresh put keeps the index in step:\n{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn status_json_summarizes_the_vault_as_numbers() {
+    let vault = TestVault::new("status-json");
+    vault.write("a.txt", "hello");
+    vault.run(["put", "a.txt", "--reason", "x"]).assert_ok();
+
+    let out = vault.run(["status", "--json"]);
+    out.assert_ok();
+    assert_eq!(out.stdout.lines().count(), 1, "one line:\n{}", out.stdout);
+    assert!(out.stdout.contains("\"total_items\":1"), "{}", out.stdout);
+    // Status bytes count whole item directories (manifest included), exactly
+    // as the human page does — so the number is present, numeric, and more
+    // than the 5 payload bytes.
+    assert!(
+        out.stdout.contains("\"total_bytes\":") && !out.stdout.contains("\"total_bytes\":5"),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("\"inbox\":{\"items\":1"),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("\"index\":{\"state\":\"in-step\""),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("\"oldest_inbox\":{\"item\":"),
+        "{}",
+        out.stdout
+    );
+}

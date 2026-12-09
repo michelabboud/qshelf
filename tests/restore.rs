@@ -168,3 +168,60 @@ fn restoring_into_a_directory_that_no_longer_exists_refuses_with_advice() {
         "the refusal must offer a way forward"
     );
 }
+
+#[test]
+fn dry_run_verifies_without_moving_anything() {
+    let vault = TestVault::new("restore-dry-run");
+    vault.write("a.txt", "come back soon");
+    vault.run(["put", "a.txt", "--reason", "x"]).assert_ok();
+    let item = vault.only_item("inbox");
+    let origin = vault.work.join("a.txt");
+    assert!(!origin.exists());
+
+    let out = vault.run(["restore", &item, "--dry-run"]);
+    out.assert_ok();
+    assert!(
+        out.stdout.contains("dry-run") && out.stdout.contains("nothing was moved"),
+        "the dry run must say what it did not do:\n{}",
+        out.stdout
+    );
+    assert!(!origin.exists(), "a dry run must not restore the file");
+    assert_eq!(vault.only_item("inbox"), item, "the item must stay put");
+    assert!(
+        vault.payload_path("inbox", &item, "a.txt").exists(),
+        "the payload must stay in the vault"
+    );
+
+    // And the real restore still works afterwards.
+    vault.run(["restore", &item]).assert_ok();
+    assert_eq!(std::fs::read_to_string(&origin).unwrap(), "come back soon");
+}
+
+#[test]
+fn dry_run_refuses_a_tampered_payload_like_a_real_restore() {
+    let vault = TestVault::new("restore-dry-run-tamper");
+    vault.write("a.txt", "precious");
+    vault.run(["put", "a.txt", "--reason", "x"]).assert_ok();
+    let item = vault.only_item("inbox");
+    std::fs::write(vault.payload_path("inbox", &item, "a.txt"), "tampered").unwrap();
+
+    vault
+        .run(["restore", &item, "--dry-run"])
+        .assert_integrity("payload-integrity");
+    assert_eq!(vault.only_item("inbox"), item);
+}
+
+#[test]
+fn dry_run_refuses_an_occupied_destination() {
+    let vault = TestVault::new("restore-dry-run-occupied");
+    vault.write("a.txt", "the original");
+    vault.run(["put", "a.txt", "--reason", "x"]).assert_ok();
+    let item = vault.only_item("inbox");
+    // Something new now sits at the destination.
+    vault.write("a.txt", "someone else's new file");
+
+    vault
+        .run(["restore", &item, "--dry-run"])
+        .assert_refused("never-overwrite");
+    assert_eq!(vault.only_item("inbox"), item);
+}

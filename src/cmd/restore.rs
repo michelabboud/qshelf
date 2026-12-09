@@ -22,6 +22,10 @@ use crate::vault::State;
 pub struct Args {
     pub item: String,
     pub to: Option<PathBuf>,
+    /// Verify and report, then stop before the move. Every refusal that
+    /// applies to a real restore applies here too — the point is to learn
+    /// "would this work, and where would it land" without committing.
+    pub dry_run: bool,
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
@@ -104,6 +108,18 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         ),
     );
     detail(style, "to", &destination.display().to_string());
+
+    // Dry run stops here, after every validation and refusal above has had
+    // its say: the payload is verified, the destination is proven free, and
+    // nothing has moved, been recorded, or been announced.
+    if args.dry_run {
+        detail(
+            style,
+            "dry-run",
+            "verified only — nothing was moved; remove --dry-run to restore",
+        );
+        return Ok(());
+    }
 
     // ---- Phase 2: the move back, alone -----------------------------------
     // The authorisation re-derives the payload's shape and compares it with

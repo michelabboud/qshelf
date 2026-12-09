@@ -94,6 +94,32 @@ pub fn detail(style: &Style, label: &str, value: &str) {
     println!("  {} {value}", style.dim(&format!("{label:<LABEL_WIDTH$}")));
 }
 
+/// A JSON string literal, quoted and escaped. Hand-rolled on purpose: the
+/// dependency set is vetted and closed (four crates), and two read-only
+/// verbs emitting flat objects do not reopen it. Escaping is the whole job —
+/// a quarantined path or reason may contain quotes, backslashes, and
+/// newlines (qshelf names all three happily), and unescaped output from
+/// `list --json` would be worse than no JSON at all.
+pub fn json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// A detail line whose label wants attention rather than recession.
 pub fn note(style: &Style, label: &str, value: &str) {
     println!(
@@ -121,5 +147,17 @@ mod tests {
     #[test]
     fn hostname_is_always_something() {
         assert!(!hostname().is_empty());
+    }
+
+    #[test]
+    fn json_strings_escape_what_breaks_json() {
+        assert_eq!(json_string("plain"), "\"plain\"");
+        assert_eq!(json_string("say \"hi\""), "\"say \\\"hi\\\"\"");
+        assert_eq!(json_string("a\\b"), "\"a\\\\b\"");
+        assert_eq!(json_string("one\ntwo\rthree\t"), "\"one\\ntwo\\rthree\\t\"");
+        assert_eq!(json_string("a\u{1}b"), "\"a\\u0001b\"");
+        // Unicode passes through: JSON text is Unicode, and escaping it into
+        // \uXXXX would be correct but needless noise in paths people read.
+        assert_eq!(json_string("café"), "\"café\"");
     }
 }
