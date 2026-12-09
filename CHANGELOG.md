@@ -5,6 +5,17 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## [0.3.7] — 2026-12-09
+
+### Fixed
+
+- **`status` no longer loops forever when manifests are unreadable.** When
+  the index gap is exactly the items whose manifests do not parse, status
+  now names them ("N unreadable manifests cannot be indexed; repair them,
+  then `qshelf reindex`") instead of repeating "STALE; run `qshelf
+  reindex`" for a gap reindex cannot close. JSON gains
+  `index.unreadable_manifests`.
+
 ## [0.3.6] — 2026-12-09
 
 ### Fixed
@@ -801,6 +812,7 @@ has no `--force` escape, which is deliberate.
   `INDEX.md`. The vault is local by law, which keeps us clear of NFS `flock`
   unreliability.
 
+[0.3.7]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.7
 [0.3.6]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.6
 [0.3.5]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.5
 [0.3.4]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.4
