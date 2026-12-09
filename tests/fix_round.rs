@@ -541,8 +541,11 @@ fn q10_restore_to_records_the_real_destination_durably() {
         .assert_ok();
 
     let manifest = vault.manifest("closed", &item);
+    // Manifest fields escape backslashes, so search the escaped spelling
+    // on Windows (a no-op replacement on Unix).
+    let needle = elsewhere.display().to_string().replace('\\', "\\\\");
     assert!(
-        manifest.contains(&elsewhere.display().to_string()),
+        manifest.contains(&needle),
         "the manifest must say where it went:\n{manifest}"
     );
     assert!(manifest.contains("- outcome: restored"), "{manifest}");

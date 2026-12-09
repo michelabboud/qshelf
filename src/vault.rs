@@ -606,30 +606,46 @@ impl Vault {
                 dest.display()
             )));
         }
-        // Q4: fd-relative between the two held state directories, so a
-        // swapped state-dir component cannot redirect the move. The
-        // dest-exists check above stays advisory (renameat onto a non-empty
-        // directory fails anyway; onto an empty one it replaces — which is
-        // why an occupied destination is refused before, not after).
-        let renamed = (|| {
+        // Q4: fd-relative (Unix) between the two held state directories,
+        // so a swapped state-dir component cannot redirect the move; and
+        // NO-REPLACE, so the dest-exists check above is only a fast path:
+        // two lanes racing the same item cannot both move it into an
+        // occupied destination (measured on Windows, where a plain
+        // MoveFileEx let both lanes report success).
+        let outcome = (|| {
             let (src_parent, src_name) = crate::fsident::open_parent(&item.dir)?;
             let (dst_parent, dst_name) = crate::fsident::open_parent(&dest)?;
-            crate::fsident::rename_at(&src_parent, &src_name, &dst_parent, &dst_name)
+            crate::fsident::rename_noreplace_at(&src_parent, &src_name, &dst_parent, &dst_name)
         })();
-        if let Err(e) = renamed {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                return Err(Error::env(self.explain_vanished(item, state)));
+        match outcome {
+            Ok((crate::platform::RenameOutcome::Renamed, _)) => Ok(Item {
+                name: item.name.clone(),
+                state,
+                dir: dest,
+            }),
+            Ok((crate::platform::RenameOutcome::Occupied, _)) => {
+                if item.dir.exists() {
+                    Err(Error::env(format!(
+                        "{} already exists — refusing to merge two items",
+                        dest.display()
+                    )))
+                } else {
+                    Err(Error::env(self.explain_vanished(item, state)))
+                }
             }
-            return Err(Error::io(
+            Ok((crate::platform::RenameOutcome::CrossDevice, _)) => Err(Error::env(format!(
+                "{} and {} are on different filesystems — state directories share one by construction, so one of them was replaced",
+                item.dir.display(),
+                dest.display()
+            ))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(Error::env(self.explain_vanished(item, state)))
+            }
+            Err(e) => Err(Error::io(
                 format!("moving {} to {}", item.dir.display(), dest.display()),
                 e,
-            ));
+            )),
         }
-        Ok(Item {
-            name: item.name.clone(),
-            state,
-            dir: dest,
-        })
     }
 
     /// If `e` was caused by the item's directory disappearing mid-operation,

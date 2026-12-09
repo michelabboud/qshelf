@@ -27,7 +27,7 @@ fn a_restored_file_returns_byte_identical_and_the_item_closes() {
     // The printed landing path is the RESOLVED destination: on macOS the
     // harness work dir sits under /var/folders, and resolving it yields the
     // /private/var… spelling. Compare canonical to canonical.
-    let resolved = std::fs::canonicalize(&restored).unwrap();
+    let resolved = qshelf::platform::canonicalize(&restored).unwrap();
     assert_eq!(out.last_stdout_line(), resolved.display().to_string());
 
     // The item moved to closed/, its manifest survived, its payload did not.

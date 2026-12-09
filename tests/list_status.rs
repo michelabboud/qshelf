@@ -322,8 +322,11 @@ fn status_disk_lists_largest_items_first() {
     let out = vault.run(["status", "--disk"]);
     out.assert_ok();
     assert!(out.stdout.contains("largest items:"), "{}", out.stdout);
-    let big_pos = out.stdout.find("_big_").expect("big item listed");
-    let small_pos = out.stdout.find("_small_").expect("small item listed");
+    // Search only the breakdown: the "oldest in inbox" line names the small
+    // item earlier in the page, which would win a whole-output find.
+    let section = &out.stdout[out.stdout.find("largest items:").unwrap()..];
+    let big_pos = section.find("_big_").expect("big item listed");
+    let small_pos = section.find("_small_").expect("small item listed");
     assert!(big_pos < small_pos, "largest first:\n{}", out.stdout);
 
     let out = vault.run(["status", "--disk", "--json"]);

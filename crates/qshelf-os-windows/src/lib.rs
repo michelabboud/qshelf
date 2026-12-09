@@ -15,7 +15,6 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::mem::MaybeUninit;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
@@ -26,14 +25,13 @@ use windows_sys::Win32::Foundation::{
     GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSecurityDescriptorToStringSecurityDescriptorW, EXPLICIT_ACCESS_W, GRANT_ACCESS,
-    GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SDDL_REVISION_1, SE_FILE_OBJECT, SetEntriesInAclW,
-    SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
+    SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
 use windows_sys::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_DESCRIPTOR,
-    SetSecurityDescriptorDacl,
+    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, DeleteFileW,
@@ -465,12 +463,76 @@ pub fn remove_at(parent: &DirHandle, name: &OsStr) -> io::Result<()> {
 
 /// Set `path`'s DACL to a single grant: full control to its owner, no
 /// inheritance. The Windows spelling of 0700/0600.
+///
+/// The grant is written as SDDL with the **Owner Rights** SID (`OW`):
+/// that ACE resolves to whoever owns the object at access-check time, so
+/// the DACL cannot accidentally name a different user than the file's
+/// owner (and needs no SID plumbing of our own). SYSTEM is granted too —
+/// kernel-level either way, and several servicing tools expect it.
 fn set_owner_only_dacl(path: &Path) -> io::Result<()> {
+    let w = wide(path);
+    let sddl = wide_text("D:P(A;;FA;;;OW)(A;;FA;;;SY)");
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `sddl` is NUL-terminated and outlives the call; `sd` is
+    // freed with LocalFree below on every path.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(last_error());
+    }
+    let result = (|| {
+        let mut present: windows_sys::core::BOOL = 0;
+        let mut dacl: *mut ACL = null_mut();
+        let mut defaulted: windows_sys::core::BOOL = 0;
+        // SAFETY: `sd` outlives the call; the DACL pointer stays owned by
+        // `sd` and is only handed to SetNamedSecurityInfoW, which copies
+        // what it needs.
+        if unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) } == 0
+            || dacl.is_null()
+        {
+            return Err(last_error());
+        }
+        let rc = unsafe {
+            SetNamedSecurityInfoW(
+                w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                dacl,
+                null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        Ok(())
+    })();
+    unsafe {
+        LocalFree(sd);
+    }
+    result
+}
+
+fn wide_text(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// This object's owner as an SID string (`S-1-5-21-...`), for comparing
+/// against ACE principals in [`sddl_allows_owner_only`]: a DACL written
+/// with the owner's own SID (by us in older builds, or by other tools)
+/// renders that SID literally, not as `OW`.
+fn owner_sid_string(path: &Path) -> io::Result<String> {
     let w = wide(path);
     let mut owner: PSID = null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
-    // SAFETY: out-pointers are valid; `owner` points into `sd`, which is
-    // freed (LocalFree) only after the DACL is set.
+    // SAFETY: out-pointers are valid; both allocations are freed below.
     let rc = unsafe {
         GetNamedSecurityInfoW(
             w.as_ptr(),
@@ -486,65 +548,31 @@ fn set_owner_only_dacl(path: &Path) -> io::Result<()> {
     if rc != 0 {
         return Err(io::Error::from_raw_os_error(rc as i32));
     }
-    let result = set_dacl_from_owner(&w, owner);
+    let mut text: PWSTR = null_mut();
+    // SAFETY: `owner` points into `sd`, which outlives the call.
+    let ok = unsafe { ConvertSidToStringSidW(owner, &mut text) };
+    if ok == 0 {
+        let err = last_error();
+        unsafe {
+            LocalFree(sd);
+        }
+        return Err(err);
+    }
+    // SAFETY: `text` is a NUL-terminated wide string from the API.
+    let out = unsafe {
+        let mut len = 0;
+        while *text.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(text, len);
+        let out = String::from_utf16_lossy(slice);
+        LocalFree(text as *mut std::ffi::c_void);
+        out
+    };
     unsafe {
         LocalFree(sd);
     }
-    result
-}
-
-fn set_dacl_from_owner(w: &[u16], owner: PSID) -> io::Result<()> {
-    let explicit = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS,
-        grfAccessMode: GRANT_ACCESS,
-        grfInheritance: 0,
-        Trustee: TRUSTEE_W {
-            pMultipleTrustee: null_mut(),
-            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
-            TrusteeForm: TRUSTEE_IS_SID,
-            TrusteeType: TRUSTEE_IS_USER,
-            ptstrName: owner as PWSTR,
-        },
-    };
-    let mut new_acl: *mut ACL = null_mut();
-    // SAFETY: `explicit` outlives the call; old ACL null = build fresh.
-    let rc = unsafe { SetEntriesInAclW(1, &explicit, null_mut(), &mut new_acl) };
-    if rc != 0 {
-        return Err(io::Error::from_raw_os_error(rc as i32));
-    }
-    let result = (|| {
-        let mut raw_sd = MaybeUninit::<SECURITY_DESCRIPTOR>::uninit();
-        let sd_ptr = raw_sd.as_mut_ptr() as PSECURITY_DESCRIPTOR;
-        // SAFETY: `raw_sd` is valid storage for the descriptor and
-        // outlives every call below; `new_acl` is freed by the caller
-        // wrapper after SetNamedSecurityInfoW has consumed it.
-        unsafe {
-            if InitializeSecurityDescriptor(sd_ptr, 1) == 0 {
-                // SECURITY_DESCRIPTOR_REVISION
-                return Err(last_error());
-            }
-            if SetSecurityDescriptorDacl(sd_ptr, 1, new_acl, 0) == 0 {
-                return Err(last_error());
-            }
-            let rc = SetNamedSecurityInfoW(
-                w.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                new_acl,
-                null_mut(),
-            );
-            if rc != 0 {
-                return Err(io::Error::from_raw_os_error(rc as i32));
-            }
-        }
-        Ok(())
-    })();
-    unsafe {
-        LocalFree(new_acl as *mut std::ffi::c_void);
-    }
-    result
+    Ok(out)
 }
 
 /// Set owner-only access on `path`: an inheritance-blocked DACL granting
@@ -556,8 +584,9 @@ pub fn set_owner_only(path: &Path, _is_dir: bool) -> io::Result<()> {
 
 /// Whether `path`'s DACL grants anything to anyone but its owner (and
 /// SYSTEM, which is kernel-level either way). Read through the SDDL
-/// string form: an allow ACE whose principal is neither `OW` nor `SY`
-/// means the vault is not owner-only.
+/// string form: an allow ACE whose principal is neither the Owner
+/// Rights SID, the owner's own SID, nor SYSTEM means the vault is not
+/// owner-only.
 pub fn owner_only_ok(path: &Path) -> io::Result<bool> {
     let w = wide(path);
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
@@ -605,11 +634,12 @@ pub fn owner_only_ok(path: &Path) -> io::Result<bool> {
         LocalFree(text as *mut std::ffi::c_void);
         out
     };
-    Ok(sddl_allows_owner_only(&sddl))
+    let owner = owner_sid_string(path)?;
+    Ok(sddl_allows_owner_only(&sddl, &owner))
 }
 
 /// The SDDL check behind [`owner_only_ok`], kept pure for testing.
-fn sddl_allows_owner_only(sddl: &str) -> bool {
+fn sddl_allows_owner_only(sddl: &str, owner: &str) -> bool {
     // ACEs are parenthesised, `;`-separated: type;flags;rights;obj;
     // inherit;principal. `OA` is an allow that applies to objects the
     // ACE governs (a directory's children) — it grants access exactly
@@ -625,11 +655,11 @@ fn sddl_allows_owner_only(sddl: &str) -> bool {
         match typ {
             "A" | "OA" => {
                 saw_allow = true;
-                if principal != "OW" && principal != "SY" {
+                if principal != "OW" && principal != "SY" && principal != owner {
                     return false;
                 }
             }
-            "D" | "OD" if principal == "OW" => return false,
+            "D" | "OD" if principal == "OW" || principal == owner => return false,
             _ => {}
         }
     }
@@ -1001,16 +1031,34 @@ mod tests {
 
     #[test]
     fn sddl_owner_only_check_reads_principals() {
-        assert!(sddl_allows_owner_only("D:P(A;;FA;;;OW)"));
-        assert!(sddl_allows_owner_only("D:P(A;;FA;;;OW)(A;;FA;;;SY)"));
-        assert!(!sddl_allows_owner_only("D:P(A;;FA;;;OW)(A;;0x1200a9;;;AU)"));
-        assert!(!sddl_allows_owner_only("D:(A;;FA;;;WD)"));
-        assert!(!sddl_allows_owner_only("D:"));
+        let owner = "S-1-5-21-1-2-3-1001";
+        assert!(sddl_allows_owner_only("D:P(A;;FA;;;OW)", owner));
+        assert!(sddl_allows_owner_only("D:P(A;;FA;;;OW)(A;;FA;;;SY)", owner));
+        assert!(sddl_allows_owner_only(
+            "D:P(A;;FA;;;S-1-5-21-1-2-3-1001)",
+            owner
+        ));
+        assert!(!sddl_allows_owner_only(
+            "D:P(A;;FA;;;OW)(A;;0x1200a9;;;AU)",
+            owner
+        ));
+        assert!(!sddl_allows_owner_only("D:(A;;FA;;;WD)", owner));
+        assert!(!sddl_allows_owner_only("D:", owner));
         // Object ACEs grant/narrow exactly like plain ACEs.
-        assert!(!sddl_allows_owner_only("D:P(OA;;FA;;;AU)"));
-        assert!(sddl_allows_owner_only("D:P(A;;FA;;;OW)(OD;;FA;;;WD)"));
+        assert!(!sddl_allows_owner_only("D:P(OA;;FA;;;AU)", owner));
+        assert!(sddl_allows_owner_only(
+            "D:P(A;;FA;;;OW)(OD;;FA;;;WD)",
+            owner
+        ));
         // A deny aimed at the owner locks the owner out of their vault.
-        assert!(!sddl_allows_owner_only("D:P(OD;;FA;;;OW)(A;;FA;;;SY)"));
+        assert!(!sddl_allows_owner_only(
+            "D:P(OD;;FA;;;OW)(A;;FA;;;SY)",
+            owner
+        ));
+        assert!(!sddl_allows_owner_only(
+            "D:P(A;;FA;;;SY)(OD;;FA;;;S-1-5-21-1-2-3-1001)",
+            owner
+        ));
     }
 
     #[test]

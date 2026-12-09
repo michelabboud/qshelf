@@ -183,9 +183,9 @@ jobs:
       - name: cargo test (${{ matrix.profile }})
         run: |
           if [ "${{ matrix.profile }}" = "release" ]; then
-            cargo test --all-targets --release --no-fail-fast
+            cargo test --workspace --all-targets --release --no-fail-fast
           else
-            cargo test --all-targets --no-fail-fast
+            cargo test --workspace --all-targets --no-fail-fast
           fi
         shell: bash
 
@@ -217,7 +217,7 @@ jobs:
           echo "MSRV=${msrv}" >> "$GITHUB_ENV"
 
       - name: cargo check on the MSRV
-        run: cargo "+${MSRV}" check --all-targets
+        run: cargo "+${MSRV}" check --workspace --all-targets
 
       - name: cargo check the Windows crate on the MSRV
         run: |
