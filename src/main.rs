@@ -83,6 +83,9 @@ enum Command {
     Report(ReportArgs),
     /// Print shell completions for this CLI to stdout.
     Completions(CompletionsArgs),
+    /// Copy a database into db/ (SQLite file, or --pg with pg_dump). The
+    /// source is never moved or written.
+    Db(DbArgs),
     /// Rebuild the derived SQLite ledger from the manifests on disk.
     Reindex(ReindexArgs),
     /// Print every law this tool enforces.
@@ -165,6 +168,33 @@ struct ReindexArgs {
     /// tables. Use this when the file itself is damaged or from a newer qshelf.
     #[arg(long)]
     drop: bool,
+}
+
+#[derive(Args, Debug)]
+struct DbArgs {
+    /// SQLite database file to copy into db/.
+    #[arg(conflicts_with = "pg")]
+    source: Option<String>,
+
+    /// PostgreSQL database to dump with pg_dump (custom format).
+    #[arg(long)]
+    pg: Option<String>,
+
+    /// PostgreSQL host (passed to pg_dump; PGHOST also works).
+    #[arg(long)]
+    host: Option<String>,
+
+    /// PostgreSQL port.
+    #[arg(long)]
+    port: Option<String>,
+
+    /// PostgreSQL user (passed to pg_dump; PGUSER also works).
+    #[arg(long)]
+    user: Option<String>,
+
+    /// Why this copy is being taken — recorded beside it in INDEX.md.
+    #[arg(long)]
+    reason: String,
 }
 
 #[derive(Args, Debug)]
@@ -425,6 +455,17 @@ fn run(cli: Cli, style: Style) -> Result<(), Error> {
                 since: args.since,
                 until: args.until,
                 json: args.json,
+            },
+        ),
+        Command::Db(args) => cmd::db::run(
+            &ctx,
+            cmd::db::Args {
+                source: args.source,
+                pg: args.pg,
+                host: args.host,
+                port: args.port,
+                user: args.user,
+                reason: args.reason,
             },
         ),
         Command::Reindex(args) => cmd::reindex::run(&ctx, args.drop),

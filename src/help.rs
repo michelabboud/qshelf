@@ -145,6 +145,10 @@ pub fn front_door(s: &Style, unicode: bool, vault: &str) -> String {
             "qshelf review",
             "walk shelved items one at a time: restore, hold, or leave",
         ),
+        (
+            "qshelf db <SOURCE> | --pg <DATABASE>",
+            "a consistent copy of a database into db/ — source untouched",
+        ),
         ("qshelf restore <ITEM>", "put it back; never overwrites"),
         (
             "qshelf hold <ITEM>",
@@ -265,6 +269,7 @@ mod tests {
             "reindex",
             "laws",
             "completions",
+            "db",
         ] {
             assert!(
                 out.contains(&format!("qshelf {verb}")),

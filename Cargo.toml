@@ -26,7 +26,7 @@ sha2 = "0.11.0"
 # compiles a vendored SQLite, so no system libsqlite3 is needed at runtime —
 # it costs a C compiler at build time. Vetted 2026-08-15:
 # docs/reports/0004-rusqlite-vetting.md.
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "backup"] }
 # `renameat2(RENAME_NOREPLACE)` and O_NOFOLLOW — the kernel primitives std does
 # not expose. Already in the tree transitively, so this costs nothing new.
 # Vetted 2026-08-15: docs/reports/0005-libc-vetting.md.
@@ -34,6 +34,11 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 # SUPPORTED PLATFORM: Linux. Other Unixes compile and use the documented
 # claim-and-verify fallback, but are untested — see the report.
 libc = "0.2.189"
+
+# Tests build real SQLite fixtures through the same already-vetted crate
+# (no new crates enter the tree via dev-dependencies).
+[dev-dependencies]
+rusqlite = { version = "0.43.0", features = ["bundled", "backup"] }
 
 [profile.release]
 # A safety tool must not silently wrap an integer or skip a bounds check just

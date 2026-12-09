@@ -134,16 +134,19 @@ next version, for Michel to pick from.
 1. **Fill in the telefox `args` template** once telefox grows a CLI. No qshelf
    change is needed — write the template into `config.toml` and append the
    captured `--help` to `docs/reports/0003-telefox-fixture.md`.
+   **Re-checked 2026-12-09: still blocked upstream.** telefox has no
+   warn-sender binary (the facade crate is library-only; only
+   telefox-selftest has a `main`). Nothing to capture yet.
 2. ~~**`qshelf review`**~~ — **done in 0.3.5** (stdin-driven walk; restore,
    hold, leave, quit; no delete answer).
 3. ~~**`qshelf query`**~~ — **done in 0.3.4** (by system, task, state,
    outcome, date window; `--json` too).
 4. ~~**Close-out report output** — `qshelf report --since <date>`~~ —
    **done in 0.3.4**, from the manifests so it cannot drift.
-5. **Database flows (§3)** — `qshelf db` for `sqlite3 .backup` and `pg_dump`
-   copies into `db/`. Each needs its own safety analysis first; a dump of a
-   live database is not a quarantine of it, and mai's PostgreSQL is out of
-   bounds without Michel's nod.
+5. ~~**Database flows (§3)**~~ — **done in 0.4.0** (approved 2026-12-09
+   including the mai PostgreSQL nod; dump-only, never writes): `qshelf db`
+   for SQLite online-backup and `pg_dump` copies into `db/`, verified in
+   staging before publish, source untouched.
 6. **Vault size accounting and reporting** — `status --disk` with per-item
    breakdown, for the close-out line a large quarantine is supposed to
    generate.

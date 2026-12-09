@@ -112,6 +112,7 @@ load-bearing. `QSHELF_ASCII=1` swaps the block art for a plain wordmark.
 | `list [--held\|--closed\|--db]` | What is set aside: item, origin, age, payload size, reason. |
 | `review [--state inbox\|held]` | Walk shelved items one item at a time: restore, hold, or leave. The close-out pass, without three commands per item. Never offers deletion. |
 | `restore <ITEM> [--to <PATH>] [--dry-run]` | Verify the payload against its manifest and move it back. Never overwrites. `--dry-run` verifies and reports without moving. |
+| `db <SOURCE> \|--pg <DATABASE> --reason <TEXT>` | A consistent copy of a database into `db/` (SQLite online backup or `pg_dump`), verified before publish. Source untouched. |
 | `hold <ITEM>` | Reviewed, deliberately kept quarantined, still recoverable. |
 | `close <ITEM> --outcome deleted --approved <TEXT>` | The only verb that destroys anything. Refuses without an attestation naming Michel. |
 | `status` | The whole vault on one screen: counts, sizes, index state, warning channel. `--json` for agents. |

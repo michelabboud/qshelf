@@ -201,6 +201,24 @@ Refusals: `item-must-exist`, `item-state` (closed item, or empty payload),
 `payload-integrity`, `never-overwrite` (something already occupies the
 destination — pass `--to` instead of ever overwriting it).
 
+### `db`
+
+`qshelf db <sqlite-file> --reason "<why>"`
+`qshelf db --pg <DATABASE> [--host H] [--port N] [--user U] --reason "<why>"`
+
+Copies a database into `db/` — the source is never moved or written.
+SQLite goes through the Online Backup API (consistent against a live
+WAL writer, unlike `cp`) opened read-only; PostgreSQL goes through
+`pg_dump` in custom format. The copy is verified in staging first
+(integrity + per-table row counts against the source for SQLite;
+non-empty plus `pg_restore --list` for PostgreSQL) and published by
+rename onto a claimed name, then recorded in `INDEX.md` with its reason.
+Refusals: `/tmp`, vault-internal, `.git`, and symlinked sources (the
+`put` location laws), non-SQLite files, and database/host/user names
+that could be read as options. Restoring is your existing tooling's job
+(`sqlite3 <copy> .restore`, `pg_restore <copy>`) — qshelf makes the copy
+and proves it verifies; it does not restore for you.
+
 ### `hold`
 
 `qshelf hold <ITEM>`

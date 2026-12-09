@@ -7,6 +7,7 @@
 //! because the manifests, not the ledger, are the truth.
 
 pub mod close;
+pub mod db;
 pub mod list;
 pub mod put;
 pub mod query;

@@ -10,6 +10,11 @@ Verified live: `cargo audit` clean, full suite green in debug and release
 (205 tests). The vetting below is the 2026-08-15 record and is kept as
 written; its pin (`0.40.2`) is superseded by this note.
 
+**Feature note 2026-12-09:** the `backup` feature (SQLite Online Backup API,
+used by `qshelf db`) is enabled on the same pin. It adds no crates
+(`backup = []` in rusqlite's own feature table, verified live) and no new
+unsafe surface beyond rusqlite's existing FFI. Audit stays clean.
+
 **Vetted:** 2026-08-15 · **Toolchain:** Rust 1.95, edition 2024, Linux ·
 **Decision recorded in:** [ADR 0004](../adr/0004-derived-ledger.md)
 
