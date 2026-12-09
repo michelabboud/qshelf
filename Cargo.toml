@@ -4,7 +4,7 @@ name = "qshelf"
 # and the git tag is derived from it. `cargo install` reads THIS field, not
 # VERSION, so a drift here makes every installed binary misreport itself
 # (that was the 0.2.2 defect). CI gates all three against each other.
-version = "0.3.4"
+version = "0.3.5"
 edition = "2024"
 rust-version = "1.89"
 authors = ["Michel Abboud <29182417+michelabboud@users.noreply.github.com>"]

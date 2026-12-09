@@ -5,6 +5,17 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## [0.3.5] — 2026-12-09
+
+### Added
+
+- **`qshelf review`** — walk `inbox/` one item at a time at close-out:
+  provenance, age, size, and reason on screen, then restore, hold, leave,
+  or quit, answered from stdin (a terminal and a piped script drive
+  identical code). Refusals are reported and the walk continues; EOF stops
+  with the remainder left in place. Items with unreadable manifests offer
+  leave/quit only. There is no delete answer, by design.
+
 ## [0.3.4] — 2026-12-09
 
 ### Added
@@ -776,6 +787,7 @@ has no `--force` escape, which is deliberate.
   `INDEX.md`. The vault is local by law, which keeps us clear of NFS `flock`
   unreliability.
 
+[0.3.5]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.5
 [0.3.4]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.4
 [0.3.3]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.3
 [0.3.2]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.2

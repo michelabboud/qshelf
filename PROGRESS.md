@@ -2,8 +2,9 @@
 
 **Held, 2026-10-03:** the macOS version is paused. Michel: "pause the macos version for now." The concurrency finding in [report 0006](docs/reports/0006-macos-concurrency-open-finding.md) stays open, the macOS CI job stays red on purpose, and that work resumes only when he says so. It does not gate Linux work.
 
-**Current version:** 0.3.4 (2026-12-09) · **Status:** **checkpointed
-`checkpoint/0.3.4`, not released.** 0.3.4 adds `qshelf query` and
+**Current version:** 0.3.5 (2026-12-09) · **Status:** **checkpointed
+`checkpoint/0.3.5`, not released.** 0.3.5 adds `qshelf review`. 0.3.4 adds
+`qshelf query` and
 `qshelf report`, and fixes the manifest parser never reading its own
 `task`/`system` line (every ledger row had both empty). 0.3.3 added
 `restore --dry-run`, `--json`, and the L6 iterative walks, and resumed
@@ -129,9 +130,8 @@ next version, for Michel to pick from.
 1. **Fill in the telefox `args` template** once telefox grows a CLI. No qshelf
    change is needed — write the template into `config.toml` and append the
    captured `--help` to `docs/reports/0003-telefox-fixture.md`.
-2. **`qshelf review`** — walk `inbox/` interactively at close-out, one item at
-   a time: restore, hold, or leave. The procedure's §5 step, which is currently
-   done by hand with three separate commands.
+2. ~~**`qshelf review`**~~ — **done in 0.3.5** (stdin-driven walk; restore,
+   hold, leave, quit; no delete answer).
 3. ~~**`qshelf query`**~~ — **done in 0.3.4** (by system, task, state,
    outcome, date window; `--json` too).
 4. ~~**Close-out report output** — `qshelf report --since <date>`~~ —
