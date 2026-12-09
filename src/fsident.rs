@@ -281,7 +281,9 @@ fn claim_and_rename_at(
             dst_fd,
             dst_c.as_ptr(),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::mode_t,
+            // u32 literal: variadic promotion wants c_uint (u32 on both
+            // platforms), while mode_t is u16 on macOS and rejects the call.
+            0o600u32,
         )
     };
     if handle_fd < 0 {
