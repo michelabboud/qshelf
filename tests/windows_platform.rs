@@ -37,7 +37,11 @@ fn a_loose_vault_dacl_is_tightened_with_a_warning() {
     // DACLs through the OS crate, never a shell): grant the built-in
     // Users group read, which is exactly an allow ACE for a non-owner.
     let status = std::process::Command::new("icacls")
-        .args([&vault.root, "/grant", "*S-1-5-32-545:R"])
+        .args([
+            vault.root.as_os_str(),
+            std::ffi::OsStr::new("/grant"),
+            std::ffi::OsStr::new("*S-1-5-32-545:R"),
+        ])
         .status()
         .expect("running icacls to loosen the fixture");
     assert!(status.success(), "icacls failed to loosen the fixture");
