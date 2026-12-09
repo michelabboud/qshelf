@@ -69,10 +69,10 @@ Requires Rust **1.89** or newer (`std::fs::File::lock` was stabilised there)
 and a C compiler at build time (the vendored SQLite). Nothing extra is needed
 at runtime.
 
-Four dependencies, each vetted: `clap` and `sha2`
+Five dependencies, each vetted: `clap`, `clap_complete`, and `sha2`
 ([report 0001](docs/reports/0001-dependency-vetting.md)), `rusqlite`
-([report 0004](docs/reports/0004-rusqlite-vetting.md)) and `libc`
-([report 0005](docs/reports/0005-libc-vetting.md)).
+([report 0004](docs/reports/0004-rusqlite-vetting.md)), `libc`
+([report 0005](docs/reports/0005-libc-vetting.md)) and `clap_complete` ([report 0007](docs/reports/0007-clap-complete-vetting.md)).
 
 **Supported platform: Linux.** Other Unixes compile and fall back to a
 documented, non-atomic no-replace path; CI exercises macOS, but Linux is the
@@ -118,6 +118,7 @@ load-bearing. `QSHELF_ASCII=1` swaps the block art for a plain wordmark.
 | `query [--system S] [--task T] [--state S] [--outcome X] [--since D] [--until D]` | Ask the derived index. Read-only; refuses without an index rather than faking one. |
 | `report --since <DATE> [--until <DATE>]` | The close-out "Quarantined" section, generated from the manifests so it cannot drift from the vault. |
 | `reindex [--drop]` | Rebuild the derived SQLite index from the manifests. |
+| `completions <SHELL>` | Print shell completions (bash/zsh/fish/powershell/elvish) generated from the CLI definition. |
 | `laws` | Every rule the tool enforces, and where it is written down. |
 
 Full walkthrough: [docs/guides/usage.md](docs/guides/usage.md).

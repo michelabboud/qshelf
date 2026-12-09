@@ -17,6 +17,9 @@ readme = "README.md"
 [dependencies]
 # Argument parsing. Vetted 2026-08-15 — see docs/reports/0001-dependency-vetting.md.
 clap = { version = "4.6.6", features = ["derive"] }
+# Shell completions generated from the clap tree (`qshelf completions`).
+# Vetted 2026-12-09 — see docs/reports/0007-clap-complete-vetting.md.
+clap_complete = "4.6.12"
 # SHA-256 for payload integrity. Same report.
 sha2 = "0.11.0"
 # The derived, rebuildable SQLite index (see `qshelf reindex`). `bundled`

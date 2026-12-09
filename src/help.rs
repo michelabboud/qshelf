@@ -130,6 +130,10 @@ pub fn front_door(s: &Style, unicode: bool, vault: &str) -> String {
             "the close-out \"Quarantined\" section, from the manifests",
         ),
         ("qshelf laws", "every law this tool enforces, and why"),
+        (
+            "qshelf completions <SHELL>",
+            "print shell completions (bash/zsh/fish/…) to stdout",
+        ),
     ] {
         let _ = writeln!(b, "  {} {}", col(s, cmd), s.dim(what));
     }
@@ -249,8 +253,18 @@ mod tests {
     fn every_verb_appears_on_the_front_door() {
         let out = front_door(&Style::plain(), false, "/tmp/vault");
         for verb in [
-            "put", "list", "restore", "hold", "close", "status", "review", "query", "report",
-            "reindex", "laws",
+            "put",
+            "list",
+            "restore",
+            "hold",
+            "close",
+            "status",
+            "review",
+            "query",
+            "report",
+            "reindex",
+            "laws",
+            "completions",
         ] {
             assert!(
                 out.contains(&format!("qshelf {verb}")),

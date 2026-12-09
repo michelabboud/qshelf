@@ -81,6 +81,8 @@ enum Command {
     Query(QueryArgs),
     /// Emit the close-out "Quarantined" section for a date window.
     Report(ReportArgs),
+    /// Print shell completions for this CLI to stdout.
+    Completions(CompletionsArgs),
     /// Rebuild the derived SQLite ledger from the manifests on disk.
     Reindex(ReindexArgs),
     /// Print every law this tool enforces.
@@ -163,6 +165,12 @@ struct ReindexArgs {
     /// tables. Use this when the file itself is damaged or from a newer qshelf.
     #[arg(long)]
     drop: bool,
+}
+
+#[derive(Args, Debug)]
+struct CompletionsArgs {
+    /// Which shell to generate for.
+    shell: clap_complete::Shell,
 }
 
 #[derive(Args, Debug)]
@@ -321,6 +329,16 @@ fn run(cli: Cli, style: Style) -> Result<(), Error> {
         return Ok(());
     }
 
+    // `Completions` needs no vault either: it is generated from the CLI
+    // definition alone, and a user installing completions on a fresh
+    // machine has no vault yet by definition.
+    if let Command::Completions(args) = &command {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        clap_complete::generate(args.shell, &mut cmd, "qshelf", &mut std::io::stdout());
+        return Ok(());
+    }
+
     let by = match &command {
         Command::Put(args) => args.by.clone(),
         _ => None,
@@ -410,7 +428,9 @@ fn run(cli: Cli, style: Style) -> Result<(), Error> {
             },
         ),
         Command::Reindex(args) => cmd::reindex::run(&ctx, args.drop),
-        Command::Laws => unreachable!("handled before the vault is opened"),
+        Command::Laws | Command::Completions(_) => {
+            unreachable!("handled before the vault is opened")
+        }
     }
 }
 

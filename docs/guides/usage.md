@@ -38,6 +38,11 @@ its own vendored SQLite rather than depending on whatever `libsqlite3` a
 machine happens to have. That cost is paid once, at build time. Running the
 installed binary needs nothing extra — the SQLite it built is linked in.
 
+Shell completions are generated from the CLI definition itself, so they
+cannot drift from the verbs: `qshelf completions bash >> ~/.bashrc`-style
+sourcing (or your shell's completions directory) for bash, zsh, fish,
+powershell, or elvish.
+
 ## Where the vault lives
 
 By default the vault is `~/.quarantine`, exactly as `QUARANTINE.md` §2
