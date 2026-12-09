@@ -2,10 +2,11 @@
 
 **Resumed, 2026-12-09:** the macOS pause (2026-10-03, Michel: "pause the macos version for now") was lifted at Michel's word in the 2026-12-09 backlog approval ("all approved please go ahead"). [Report 0006](docs/reports/0006-macos-concurrency-open-finding.md) is resolved: lead 1 confirmed in CI logs and fixed in the harness, lead 2 refuted by the lanes passing, and the follow-on platform assumptions (temp_dir-as-/tmp, non-UTF-8 creation, /var canonicalization, the `mode_t` compile) fixed as measured. The macOS CI jobs are green, debug and release.
 
-**Current version:** 0.4.1 (2026-12-09) · **Status:** **checkpointed
-`checkpoint/0.4.1`, release pending.** (The v0.4.0 tag's release run
-failed a flaky Windows race test; 0.4.1 carries the fix and supersedes
-it. No v0.4.0 release was published.) 0.4.0 adds `status --disk`,
+**Current version:** 0.4.1 (2026-12-09) · **Status:** **released and tagged
+`v0.4.1`** (Linux x86_64, macOS arm64 + x86_64, and Windows x86_64
+artifacts on the GitHub release; the earlier v0.4.0 tag's release run
+failed a flaky Windows race test and was never published — 0.4.1
+supersedes it). 0.4.0 adds `status --disk`,
 `review --state held`, `qshelf completions` (clap_complete, report 0007),
 `qshelf db` (verified SQLite/PostgreSQL copies into `db/`), and **Windows
 support**: per-OS crates (`qshelf-os-api`/`-unix`/`-windows`), a platform
