@@ -594,17 +594,22 @@ impl Vault {
     pub fn move_to(&self, item: &Item, state: State) -> Result<Item> {
         let dest = self.state_dir(state).join(&item.name);
         if dest.exists() {
-            // Two readings of the same fact. If the source is gone as well,
-            // another lane simply got here first and this is the race, not a
-            // corrupt vault. If BOTH exist, two different items share a name,
-            // which is a real hazard and keeps the blunter message.
-            if !item.dir.exists() {
-                return Err(Error::env(self.explain_vanished(item, state)));
+            // Two readings of the same fact. If the source is gone, another
+            // lane simply got here first. If BOTH exist as real items (both
+            // carry manifests), two different items share a name, which is
+            // a real hazard and keeps the blunter message. A destination
+            // with no manifest is a racing lane's claim placeholder, not a
+            // second item — explain the race instead (measured on macOS
+            // and Windows, where the placeholder made losers report a
+            // merge that never existed).
+            let dest_is_real_item = dest.join("MANIFEST.md").exists();
+            if item.dir.exists() && dest_is_real_item {
+                return Err(Error::env(format!(
+                    "{} already exists — refusing to merge two items",
+                    dest.display()
+                )));
             }
-            return Err(Error::env(format!(
-                "{} already exists — refusing to merge two items",
-                dest.display()
-            )));
+            return Err(Error::env(self.explain_vanished(item, state)));
         }
         // Q4: fd-relative (Unix) between the two held state directories,
         // so a swapped state-dir component cannot redirect the move; and
@@ -624,7 +629,7 @@ impl Vault {
                 dir: dest,
             }),
             Ok((crate::platform::RenameOutcome::Occupied, _)) => {
-                if item.dir.exists() {
+                if item.dir.exists() && dest.join("MANIFEST.md").exists() {
                     Err(Error::env(format!(
                         "{} already exists — refusing to merge two items",
                         dest.display()
