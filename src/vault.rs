@@ -644,13 +644,26 @@ impl Vault {
                 dest.display()
             ))),
             Err(e) => {
-                // Any failure after the source vanished — or after the
-                // destination became a real item — is a won race, whatever
-                // the OS called it (Windows answers a losing concurrent
-                // MoveFileEx with ERROR_ACCESS_DENIED as readily as with
-                // NOT_FOUND; measured flaky on windows-latest). Only a
-                // failure with both sides intact is ours to report raw.
-                if !item.dir.exists() || dest.join("MANIFEST.md").exists() {
+                // Any failure once the source has vanished — or the
+                // destination has become a real item — is a won race,
+                // whatever the OS called it (Windows answers a losing
+                // concurrent MoveFileEx with ERROR_ACCESS_DENIED as
+                // readily as with NOT_FOUND; measured flaky on
+                // windows-latest). Because a cross-directory Windows
+                // rename unlinks before it links, a loser can also fail
+                // while the winner is still mid-rename with both sides
+                // momentarily intact — so give the winner a brief settle
+                // window before reporting the raw error. Only a failure
+                // that stays unexplained through the window is ours.
+                let mut settled = false;
+                for _ in 0..20 {
+                    if !item.dir.exists() || dest.join("MANIFEST.md").exists() {
+                        settled = true;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if settled {
                     Err(Error::env(self.explain_vanished(item, state)))
                 } else {
                     Err(Error::io(
