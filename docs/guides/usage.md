@@ -157,6 +157,11 @@ the disagreement.
 
 No refusals — read-only.
 
+`--json` switches the page for a machine reader: one compact object with
+per-item fields (`item`, `from`, `age_seconds`, `payload_bytes`, `reason`,
+`outcome`, `manifest`, `error`, `index_rows`, `index_stale`). Numbers are
+numbers, not column scrapes.
+
 ### `restore`
 
 `qshelf restore <ITEM> [--to <path>]`
@@ -169,6 +174,10 @@ re-hashed and compared against the manifest before the move — if the bytes
 in the vault no longer match what was recorded, restore refuses rather than
 handing back something it cannot prove is the original. Restoring never
 requires approval.
+
+`--dry-run` runs the whole validation — integrity, location laws,
+destination free — and stops before the move. Nothing moves or is recorded;
+use it to learn where a restore would land and whether it would be refused.
 
 Refusals: `item-must-exist`, `item-state` (closed item, or empty payload),
 `payload-integrity`, `never-overwrite` (something already occupies the
@@ -250,7 +259,35 @@ $ qshelf status
   warn: stderr only + telefox → dm:michel
 ```
 
-No refusals.
+No refusals. `--json` emits the same facts as one object (per-state
+`items`/`bytes`, totals, oldest inbox item, ledger rows, index state,
+warn channel) for agents that would rather parse than scrape.
+
+### `query`
+
+`qshelf query [--system S] [--task T] [--state inbox|held|closed|db]
+[--outcome TEXT] [--since DATE] [--until DATE] [--json]`
+
+Asks the derived index: every set filter ANDs together, dates bound the
+quarantine time (`--until` includes the whole day). With no `ledger.db` it
+refuses and names the fix (`qshelf reindex`) instead of silently walking
+manifests — answering from the index is the verb's whole point. When the
+index's row count disagrees with the disk it says so and may be stale;
+no verb *decides* from these rows (ADR 0004), query only presents them.
+
+### `report`
+
+`qshelf report --since <DATE> [--until <DATE>] [--json]`
+
+Emits the close-out "Quarantined" section the procedure requires — item,
+original path, one-line reason, outcome or still-set-aside state, and the
+restore command where one exists — read from the manifests, so the report
+cannot drift from the vault. Items with unreadable manifests are listed
+with the error (their date cannot be proven, so no window excludes them).
+`--since` is required: a windowless report dumps the vault's whole history
+into every close-out.
+
+No refusals beyond a malformed date bound.
 
 ### `reindex`
 

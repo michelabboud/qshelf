@@ -109,10 +109,12 @@ load-bearing. `QSHELF_ASCII=1` swaps the block art for a plain wordmark.
 |---|---|
 | `put <PATH> --reason <TEXT>` | Validate, move into `inbox/`, write the manifest, append the ledger, print the restore command. |
 | `list [--held\|--closed\|--db]` | What is set aside: item, origin, age, payload size, reason. |
-| `restore <ITEM> [--to <PATH>]` | Verify the payload against its manifest and move it back. Never overwrites. |
+| `restore <ITEM> [--to <PATH>] [--dry-run]` | Verify the payload against its manifest and move it back. Never overwrites. `--dry-run` verifies and reports without moving. |
 | `hold <ITEM>` | Reviewed, deliberately kept quarantined, still recoverable. |
 | `close <ITEM> --outcome deleted --approved <TEXT>` | The only verb that destroys anything. Refuses without an attestation naming Michel. |
-| `status` | The whole vault on one screen: counts, sizes, index state, warning channel. |
+| `status` | The whole vault on one screen: counts, sizes, index state, warning channel. `--json` for agents. |
+| `query [--system S] [--task T] [--state S] [--outcome X] [--since D] [--until D]` | Ask the derived index. Read-only; refuses without an index rather than faking one. |
+| `report --since <DATE> [--until <DATE>]` | The close-out "Quarantined" section, generated from the manifests so it cannot drift from the vault. |
 | `reindex [--drop]` | Rebuild the derived SQLite index from the manifests. |
 | `laws` | Every rule the tool enforces, and where it is written down. |
 
