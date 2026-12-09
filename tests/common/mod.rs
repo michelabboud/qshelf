@@ -109,6 +109,34 @@ impl TestVault {
         }
     }
 
+    /// Run `qshelf` with `input` piped to its stdin. `review` is the verb
+    /// whose interface stdin is; the same path serves a terminal and a
+    /// script, so tests drive it exactly as a lane would.
+    pub fn run_with_input<I, S>(&self, args: I, input: &str) -> Out
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        use std::io::Write;
+        let mut child = self
+            .qshelf()
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("running the qshelf binary");
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(input.as_bytes());
+        }
+        let output = child.wait_with_output().expect("waiting for qshelf");
+        Out {
+            code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+
     /// Create a file in the workspace and return its absolute path.
     pub fn write(&self, rel: &str, contents: &str) -> PathBuf {
         let path = self.work.join(rel);

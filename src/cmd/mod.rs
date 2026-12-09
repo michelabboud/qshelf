@@ -13,6 +13,7 @@ pub mod query;
 pub mod reindex;
 pub mod report;
 pub mod restore;
+pub mod review;
 pub mod status;
 
 use crate::config::Config;

@@ -109,6 +109,7 @@ load-bearing. `QSHELF_ASCII=1` swaps the block art for a plain wordmark.
 |---|---|
 | `put <PATH> --reason <TEXT>` | Validate, move into `inbox/`, write the manifest, append the ledger, print the restore command. |
 | `list [--held\|--closed\|--db]` | What is set aside: item, origin, age, payload size, reason. |
+| `review` | Walk `inbox/` one item at a time: restore, hold, or leave. The close-out pass, without three commands per item. Never offers deletion. |
 | `restore <ITEM> [--to <PATH>] [--dry-run]` | Verify the payload against its manifest and move it back. Never overwrites. `--dry-run` verifies and reports without moving. |
 | `hold <ITEM>` | Reviewed, deliberately kept quarantined, still recoverable. |
 | `close <ITEM> --outcome deleted --approved <TEXT>` | The only verb that destroys anything. Refuses without an attestation naming Michel. |

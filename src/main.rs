@@ -75,6 +75,8 @@ enum Command {
     Close(CloseArgs),
     /// One-screen summary of the vault.
     Status(StatusArgs),
+    /// Walk the inbox one item at a time: restore, hold, or leave.
+    Review,
     /// Ask the derived index: filter items by system, task, state, outcome.
     Query(QueryArgs),
     /// Emit the close-out "Quarantined" section for a date window.
@@ -368,6 +370,7 @@ fn run(cli: Cli, style: Style) -> Result<(), Error> {
             },
         ),
         Command::Status(args) => cmd::status::run(&ctx, args.json),
+        Command::Review => cmd::review::run(&ctx),
         Command::Query(args) => cmd::query::run(
             &ctx,
             cmd::query::Args {

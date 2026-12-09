@@ -137,6 +137,10 @@ pub fn front_door(s: &Style, unicode: bool, vault: &str) -> String {
 
     let _ = writeln!(b, "{}", head(s, "MOVING THINGS ALONG"));
     for (cmd, what) in [
+        (
+            "qshelf review",
+            "walk the inbox one item at a time: restore, hold, or leave",
+        ),
         ("qshelf restore <ITEM>", "put it back; never overwrites"),
         (
             "qshelf hold <ITEM>",
@@ -245,8 +249,8 @@ mod tests {
     fn every_verb_appears_on_the_front_door() {
         let out = front_door(&Style::plain(), false, "/tmp/vault");
         for verb in [
-            "put", "list", "restore", "hold", "close", "status", "query", "report", "reindex",
-            "laws",
+            "put", "list", "restore", "hold", "close", "status", "review", "query", "report",
+            "reindex", "laws",
         ] {
             assert!(
                 out.contains(&format!("qshelf {verb}")),

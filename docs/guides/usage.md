@@ -162,6 +162,19 @@ per-item fields (`item`, `from`, `age_seconds`, `payload_bytes`, `reason`,
 `outcome`, `manifest`, `error`, `index_rows`, `index_stale`). Numbers are
 numbers, not column scrapes.
 
+### `review`
+
+`qshelf review`
+
+Walks `inbox/` in name order, one item at a time: provenance and reason on
+screen, then `[r]estore`, `[h]old`, `[l]eave` (Enter), or `[q]uit`. Answers
+come from stdin, so a terminal and a piped script drive identical code;
+EOF stops the walk with the rest left in place, and the closing tally says
+what happened (restored / held / left / failed). A refused restore is
+reported and the walk continues. Items with unreadable manifests offer
+only leave/quit. There is deliberately no delete answer — destruction
+keeps its own attested verb.
+
 ### `restore`
 
 `qshelf restore <ITEM> [--to <path>]`
