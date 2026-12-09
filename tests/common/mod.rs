@@ -209,8 +209,10 @@ impl Drop for TestVault {
         // other filesystem, so that base is cleaned up too.
         let work_base = self.work.parent().map(Path::to_path_buf);
         for dir in [Some(self.base.clone()), work_base].into_iter().flatten() {
-            let name = dir.to_string_lossy().into_owned();
-            if name.contains(MARKER) {
+            let named = dir
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(MARKER));
+            if named {
                 let _ = std::fs::remove_dir_all(&dir);
             }
         }

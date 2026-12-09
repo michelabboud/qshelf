@@ -192,6 +192,20 @@ impl Vault {
         // walked straight through. This is fable's B1 disease in its last den.
         let canonical =
             crate::validate::resolve_destination(&self.root).unwrap_or_else(|_| self.root.clone());
+        // The lexical home/root refusals above are spelling-sensitive in
+        // effect (`$HOME/..`, a symlinked home); recheck on the canonical
+        // form the temp and repo laws already use.
+        if canonical.parent().is_none() {
+            return Err(Error::refused(laws::VAULT_ROOT_UNSAFE, &self.root)
+                .with_detail("the filesystem root is not a vault"));
+        }
+        if let Some(home) = crate::platform::home_dir() {
+            let home = crate::platform::canonicalize(&home).unwrap_or(home);
+            if crate::platform::paths_equal_folded(&canonical, &home) {
+                return Err(Error::refused(laws::VAULT_ROOT_UNSAFE, &self.root)
+                    .with_detail("a home directory is not a vault"));
+            }
+        }
         for temp_root in crate::platform::temp_roots() {
             let canonical_temp =
                 crate::platform::canonicalize(&temp_root).unwrap_or_else(|_| temp_root.clone());
@@ -409,19 +423,22 @@ impl Vault {
     /// a group-readable vault is a leak waiting to happen.
     fn ensure_dir(&mut self, path: &Path) -> Result<()> {
         match fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_dir() => {
-                if !crate::platform::owner_only_ok(path).unwrap_or(true) {
-                    let mode = crate::platform::portable_mode_of(&meta);
+            Ok(meta) if meta.is_dir() => match crate::platform::owner_only_ok(path) {
+                Ok(true) => Ok(()),
+                Ok(false) => {
                     crate::platform::set_owner_only(path, true)
                         .ctx(format!("tightening {} to 0700", path.display()))?;
                     self.warnings.push(format!(
-                        "tightened {} from {:04o} to 0700 (the vault is owner-only)",
-                        path.display(),
-                        mode.bits
+                        "tightened {} to 0700 (the vault is owner-only)",
+                        path.display()
                     ));
+                    Ok(())
                 }
-                Ok(())
-            }
+                Err(e) => Err(Error::io(
+                    format!("checking the permissions of {}", path.display()),
+                    e,
+                )),
+            },
             Ok(_) => Err(Error::env(format!(
                 "{} exists but is not a directory — the vault layout cannot be asserted",
                 path.display()

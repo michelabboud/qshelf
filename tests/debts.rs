@@ -67,8 +67,11 @@ fn a_leading_dash_in_a_name_survives_the_whole_round_trip() {
 #[test]
 fn newlines_tabs_and_pipes_together_still_round_trip() {
     let vault = TestVault::new("debt-newline");
+    // Windows-legal hostiles: an apostrophe (manifest + shell quoting),
+    // a hash and spaces survive the whole round trip there; newline, tab
+    // and pipe are refused by the filesystem, not round-tripped.
     let hostile = if cfg!(windows) {
-        "danger\nname with\ttabs and spaces .env"
+        "danger's name with #spaces .env"
     } else {
         "danger\nname|with\ttabs and spaces .env"
     };

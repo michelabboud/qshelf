@@ -74,7 +74,6 @@ fn q1_a_repo_contained_vault_is_refused_not_warned() {
 /// not a vault, and `status` — a read-only verb — must not chmod it, populate
 /// it, or put a schema in a SQLite file that is not ours.
 #[test]
-#[cfg(unix)]
 fn q1_status_against_a_non_vault_mutates_nothing_at_all() {
     let vault = TestVault::new("q1-adopt");
     let stranger = vault.work.join("someones-app");
@@ -83,7 +82,11 @@ fn q1_status_against_a_non_vault_mutates_nothing_at_all() {
     std::fs::write(stranger.join("config.toml"), "[server]\nport = 8080\n").unwrap();
     std::fs::write(stranger.join("ledger.db"), "not ours").unwrap();
     std::fs::create_dir_all(stranger.join("db")).unwrap();
-    std::fs::set_permissions(&stranger, std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stranger, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     let before = snapshot(&stranger);
 
@@ -105,11 +108,15 @@ fn q1_status_against_a_non_vault_mutates_nothing_at_all() {
         before,
         "a read-only verb must not have touched a directory it refused"
     );
-    assert_eq!(
-        std::fs::metadata(&stranger).unwrap().permissions().mode() & 0o777,
-        0o755,
-        "permissions must be exactly as they were"
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&stranger).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "permissions must be exactly as they were"
+        );
+    }
     assert_eq!(
         std::fs::read_to_string(stranger.join("ledger.db")).unwrap(),
         "not ours",
@@ -666,7 +673,6 @@ fn q13_the_cli_help_does_not_overclaim_the_approval_gate() {
 }
 
 /// A directory's shape, for asserting nothing changed.
-#[cfg(unix)]
 fn snapshot(dir: &std::path::Path) -> Vec<(String, u32, u64)> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {

@@ -22,6 +22,39 @@ fn the_vault_is_owner_only_by_dacl_not_by_mode_bits() {
         qshelf::platform::owner_only_ok(&vault.state_dir("inbox")).unwrap(),
         "state directories must be owner-only too"
     );
+    for state in ["held", "closed"] {
+        assert!(
+            qshelf::platform::owner_only_ok(&vault.state_dir(state)).unwrap(),
+            "{state} must be owner-only too"
+        );
+    }
+}
+
+#[test]
+fn a_loose_vault_dacl_is_tightened_with_a_warning() {
+    let vault = TestVault::new("win-tighten");
+    // Loosen by hand (icacls is a test-only tool here; the product sets
+    // DACLs through the OS crate, never a shell): grant the built-in
+    // Users group read, which is exactly an allow ACE for a non-owner.
+    let status = std::process::Command::new("icacls")
+        .args([&vault.root, "/grant", "*S-1-5-32-545:R"])
+        .status()
+        .expect("running icacls to loosen the fixture");
+    assert!(status.success(), "icacls failed to loosen the fixture");
+    assert!(
+        !qshelf::platform::owner_only_ok(&vault.root).unwrap(),
+        "the fixture must start loose"
+    );
+    let out = vault.run(["status"]);
+    assert!(
+        out.stderr.contains("tightened") && out.stderr.contains("0700"),
+        "the tightening must be announced:\n{}",
+        out.stderr
+    );
+    assert!(
+        qshelf::platform::owner_only_ok(&vault.root).unwrap(),
+        "status must have tightened the DACL back to the owner alone"
+    );
 }
 
 #[test]
@@ -31,6 +64,10 @@ fn put_and_restore_round_trip_with_a_powershell_restore_line() {
     vault
         .run(["put", "hello.txt", "--reason", "win test", "--task", "win"])
         .assert_ok();
+    assert!(
+        qshelf::platform::owner_only_ok(&vault.root.join("ledger.db")).unwrap(),
+        "the ledger carries paths and reasons, so it is owner-only too"
+    );
     let item = vault.only_item("inbox");
     assert!(vault.payload_path("inbox", &item, "hello.txt").exists());
 
@@ -95,9 +132,10 @@ fn an_occupied_restore_destination_is_never_overwritten() {
 
 #[test]
 fn a_trailing_dot_name_is_refused_rather_than_silently_renamed() {
-    // NTFS strips a trailing dot, so the file on disk and the name in the
-    // manifest would disagree — the exact silent-rename the UTF-8 law
-    // exists to refuse, in Windows spelling.
+    // The name qshelf is asked to judge is the spelling the operator
+    // typed; NTFS strips a trailing dot at lookup, so the file found and
+    // the legal name differ — the silent-rename the UTF-8 law exists to
+    // refuse, in Windows spelling. The refusal is lexical by design.
     let vault = TestVault::new("win-illegal");
     vault.write("trailing.", "x");
     vault
@@ -115,4 +153,21 @@ fn the_temp_dir_is_refused_by_the_temp_law() {
         .assert_refused("not-in-tmp");
     assert!(probe.exists());
     let _ = std::fs::remove_file(&probe);
+}
+
+#[test]
+fn a_windows_legal_hostile_name_round_trips_and_quotes_in_powershell() {
+    let vault = TestVault::new("win-hostile-legal");
+    let target = vault.write("danger's file #1.txt", "x");
+    vault
+        .run(["put", "danger's file #1.txt", "--reason", "x"])
+        .assert_ok();
+    let item = vault.only_item("inbox");
+    let manifest = vault.manifest("inbox", &item);
+    assert!(
+        manifest.contains("danger''s file #1.txt"),
+        "the PowerShell restore line must double the apostrophe:\n{manifest}"
+    );
+    vault.run(["restore", &item]).assert_ok();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "x");
 }

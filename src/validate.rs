@@ -129,6 +129,16 @@ pub fn validate_put(raw: &Path, allow_dir: bool, vault: &Vault) -> Result<Valida
     {
         return Err(Error::refused(laws::NAME_ILLEGAL, &target).with_detail(reason));
     }
+    // Ancestor components too: a reserved or dot-stripped directory name
+    // above the leaf would make the recorded path name a different place
+    // than the one validated. Always `None` on Unix.
+    for component in target.components() {
+        if let std::path::Component::Normal(name) = component
+            && let Some(reason) = crate::platform::illegal_name_reason(name)
+        {
+            return Err(Error::refused(laws::NAME_ILLEGAL, &target).with_detail(reason));
+        }
+    }
 
     refuse_forbidden_locations(&target, vault)?;
 
@@ -316,7 +326,7 @@ pub fn resolve_destination(raw: &Path) -> Result<PathBuf> {
 pub fn refuse_forbidden_locations(target: &Path, vault: &Vault) -> Result<()> {
     let vault_root =
         crate::platform::canonicalize(vault.root()).unwrap_or_else(|_| vault.root().into());
-    if target == vault_root {
+    if crate::platform::paths_equal_folded(target, &vault_root) {
         return Err(Error::refused(laws::NOT_VAULT_ROOT, target));
     }
     if crate::platform::path_starts_with_folded(target, &vault_root) {

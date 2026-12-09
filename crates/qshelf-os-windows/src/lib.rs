@@ -53,6 +53,7 @@ mod winerr {
     pub const FILE_EXISTS: u32 = 80;
     pub const ALREADY_EXISTS: u32 = 183;
     pub const DIR_NOT_EMPTY: u32 = 145;
+    pub const DIRECTORY: u32 = 267;
 }
 
 const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
@@ -254,7 +255,8 @@ fn move_ex(src: &Path, dst: &Path) -> io::Result<RenameOutcome> {
     match err {
         x if x == winerr::ALREADY_EXISTS
             || x == winerr::FILE_EXISTS
-            || x == winerr::DIR_NOT_EMPTY =>
+            || x == winerr::DIR_NOT_EMPTY
+            || x == winerr::DIRECTORY =>
         {
             Ok(RenameOutcome::Occupied)
         }
@@ -311,16 +313,25 @@ fn claim_dir(
         }
         return Err(io::Error::from_raw_os_error(err as i32));
     }
-    let claimed = identity_at(dst_parent, dst_name)?;
-    if identity_at(dst_parent, dst_name)? != claimed {
-        // Replaced under us: not ours any more, and not ours to delete.
-        return Ok(RenameOutcome::Occupied);
+    let claimed = match identity_at(dst_parent, dst_name) {
+        Ok(id) => id,
+        Err(_) => return Ok(RenameOutcome::Occupied),
+    };
+    match identity_at(dst_parent, dst_name) {
+        Ok(now) if now == claimed => {}
+        // Replaced under us (or unreadable): not ours any more, and not
+        // ours to delete.
+        _ => return Ok(RenameOutcome::Occupied),
     }
     let wd = wide(&dst_path);
-    // SAFETY: `wd` outlives the call. Removing our own empty placeholder
-    // so MoveFileEx can take the name; a failure here just makes the move
-    // refuse as Occupied below.
-    let _ = unsafe { RemoveDirectoryW(wd.as_ptr()) };
+    // SAFETY: `wd` outlives the call. Removing the empty placeholder the
+    // identity check just re-verified, so MoveFileEx can take the name.
+    // (A same-uid swap between the check and this delete is the documented
+    // ADR 0009 residual window.) A failed delete leaves the placeholder
+    // occupying the name, which is exactly Occupied.
+    if unsafe { RemoveDirectoryW(wd.as_ptr()) } == 0 {
+        return Ok(RenameOutcome::Occupied);
+    }
     move_ex(&src_path, &dst_path)
 }
 
@@ -361,13 +372,17 @@ fn claim_file(
     // ends; `CREATE_NEW` + the re-verification below are what make the
     // claim ours even after the handle is gone.
     let claimed = identity_of_handle(&Handle(placeholder))?;
-    if identity_at(dst_parent, dst_name)? != claimed {
-        return Ok(RenameOutcome::Occupied);
+    match identity_at(dst_parent, dst_name) {
+        Ok(now) if now == claimed => {}
+        _ => return Ok(RenameOutcome::Occupied),
     }
     let wd = wide(&dst_path);
-    // SAFETY: `wd` outlives the call; this deletes only the placeholder
-    // whose identity was just re-verified.
-    let _ = unsafe { DeleteFileW(wd.as_ptr()) };
+    // SAFETY: `wd` outlives the call; this deletes the placeholder whose
+    // identity was just re-verified. A failed delete leaves it occupying
+    // the name, which is exactly Occupied.
+    if unsafe { DeleteFileW(wd.as_ptr()) } == 0 {
+        return Ok(RenameOutcome::Occupied);
+    }
     move_ex(&src_path, &dst_path)
 }
 
@@ -596,20 +611,26 @@ pub fn owner_only_ok(path: &Path) -> io::Result<bool> {
 /// The SDDL check behind [`owner_only_ok`], kept pure for testing.
 fn sddl_allows_owner_only(sddl: &str) -> bool {
     // ACEs are parenthesised, `;`-separated: type;flags;rights;obj;
-    // inherit;principal. Deny ACEs only narrow access, so they never
-    // make a DACL less owner-only.
+    // inherit;principal. `OA` is an allow that applies to objects the
+    // ACE governs (a directory's children) — it grants access exactly
+    // like `A`, so it counts. Deny ACEs narrow access, EXCEPT a deny
+    // aimed at the owner, which would leave the owner locked out of
+    // their own vault: that is not owner-only either.
     let mut saw_allow = false;
     for ace in sddl.split('(').skip(1) {
         let ace = ace.split(')').next().unwrap_or("");
         let mut fields = ace.split(';');
         let typ = fields.next().unwrap_or("");
-        if typ != "A" {
-            continue;
-        }
-        saw_allow = true;
         let principal = fields.nth(4).unwrap_or("");
-        if principal != "OW" && principal != "SY" {
-            return false;
+        match typ {
+            "A" | "OA" => {
+                saw_allow = true;
+                if principal != "OW" && principal != "SY" {
+                    return false;
+                }
+            }
+            "D" | "OD" if principal == "OW" => return false,
+            _ => {}
         }
     }
     saw_allow
@@ -633,15 +654,46 @@ pub fn create_dir_mode(path: &Path, bits: u32, recursive: bool) -> io::Result<()
 /// Create a new owner-only file at `path`. `CREATE_NEW` refuses anything
 /// already at the name, including a dangling reparse point.
 pub fn create_file_excl_owner_only(path: &Path) -> io::Result<std::fs::File> {
+    let created = {
+        let file = open_raw(
+            path,
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            CREATE_NEW,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        )?;
+        let info = info_of(&file)?;
+        FileId::from_words([
+            u64::from(info.dwVolumeSerialNumber),
+            u64::from(info.nFileIndexLow),
+            u64::from(info.nFileIndexHigh),
+        ])
+        // `file` drops here: a share=0 handle still open would make the
+        // by-path DACL open fail with ERROR_SHARING_VIOLATION.
+    };
+    // Restrict before any byte is written, while no handle of ours is live.
+    set_owner_only_dacl(path)?;
     let file = open_raw(
         path,
         GENERIC_READ | GENERIC_WRITE,
         0,
-        CREATE_NEW,
+        OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT,
     )?;
-    // Restrict before any byte is written through this handle.
-    set_owner_only_dacl(path)?;
+    // The path could have been swapped while no handle pinned it; only
+    // hand back a handle to the very file CREATE_NEW made.
+    let info = info_of(&file)?;
+    let reopened = FileId::from_words([
+        u64::from(info.dwVolumeSerialNumber),
+        u64::from(info.nFileIndexLow),
+        u64::from(info.nFileIndexHigh),
+    ]);
+    if reopened != created {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the new file was replaced while its permissions were set",
+        ));
+    }
     Ok(file)
 }
 
@@ -702,7 +754,15 @@ pub fn restore_mode_file(file: &std::fs::File, mode: &PortableMode) -> io::Resul
 /// Junctions are recreated as directory symlinks (same target, stronger
 /// rights requirement) — the documented approximation of ADR 0009.
 pub fn create_symlink(original: &Path, link: &Path) -> io::Result<()> {
-    if std::fs::metadata(original).is_ok_and(|m| m.is_dir()) {
+    // Classification only: a relative stored target resolves against the
+    // LINK's directory, not the process cwd. The link itself is created
+    // with the target verbatim, exactly as stored.
+    let for_classification = if original.is_absolute() {
+        original.to_path_buf()
+    } else {
+        link.parent().unwrap_or(Path::new(".")).join(original)
+    };
+    if std::fs::metadata(&for_classification).is_ok_and(|m| m.is_dir()) {
         std::os::windows::fs::symlink_dir(original, link)
     } else {
         std::os::windows::fs::symlink_file(original, link)
@@ -839,9 +899,15 @@ pub fn is_fully_qualified(path: &Path) -> bool {
     use std::path::Component;
     // Drive prefixes spell `C:` (or verbatim `\\?\C:`); UNC and
     // device-namespace prefixes do not match either shape.
-    let Some(Component::Prefix(prefix)) = path.components().next() else {
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
         return false;
     };
+    // A drive-relative path (`C:vault`, bare `C:`) has a prefix but no
+    // RootDir, and binds to that drive's current directory — not a root.
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return false;
+    }
     let s = prefix.as_os_str().to_string_lossy();
     let drive = |s: &str| s.len() == 2 && s.as_bytes().get(1) == Some(&b':');
     drive(&s) || s.strip_prefix("\\\\?\\").is_some_and(drive)
@@ -864,18 +930,22 @@ pub fn illegal_name_reason(name: &OsStr) -> Option<&'static str> {
     {
         return Some("the name contains a character NTFS forbids");
     }
+    // Byte comparisons only: slicing the stem by bytes would panic on a
+    // multibyte name whose byte 3 is inside a character (`abé`, an emoji).
     let stem = s.split('.').next().unwrap_or(&s);
-    const RESERVED: [&str; 13] = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9",
+    let b = stem.as_bytes();
+    const RESERVED: [&[u8]; 15] = [
+        b"CON", b"PRN", b"AUX", b"NUL", b"CONIN$", b"CONOUT$", b"COM1", b"COM2", b"COM3", b"COM4",
+        b"COM5", b"COM6", b"COM7", b"COM8", b"COM9",
     ];
-    // LPT1..LPT9 share the shape; treat by prefix rule instead of listing.
-    if RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r))
-        || (stem.len() == 4
-            && stem[..3].eq_ignore_ascii_case("LPT")
-            && stem.as_bytes()[3].is_ascii_digit()
-            && stem.as_bytes()[3] != b'0')
-    {
+    let reserved = RESERVED.iter().any(|r| b.eq_ignore_ascii_case(r))
+        // COM1..COM9 / LPT1..LPT9 by shape, including the superscript-digit
+        // spellings NTFS folds onto them (COM\u{00B9} etc.).
+        || (b.len() >= 4
+            && (b[..3].eq_ignore_ascii_case(b"COM") || b[..3].eq_ignore_ascii_case(b"LPT"))
+            && ((b.len() == 4 && b[3].is_ascii_digit() && b[3] != b'0')
+                || (b.len() == 5 && b[3] == 0xC2 && matches!(b[4], 0xB9 | 0xB2 | 0xB3))));
+    if reserved {
         return Some("the name is a reserved device name");
     }
     None
@@ -936,6 +1006,11 @@ mod tests {
         assert!(!sddl_allows_owner_only("D:P(A;;FA;;;OW)(A;;0x1200a9;;;AU)"));
         assert!(!sddl_allows_owner_only("D:(A;;FA;;;WD)"));
         assert!(!sddl_allows_owner_only("D:"));
+        // Object ACEs grant/narrow exactly like plain ACEs.
+        assert!(!sddl_allows_owner_only("D:P(OA;;FA;;;AU)"));
+        assert!(sddl_allows_owner_only("D:P(A;;FA;;;OW)(OD;;FA;;;WD)"));
+        // A deny aimed at the owner locks the owner out of their vault.
+        assert!(!sddl_allows_owner_only("D:P(OD;;FA;;;OW)(A;;FA;;;SY)"));
     }
 
     #[test]
@@ -1003,5 +1078,10 @@ mod tests {
         assert!(illegal_name_reason(OsStr::new("name.")).is_some());
         assert!(illegal_name_reason(OsStr::new("a|b")).is_some());
         assert!(illegal_name_reason(OsStr::new("plain.txt")).is_none());
+        assert!(illegal_name_reason(OsStr::new("CONIN$")).is_some());
+        // Multibyte stems must be judged, never panic on a byte slice.
+        assert!(illegal_name_reason(OsStr::new("ab\u{00e9}")).is_none());
+        assert!(illegal_name_reason(OsStr::new("\u{00e9}\u{00e9}.txt")).is_none());
+        assert!(illegal_name_reason(OsStr::new("\u{1f600}")).is_none());
     }
 }

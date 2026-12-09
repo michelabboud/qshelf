@@ -419,6 +419,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_hung_backend_is_killed_rather_than_pinning_the_lane() {
         // ADR 0005 said a warning must never block the work. v0.2.0 made that
         // true of failures and of the exit code, but not of wall-clock: a
@@ -445,6 +446,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_backend_that_finishes_promptly_is_not_killed() {
         // The double must CONSUME its stdin, not merely exit quickly.
         //

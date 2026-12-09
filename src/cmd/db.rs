@@ -110,9 +110,17 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     ));
 
     // ---- Phase 1 (validation) is above; phase 2: the copy, alone ---------
-    let (bytes, proof) = match (&args.source, &args.pg) {
-        (Some(source), None) => copy_sqlite(source, &staging)?,
-        _ => copy_pg(&args, &staging)?,
+    let copied = match (&args.source, &args.pg) {
+        (Some(source), None) => copy_sqlite(source, &staging),
+        _ => copy_pg(&args, &staging),
+    };
+    let (bytes, proof) = match copied {
+        Ok(v) => v,
+        Err(e) => {
+            // Our staging file, at our unguessable name: take it with us.
+            remove_staging(&staging);
+            return Err(e);
+        }
     };
 
     // Publish: claim the first free sequenced name by rename.
@@ -260,8 +268,8 @@ fn integrity_ok(conn: &Connection) -> bool {
 }
 
 fn copy_sqlite(source: &str, staging: &Path) -> Result<(u64, String)> {
-    let canonical =
-        std::fs::canonicalize(source).map_err(|e| Error::io(format!("resolving {source}"), e))?;
+    let canonical = crate::platform::canonicalize(std::path::Path::new(source))
+        .map_err(|e| Error::io(format!("resolving {source}"), e))?;
     let src_conn = Connection::open_with_flags(&canonical, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| Error::env(format!("opening {} read-only: {e}", canonical.display())))?;
     let src_counts = table_counts(&src_conn)

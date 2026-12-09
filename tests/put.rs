@@ -347,16 +347,13 @@ fn git_check_ignore_is_recorded_as_evidence_not_as_permission() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_file_whose_name_contains_a_newline_can_be_quarantined_and_restored() {
     // Found by hand-testing v0.1.0: a raw newline in a file name split the
     // manifest field and the payload table row, so the file quarantined
     // cleanly and could then never be restored by the tool that took it.
     let vault = TestVault::new("put-newline");
-    let hostile = if cfg!(windows) {
-        "danger\nname with\ttabs.txt"
-    } else {
-        "danger\nname|with\ttabs.txt"
-    };
+    let hostile = "danger\nname|with\ttabs.txt";
     let target = vault.write(hostile, "hostile but precious");
 
     vault

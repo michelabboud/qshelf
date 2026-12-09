@@ -118,15 +118,16 @@ fn restore_to_obeys_the_location_laws_for_canonical_paths_control_only() {
 /// chmods the root to 0700 on EVERY invocation — including `status`. A typo
 /// could therefore lock every user out of `/home`.
 #[test]
-#[cfg(unix)]
 fn a_root_that_is_not_a_vault_is_refused_before_anything_is_chmodded() {
-    use std::os::unix::fs::PermissionsExt;
-
     let vault = TestVault::new("reg-root");
     let not_a_vault = vault.work.join("someones-home");
     std::fs::create_dir_all(not_a_vault.join("Documents")).unwrap();
     std::fs::write(not_a_vault.join("notes.txt"), "unrelated").unwrap();
-    std::fs::set_permissions(&not_a_vault, std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&not_a_vault, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     let out = vault
         .qshelf()
@@ -139,15 +140,19 @@ fn a_root_that_is_not_a_vault_is_refused_before_anything_is_chmodded() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("law: vault-root-unsafe"));
     // Since the fix round the rule is a versioned sentinel, not a guess from
     // directory names — see tests/fix_round.rs::q1_*.
-    assert_eq!(
-        std::fs::metadata(&not_a_vault)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o755,
-        "permissions must not have been changed"
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&not_a_vault)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "permissions must not have been changed"
+        );
+    }
     assert!(
         !not_a_vault.join("inbox").exists(),
         "nothing may be created"

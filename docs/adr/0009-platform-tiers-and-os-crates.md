@@ -71,6 +71,11 @@ Policy decisions this ADR settles:
   `cargo clippy -D warnings` there; the old negative-claim job is gone, and
   the release publishes `qshelf-<v>-x86_64-windows.zip` (`qshelf.exe`)
   beside the Linux and macOS artifacts.
+- Two failure-injection tests stay Unix-only and say so in their names:
+  an unreadable payload refusing deletion (mode bits have no Windows
+  equivalent fixture) and source-removal failure after a published copy.
+  They are honest gaps, not silent Windows passes; a DACL-denied fixture
+  is future work.
 - `windows-sys` becomes a direct dependency of `qshelf-os-windows`. It was
   already in the tree transitively via clap; see report 0008.
 - The guarantee wording in the README now names the tier per OS instead of

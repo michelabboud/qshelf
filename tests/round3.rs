@@ -70,7 +70,6 @@ fn r1_a_tmp_root_that_does_not_exist_yet_is_still_refused_by_the_tmp_law() {
 /// R2: adoption checks TYPES and CONTENT, not names. Every malformed sentinel
 /// shape refuses loudly, and nothing is chmodded or created first.
 #[test]
-#[cfg(unix)]
 fn r2_a_malformed_sentinel_refuses_and_mutates_nothing() {
     let vault = TestVault::new("r2-sentinel");
 
@@ -108,7 +107,11 @@ fn r2_a_malformed_sentinel_refuses_and_mutates_nothing() {
         let root = vault.work.join(format!("root-{}", name.replace(' ', "-")));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("unrelated.txt"), "someone else's").unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         build(&root);
         let before = snapshot(&root);
 
@@ -131,11 +134,15 @@ fn r2_a_malformed_sentinel_refuses_and_mutates_nothing() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(snapshot(&root), before, "{name}: the directory was mutated");
-        assert_eq!(
-            std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
-            0o755,
-            "{name}: permissions were changed before refusing"
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+                0o755,
+                "{name}: permissions were changed before refusing"
+            );
+        }
     }
 }
 
@@ -143,7 +150,6 @@ fn r2_a_malformed_sentinel_refuses_and_mutates_nothing() {
 /// the name check, get the root chmodded and the missing directories created,
 /// and only then fail — so `status` against a non-vault did mutate something.
 #[test]
-#[cfg(unix)]
 fn r2_a_legacy_layout_with_the_wrong_types_refuses_before_touching_anything() {
     let vault = TestVault::new("r2-types");
 
@@ -166,7 +172,11 @@ fn r2_a_legacy_layout_with_the_wrong_types_refuses_before_touching_anything() {
         } else {
             std::fs::write(root.join("INDEX.md"), "# Quarantine ledger\n").unwrap();
         }
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let before = snapshot(&root);
 
         let out = vault
@@ -183,11 +193,15 @@ fn r2_a_legacy_layout_with_the_wrong_types_refuses_before_touching_anything() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(snapshot(&root), before, "{name}: mutated before refusing");
-        assert_eq!(
-            std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
-            0o755,
-            "{name}: chmodded before refusing"
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+                0o755,
+                "{name}: chmodded before refusing"
+            );
+        }
     }
 }
 
@@ -404,6 +418,7 @@ fn r5_a_hostile_identity_cannot_forge_a_second_warn_line() {
 /// encoding it, so a hostile `--to` name injects a manifest line after the
 /// fact — the one write site the round-2 encoding pass missed.
 #[test]
+#[cfg(unix)]
 fn r5_a_hostile_restore_destination_cannot_inject_a_manifest_line() {
     let vault = TestVault::new("r5-outcome");
     vault.write("a.txt", "x");
@@ -675,7 +690,6 @@ fn r11_a_future_ledger_schema_version_is_refused_at_open_time() {
 }
 
 /// A directory's shape, for asserting nothing changed.
-#[cfg(unix)]
 fn snapshot(dir: &std::path::Path) -> Vec<(String, u32, u64)> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
