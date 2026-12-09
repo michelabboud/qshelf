@@ -190,7 +190,12 @@ fn racing_lanes_on_one_item_each_get_an_explanation_not_an_enoent() {
         // Whichever way a loser lost — the item was already held, it was gone
         // from where it looked, or it vanished mid-rename — it must be told in
         // words that name the cause.
+        // "vanished from" is the third explain_vanished shape: a lane that
+        // looked during the cross-directory rename gap on Windows (the
+        // source entry is unlinked before the destination links) finds
+        // the item in no state at all, and is told exactly that.
         let explained = stderr.contains("another actor")
+            || stderr.contains("vanished from")
             || stderr.contains("law: item-state")
             || stderr.contains("law: item-must-exist");
         assert!(explained, "a loser was not told what happened:\n{stderr}");
