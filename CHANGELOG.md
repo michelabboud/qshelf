@@ -5,6 +5,20 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## [0.3.6] — 2026-12-09
+
+### Fixed
+
+- **Q4: destructive steps are now fd-relative to held parent descriptors**
+  ([ADR 0008](docs/adr/0008-dirfd-relative-destructive-steps.md)). Moves go
+  through `renameat2`/`renameat` between held parents, the no-replace claim
+  fallback uses `mkdirat`/`openat`, and removals (payload destruction, EXDEV
+  source removal, staging discard) use a new iterative `fsident::remove_at`
+  that classifies by `fstatat`, never follows symlinks, and replays descent
+  from the held ancestor so depth costs time, not descriptors. A swapped
+  parent component can no longer redirect an act; the terminal name lookup
+  inside the held directory is the stated remainder.
+
 ## [0.3.5] — 2026-12-09
 
 ### Added
@@ -787,6 +801,7 @@ has no `--force` escape, which is deliberate.
   `INDEX.md`. The vault is local by law, which keeps us clear of NFS `flock`
   unreliability.
 
+[0.3.6]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.6
 [0.3.5]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.5
 [0.3.4]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.4
 [0.3.3]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.3
