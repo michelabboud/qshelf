@@ -139,7 +139,7 @@ pub fn front_door(s: &Style, unicode: bool, vault: &str) -> String {
     for (cmd, what) in [
         (
             "qshelf review",
-            "walk the inbox one item at a time: restore, hold, or leave",
+            "walk shelved items one at a time: restore, hold, or leave",
         ),
         ("qshelf restore <ITEM>", "put it back; never overwrites"),
         (

@@ -96,7 +96,7 @@ fn review_offers_only_leave_for_an_unreadable_manifest() {
         out.stdout
     );
     assert!(
-        out.stdout.contains("answer r, h, l, or q"),
+        out.stdout.contains("answer l or q"),
         "r must be refused an answer here:\n{}",
         out.stdout
     );
@@ -124,6 +124,26 @@ fn review_counts_a_refusal_and_keeps_walking() {
     );
     assert_eq!(vault.items("inbox").len(), 2, "nothing moved");
     assert!(out.stdout.contains("failed"), "{}", out.stdout);
+}
+
+#[test]
+fn review_held_walk_restores_and_never_offers_hold() {
+    let vault = TestVault::new("review-held");
+    let items = seed(&vault, &["aaa", "bbb"]);
+    for item in &items {
+        vault.run(["hold", item]).assert_ok();
+    }
+
+    let out = vault.run_with_input(["review", "--state", "held"], "h\nr\nl\n");
+    out.assert_ok();
+    // First item: 'h' is refused an answer (already held), then 'r' restores.
+    assert!(out.stdout.contains("answer r, l, or q"), "{}", out.stdout);
+    assert_eq!(
+        std::fs::read_to_string(vault.work.join("aaa.txt")).unwrap(),
+        "bytes of aaa"
+    );
+    assert_eq!(vault.items("held"), vec![items[1].clone()]);
+    assert_eq!(vault.items("closed"), vec![items[0].clone()]);
 }
 
 #[test]

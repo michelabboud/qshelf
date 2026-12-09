@@ -1,4 +1,6 @@
-//! `qshelf review` — walk the inbox at close-out, one item at a time.
+//! `qshelf review` — walk shelved items at close-out, one at a time.
+//! Default walk: the inbox. `--state held` walks the held backlog instead
+//! (restore/leave only — holding again would be theatre).
 //!
 //! The procedure's review step done by hand is three separate commands per
 //! item (`list` to see it, then `restore` or `hold`, repeat) — which is why
@@ -36,13 +38,13 @@ enum Answer {
     Quit,
 }
 
-pub fn run(ctx: &Ctx) -> Result<()> {
+pub fn run(ctx: &Ctx, state: State) -> Result<()> {
     let style = &ctx.style;
-    let items = ctx.vault.items_in(State::Inbox)?;
+    let items = ctx.vault.items_in(state)?;
     if items.is_empty() {
         println!(
             "{} {}",
-            style.bold("inbox is empty"),
+            style.bold(&format!("{} is empty", state.dir_name())),
             style.dim("— nothing to review"),
         );
         return Ok(());
@@ -85,11 +87,16 @@ pub fn run(ctx: &Ctx) -> Result<()> {
         }
 
         let readable = manifest.is_ok();
+        // Holding is an inbox action; a held item is already held, so its
+        // walk offers restore/leave/quit only.
+        let can_hold = readable && state == State::Inbox;
         let answer = loop {
-            let prompt = if readable {
+            let prompt = if !readable {
+                "[l]eave (Enter)  [q]uit — manifest unreadable"
+            } else if can_hold {
                 "[r]estore  [h]old  [l]eave (Enter)  [q]uit"
             } else {
-                "[l]eave (Enter)  [q]uit — manifest unreadable"
+                "[r]estore  [l]eave (Enter)  [q]uit"
             };
             print!("  {prompt} > ");
             std::io::stdout()
@@ -104,10 +111,19 @@ pub fn run(ctx: &Ctx) -> Result<()> {
                 // walking; everything not yet shown stays in the inbox.
                 break Answer::Quit;
             }
-            match parse_answer(line.trim(), readable) {
+            match parse_answer(line.trim(), readable, can_hold) {
                 Some(answer) => break answer,
                 None => {
-                    println!("  {}", style.yellow("? — answer r, h, l, or q"));
+                    println!(
+                        "  {}",
+                        style.yellow(if !readable {
+                            "? — answer l or q"
+                        } else if can_hold {
+                            "? — answer r, h, l, or q"
+                        } else {
+                            "? — answer r, l, or q"
+                        })
+                    );
                 }
             }
         };
@@ -163,12 +179,12 @@ pub fn run(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-fn parse_answer(text: &str, readable: bool) -> Option<Answer> {
+fn parse_answer(text: &str, can_restore: bool, can_hold: bool) -> Option<Answer> {
     match text.to_lowercase().as_str() {
         "q" | "quit" => Some(Answer::Quit),
         "l" | "leave" | "" => Some(Answer::Leave),
-        "r" | "restore" if readable => Some(Answer::Restore),
-        "h" | "hold" if readable => Some(Answer::Hold),
+        "r" | "restore" if can_restore => Some(Answer::Restore),
+        "h" | "hold" if can_hold => Some(Answer::Hold),
         _ => None,
     }
 }
@@ -179,13 +195,28 @@ mod tests {
 
     #[test]
     fn answers_parse_and_unreadable_items_cannot_be_acted_on() {
-        assert!(matches!(parse_answer("r", true), Some(Answer::Restore)));
-        assert!(matches!(parse_answer("HOLD", true), Some(Answer::Hold)));
-        assert!(matches!(parse_answer("", true), Some(Answer::Leave)));
-        assert!(matches!(parse_answer("q", false), Some(Answer::Quit)));
-        assert!(parse_answer("r", false).is_none());
-        assert!(parse_answer("h", false).is_none());
-        assert!(parse_answer("delete", true).is_none());
-        assert!(parse_answer("x", true).is_none());
+        assert!(matches!(
+            parse_answer("r", true, true),
+            Some(Answer::Restore)
+        ));
+        assert!(matches!(
+            parse_answer("HOLD", true, true),
+            Some(Answer::Hold)
+        ));
+        assert!(matches!(parse_answer("", true, true), Some(Answer::Leave)));
+        assert!(matches!(
+            parse_answer("q", false, false),
+            Some(Answer::Quit)
+        ));
+        assert!(parse_answer("r", false, false).is_none());
+        assert!(parse_answer("h", false, false).is_none());
+        // Held walk: restore offered, hold not (already held).
+        assert!(matches!(
+            parse_answer("r", true, false),
+            Some(Answer::Restore)
+        ));
+        assert!(parse_answer("h", true, false).is_none());
+        assert!(parse_answer("delete", true, true).is_none());
+        assert!(parse_answer("x", true, true).is_none());
     }
 }

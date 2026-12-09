@@ -75,8 +75,8 @@ enum Command {
     Close(CloseArgs),
     /// One-screen summary of the vault.
     Status(StatusArgs),
-    /// Walk the inbox one item at a time: restore, hold, or leave.
-    Review,
+    /// Walk shelved items one at a time: restore, hold, or leave.
+    Review(ReviewArgs),
     /// Ask the derived index: filter items by system, task, state, outcome.
     Query(QueryArgs),
     /// Emit the close-out "Quarantined" section for a date window.
@@ -163,6 +163,14 @@ struct ReindexArgs {
     /// tables. Use this when the file itself is damaged or from a newer qshelf.
     #[arg(long)]
     drop: bool,
+}
+
+#[derive(Args, Debug)]
+struct ReviewArgs {
+    /// Which shelved state to walk. Default: inbox. Held items offer
+    /// restore/leave only (they are already held).
+    #[arg(long, value_parser = ["inbox", "held"])]
+    state: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -374,7 +382,13 @@ fn run(cli: Cli, style: Style) -> Result<(), Error> {
             },
         ),
         Command::Status(args) => cmd::status::run(&ctx, args.json, args.disk),
-        Command::Review => cmd::review::run(&ctx),
+        Command::Review(args) => {
+            let state = match args.state.as_deref() {
+                Some("held") => qshelf::vault::State::Held,
+                _ => qshelf::vault::State::Inbox,
+            };
+            cmd::review::run(&ctx, state)
+        }
         Command::Query(args) => cmd::query::run(
             &ctx,
             cmd::query::Args {

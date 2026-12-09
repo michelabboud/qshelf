@@ -164,9 +164,9 @@ numbers, not column scrapes.
 
 ### `review`
 
-`qshelf review`
+`qshelf review [--state inbox|held]`
 
-Walks `inbox/` in name order, one item at a time: provenance and reason on
+Walks `inbox/` (or `held/` with `--state held`, restore/leave only) in name order, one item at a time: provenance and reason on
 screen, then `[r]estore`, `[h]old`, `[l]eave` (Enter), or `[q]uit`. Answers
 come from stdin, so a terminal and a piped script drive identical code;
 EOF stops the walk with the rest left in place, and the closing tally says
