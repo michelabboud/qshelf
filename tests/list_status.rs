@@ -270,3 +270,37 @@ fn status_json_summarizes_the_vault_as_numbers() {
         out.stdout
     );
 }
+
+#[test]
+fn status_names_unreadable_manifests_not_endless_stale() {
+    let vault = TestVault::new("status-unreadable");
+    vault.write("a.txt", "hello");
+    vault.run(["put", "a.txt", "--reason", "x"]).assert_ok();
+    let item = vault.only_item("inbox");
+    // Corrupt the manifest, then reindex: the row vanishes and cannot come
+    // back until the manifest is repaired. Status must say that, not loop
+    // forever on "run reindex".
+    std::fs::write(
+        vault.item_dir("inbox", &item).join("MANIFEST.md"),
+        "not a manifest\n",
+    )
+    .unwrap();
+    vault.run(["reindex"]).assert_ok();
+
+    let out = vault.run(["status"]);
+    out.assert_ok();
+    assert!(
+        out.stdout.contains("unreadable manifest") && out.stdout.contains("cannot be indexed"),
+        "status must name the real cause:\n{}",
+        out.stdout
+    );
+
+    let out = vault.run(["status", "--json"]);
+    out.assert_ok();
+    assert!(
+        out.stdout.contains("\"unreadable_manifests\":1"),
+        "{}",
+        out.stdout
+    );
+    assert!(out.stdout.contains("\"state\":\"stale\""), "{}", out.stdout);
+}

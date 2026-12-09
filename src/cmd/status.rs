@@ -15,7 +15,15 @@ use crate::vault::State;
 /// The derived index, summarised for both renderers.
 enum IndexState {
     InStep(i64),
-    Stale(i64),
+    /// Rows disagree with the disk. `unreadable` of the `missing` items
+    /// could not be indexed at all (their manifests do not parse), which
+    /// `reindex` cannot heal — saying only "run reindex" there sends the
+    /// operator in circles (the live vault sat in exactly that state).
+    Stale {
+        rows: i64,
+        missing: usize,
+        unreadable: usize,
+    },
     Unreadable(String),
     Absent,
 }
@@ -24,14 +32,15 @@ impl IndexState {
     fn as_str(&self) -> &'static str {
         match self {
             IndexState::InStep(_) => "in-step",
-            IndexState::Stale(_) => "stale",
+            IndexState::Stale { .. } => "stale",
             IndexState::Unreadable(_) => "unreadable",
             IndexState::Absent => "absent",
         }
     }
     fn rows(&self) -> Option<i64> {
         match self {
-            IndexState::InStep(n) | IndexState::Stale(n) => Some(*n),
+            IndexState::InStep(n) => Some(*n),
+            IndexState::Stale { rows, .. } => Some(*rows),
             IndexState::Unreadable(_) | IndexState::Absent => None,
         }
     }
@@ -43,6 +52,7 @@ pub fn run(ctx: &Ctx, json: bool) -> Result<()> {
 
     // ---- Collect once, render either way ----------------------------------
     let mut per_state: Vec<(State, usize, u64)> = Vec::new();
+    let mut on_disk: Vec<(String, std::path::PathBuf)> = Vec::new();
     let mut total_items = 0_usize;
     let mut total_bytes = 0_u64;
     let mut oldest: Option<(String, i64)> = None;
@@ -64,6 +74,7 @@ pub fn run(ctx: &Ctx, json: bool) -> Result<()> {
                 }
             }
         }
+        on_disk.extend(items.iter().map(|i| (i.name.clone(), i.manifest_path())));
         per_state.push((state, items.len(), bytes));
     }
 
@@ -82,9 +93,32 @@ pub fn run(ctx: &Ctx, json: bool) -> Result<()> {
 
     let db_path = ctx.vault.root().join(crate::ledger::FILE_NAME);
     let index_state = if db_path.exists() {
-        match crate::ledger::Ledger::open(ctx.vault.root()).and_then(|l| l.count()) {
-            Ok(indexed) if indexed as usize == total_items => IndexState::InStep(indexed),
-            Ok(indexed) => IndexState::Stale(indexed),
+        match crate::ledger::Ledger::open(ctx.vault.root()) {
+            Ok(ledger) => match ledger.count() {
+                Ok(indexed) if indexed as usize == total_items => IndexState::InStep(indexed),
+                Ok(indexed) => {
+                    // Which items are missing, and why: only manifests that
+                    // fail to parse explain a gap reindex cannot close.
+                    let indexed_names: std::collections::HashSet<String> = ledger
+                        .all()
+                        .map(|rows| rows.into_iter().map(|r| r.item).collect())
+                        .unwrap_or_default();
+                    let missing: Vec<&(String, std::path::PathBuf)> = on_disk
+                        .iter()
+                        .filter(|(name, _)| !indexed_names.contains(name))
+                        .collect();
+                    let unreadable = missing
+                        .iter()
+                        .filter(|(_, path)| Manifest::load(path).is_err())
+                        .count();
+                    IndexState::Stale {
+                        rows: indexed,
+                        missing: missing.len(),
+                        unreadable,
+                    }
+                }
+                Err(e) => IndexState::Unreadable(e.to_string()),
+            },
             Err(e) => IndexState::Unreadable(e.to_string()),
         }
     } else {
@@ -178,13 +212,23 @@ pub fn run(ctx: &Ctx, json: bool) -> Result<()> {
             if *indexed == 1 { "" } else { "s" },
             db_path.display()
         ),
-        IndexState::Stale(indexed) => println!(
-            "  {} {}",
-            style.dim("index:"),
-            style.yellow(&format!(
-                "{indexed} rows for {total_items} items on disk — STALE; run `qshelf reindex`"
-            ))
-        ),
+        IndexState::Stale {
+            rows: indexed,
+            missing,
+            unreadable,
+        } => {
+            let msg = if *unreadable == *missing && *missing > 0 {
+                format!(
+                    "{indexed} rows for {total_items} items on disk — {unreadable} unreadable manifest{} cannot be indexed; repair them, then `qshelf reindex`",
+                    if *unreadable == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "{indexed} rows for {total_items} items on disk — STALE; run `qshelf reindex`"
+                )
+            };
+            println!("  {} {}", style.dim("index:"), style.yellow(&msg));
+        }
         IndexState::Unreadable(e) => println!(
             "  {} {}",
             style.dim("index:"),
@@ -244,8 +288,12 @@ fn print_json(
         Some(n) => n.to_string(),
         None => "null".to_string(),
     };
+    let unreadable_manifests = match index_state {
+        IndexState::Stale { unreadable, .. } => unreadable.to_string(),
+        _ => "null".to_string(),
+    };
     println!(
-        "{{\"version\":{},\"root\":{},\"states\":{{{states}}},\"total_items\":{total_items},\"total_bytes\":{total_bytes},\"oldest_inbox\":{oldest_json},\"ledger_rows\":{ledger_rows},\"index\":{{\"state\":{},\"rows\":{index_rows},\"error\":{index_error}}},\"warn\":{}}}",
+        "{{\"version\":{},\"root\":{},\"states\":{{{states}}},\"total_items\":{total_items},\"total_bytes\":{total_bytes},\"oldest_inbox\":{oldest_json},\"ledger_rows\":{ledger_rows},\"index\":{{\"state\":{},\"rows\":{index_rows},\"unreadable_manifests\":{unreadable_manifests},\"error\":{index_error}}},\"warn\":{}}}",
         json_string(env!("CARGO_PKG_VERSION")),
         json_string(&ctx.vault.root().display().to_string()),
         json_string(index_state.as_str()),
