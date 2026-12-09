@@ -136,6 +136,15 @@ fn q1_a_legacy_vault_without_a_sentinel_still_opens_and_is_upgraded() {
     }
     std::fs::write(legacy.join("INDEX.md"), "# Quarantine ledger\n").unwrap();
     std::fs::write(legacy.join("README.md"), "mine\n").unwrap();
+    // On Windows the fixture files inherit the runner workspace DACL,
+    // which may carry no ACE for the test token's user at all (measured:
+    // qshelf then correctly reports Access denied reading INDEX.md).
+    // A real legacy vault's files are owner-only — qshelf created them
+    // that way — so spell the fixture that way too.
+    #[cfg(windows)]
+    for fixture in [legacy.join("INDEX.md"), legacy.join("README.md")] {
+        qshelf::platform::set_owner_only(&fixture, false).unwrap();
+    }
 
     let out = vault
         .qshelf()
@@ -541,9 +550,15 @@ fn q10_restore_to_records_the_real_destination_durably() {
         .assert_ok();
 
     let manifest = vault.manifest("closed", &item);
-    // Manifest fields escape backslashes, so search the escaped spelling
-    // on Windows (a no-op replacement on Unix).
-    let needle = elsewhere.display().to_string().replace('\\', "\\\\");
+    // Search the RESOLVED destination (platform canonical form — the
+    // harness work path may carry a verbatim prefix on Windows), in the
+    // manifest's escaped spelling (backslashes doubled; a no-op on Unix).
+    let landed_dir = qshelf::platform::canonicalize(elsewhere.parent().unwrap()).unwrap();
+    let needle = landed_dir
+        .join("landed.txt")
+        .display()
+        .to_string()
+        .replace('\\', "\\\\");
     assert!(
         manifest.contains(&needle),
         "the manifest must say where it went:\n{manifest}"
