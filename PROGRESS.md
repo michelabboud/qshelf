@@ -2,14 +2,14 @@
 
 **Held, 2026-10-03:** the macOS version is paused. Michel: "pause the macos version for now." The concurrency finding in [report 0006](docs/reports/0006-macos-concurrency-open-finding.md) stays open, the macOS CI job stays red on purpose, and that work resumes only when he says so. It does not gate Linux work.
 
-**Current version:** 0.3.3 (2026-12-09) · **Status:** **checkpointed
-`checkpoint/0.3.3`, not released.** 0.3.3 adds `restore --dry-run` and
-`--json` on `list`/`status`, makes `disk_size` and `copy_tree` iterative
-(L6), and resumes the macOS work below: report 0006's lead 1 confirmed in
-CI logs (`vault-root-in-repo` from the harness fallback) and fixed.
-0.3.2 (checkpointed earlier the same day) was the dependency update.
-A release tag waits on a fully green CI run, macOS included. Last
-release: 0.3.1, tagged `v0.3.1`. 0.3.1 put the banner on `--help` and wrote the macOS finding down.
+**Current version:** 0.3.4 (2026-12-09) · **Status:** **checkpointed
+`checkpoint/0.3.4`, not released.** 0.3.4 adds `qshelf query` and
+`qshelf report`, and fixes the manifest parser never reading its own
+`task`/`system` line (every ledger row had both empty). 0.3.3 added
+`restore --dry-run`, `--json`, and the L6 iterative walks, and resumed
+the macOS work: report 0006 lead 1 confirmed in CI logs and fixed in the
+harness. A release tag waits on a fully green CI run, macOS included.
+Last release: 0.3.1, tagged `v0.3.1`. 0.3.1 put the banner on `--help` and wrote the macOS finding down.
 0.3.0 is the release under it: dressed, and under CI. The CI added in 0.2.3 found two real test
 defects on its very first push — a scheduler-dependent race in the warning
 channel's test double, and a movefs assertion that hardcoded Linux — both fixed
@@ -132,11 +132,10 @@ next version, for Michel to pick from.
 2. **`qshelf review`** — walk `inbox/` interactively at close-out, one item at
    a time: restore, hold, or leave. The procedure's §5 step, which is currently
    done by hand with three separate commands.
-3. **`qshelf query`** — expose the derived index properly (by system, by date
-   range, by outcome). The database exists; nothing yet spends it.
-4. **Close-out report output** — `qshelf report --since <date>` emitting the
-   "Quarantined" section that `QUARANTINE.md` §4 requires a lane's final
-   message to carry, so the report cannot drift from the vault.
+3. ~~**`qshelf query`**~~ — **done in 0.3.4** (by system, task, state,
+   outcome, date window; `--json` too).
+4. ~~**Close-out report output** — `qshelf report --since <date>`~~ —
+   **done in 0.3.4**, from the manifests so it cannot drift.
 5. **Database flows (§3)** — `qshelf db` for `sqlite3 .backup` and `pg_dump`
    copies into `db/`. Each needs its own safety analysis first; a dump of a
    live database is not a quarantine of it, and mai's PostgreSQL is out of

@@ -5,6 +5,30 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## [0.3.4] — 2026-12-09
+
+### Added
+
+- **`qshelf query`** — filter the derived index by system, task, state,
+  outcome substring, and quarantine date window. All values bind as SQL
+  parameters. With no index it refuses and names `qshelf reindex` rather
+  than faking an answer from a manifest walk, and it flags staleness by
+  counting the disk. `--json` emits the full rows.
+- **`qshelf report --since <DATE> [--until <DATE>]`** — the close-out
+  "Quarantined" section (item, original path, reason, outcome or
+  still-set-aside state, restore command) generated from the manifests in
+  the window, so the report cannot drift from the vault. Unreadable
+  manifests are listed with their error, never skipped.
+
+### Fixed
+
+- **Manifests now parse their own `task`/`system` line.** The writer emits
+  `- task: … · system: …` and the parser never read it, so both fields
+  loaded empty and every ledger row since v0.2.0 carried empty system and
+  task — invisible until `query` filtered on them. Roundtrip test extended
+  and watched fail first. Existing vaults heal with `qshelf reindex`; the
+  schema is unchanged.
+
 ## [0.3.3] — 2026-12-09
 
 ### Added
@@ -752,6 +776,7 @@ has no `--force` escape, which is deliberate.
   `INDEX.md`. The vault is local by law, which keeps us clear of NFS `flock`
   unreliability.
 
+[0.3.4]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.4
 [0.3.3]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.3
 [0.3.2]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.2
 [0.3.1]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.1
