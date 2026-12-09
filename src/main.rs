@@ -151,6 +151,10 @@ struct StatusArgs {
     /// Machine-readable output: one JSON object instead of the human page.
     #[arg(long)]
     json: bool,
+
+    /// Per-item size breakdown: the largest items first (top 20).
+    #[arg(long)]
+    disk: bool,
 }
 
 #[derive(Args, Debug)]
@@ -369,7 +373,7 @@ fn run(cli: Cli, style: Style) -> Result<(), Error> {
                 approved: args.approved,
             },
         ),
-        Command::Status(args) => cmd::status::run(&ctx, args.json),
+        Command::Status(args) => cmd::status::run(&ctx, args.json, args.disk),
         Command::Review => cmd::review::run(&ctx),
         Command::Query(args) => cmd::query::run(
             &ctx,

@@ -46,20 +46,30 @@ impl IndexState {
     }
 }
 
-pub fn run(ctx: &Ctx, json: bool) -> Result<()> {
+pub fn run(ctx: &Ctx, json: bool, disk: bool) -> Result<()> {
     let style = &ctx.style;
     let now = timefmt::now_unix();
 
     // ---- Collect once, render either way ----------------------------------
     let mut per_state: Vec<(State, usize, u64)> = Vec::new();
     let mut on_disk: Vec<(String, std::path::PathBuf)> = Vec::new();
+    // Per-item sizes for `--disk`: collected in the same walk the totals
+    // already pay for, so the breakdown costs no extra traversal.
+    let mut sized: Vec<(State, String, u64)> = Vec::new();
     let mut total_items = 0_usize;
     let mut total_bytes = 0_u64;
     let mut oldest: Option<(String, i64)> = None;
 
     for state in State::ALL {
         let items = ctx.vault.items_in(state)?;
-        let bytes: u64 = items.iter().map(|i| hash::disk_size(&i.dir)).sum();
+        let mut bytes: u64 = 0;
+        for item in &items {
+            let size = hash::disk_size(&item.dir);
+            bytes += size;
+            if disk {
+                sized.push((state, item.name.clone(), size));
+            }
+        }
         total_items += items.len();
         total_bytes += bytes;
 
@@ -125,6 +135,10 @@ pub fn run(ctx: &Ctx, json: bool) -> Result<()> {
         IndexState::Absent
     };
 
+    // Largest-first, name as tiebreak so equal sizes order stably.
+    sized.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+    let largest: Vec<&(State, String, u64)> = sized.iter().take(20).collect();
+
     if json {
         return print_json(
             ctx,
@@ -135,6 +149,7 @@ pub fn run(ctx: &Ctx, json: bool) -> Result<()> {
             &oldest_reason,
             ledger_rows,
             &index_state,
+            &largest,
         );
     }
 
@@ -243,6 +258,23 @@ pub fn run(ctx: &Ctx, json: bool) -> Result<()> {
     // The warning channel names itself here, once — never per operation.
     println!("  {} {}", style.dim("warn:"), ctx.warner.describe());
 
+    if disk && !largest.is_empty() {
+        println!(
+            "\n  {} (top {} of {})",
+            style.dim("largest items:"),
+            largest.len(),
+            total_items
+        );
+        for (state, name, size) in &largest {
+            println!(
+                "  {:>10}  {}/{}",
+                timefmt::fmt_size(*size),
+                state.dir_name(),
+                name
+            );
+        }
+    }
+
     if total_items == 0 {
         println!("\n{}", style.green("nothing is set aside."));
     }
@@ -259,6 +291,7 @@ fn print_json(
     oldest_reason: &str,
     ledger_rows: usize,
     index_state: &IndexState,
+    largest: &[&(State, String, u64)],
 ) -> Result<()> {
     let mut states = String::new();
     for (i, (state, count, bytes)) in per_state.iter().enumerate() {
@@ -292,8 +325,25 @@ fn print_json(
         IndexState::Stale { unreadable, .. } => unreadable.to_string(),
         _ => "null".to_string(),
     };
+    let largest_json = if largest.is_empty() {
+        String::new()
+    } else {
+        let mut s = String::from(",\"largest\":[");
+        for (i, (state, name, size)) in largest.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!(
+                "{{\"item\":{},\"state\":{},\"bytes\":{size}}}",
+                json_string(name),
+                json_string(state.dir_name()),
+            ));
+        }
+        s.push(']');
+        s
+    };
     println!(
-        "{{\"version\":{},\"root\":{},\"states\":{{{states}}},\"total_items\":{total_items},\"total_bytes\":{total_bytes},\"oldest_inbox\":{oldest_json},\"ledger_rows\":{ledger_rows},\"index\":{{\"state\":{},\"rows\":{index_rows},\"unreadable_manifests\":{unreadable_manifests},\"error\":{index_error}}},\"warn\":{}}}",
+        "{{\"version\":{},\"root\":{},\"states\":{{{states}}},\"total_items\":{total_items},\"total_bytes\":{total_bytes},\"oldest_inbox\":{oldest_json},\"ledger_rows\":{ledger_rows},\"index\":{{\"state\":{},\"rows\":{index_rows},\"unreadable_manifests\":{unreadable_manifests},\"error\":{index_error}}},\"warn\":{}{largest_json}}}",
         json_string(env!("CARGO_PKG_VERSION")),
         json_string(&ctx.vault.root().display().to_string()),
         json_string(index_state.as_str()),

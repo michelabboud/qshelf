@@ -304,3 +304,34 @@ fn status_names_unreadable_manifests_not_endless_stale() {
     );
     assert!(out.stdout.contains("\"state\":\"stale\""), "{}", out.stdout);
 }
+
+#[test]
+fn status_disk_lists_largest_items_first() {
+    let vault = TestVault::new("status-disk");
+    vault.write("small.txt", "tiny");
+    vault
+        .run(["put", "small.txt", "--reason", "x", "--task", "small"])
+        .assert_ok();
+    let big = "b".repeat(50_000);
+    vault.write("big.txt", &big);
+    vault
+        .run(["put", "big.txt", "--reason", "x", "--task", "big"])
+        .assert_ok();
+
+    let out = vault.run(["status", "--disk"]);
+    out.assert_ok();
+    assert!(out.stdout.contains("largest items:"), "{}", out.stdout);
+    let big_pos = out.stdout.find("_big_").expect("big item listed");
+    let small_pos = out.stdout.find("_small_").expect("small item listed");
+    assert!(big_pos < small_pos, "largest first:\n{}", out.stdout);
+
+    let out = vault.run(["status", "--disk", "--json"]);
+    out.assert_ok();
+    assert!(out.stdout.contains("\"largest\":["), "{}", out.stdout);
+    assert!(out.stdout.contains("_big_"), "{}", out.stdout);
+
+    // Without --disk the breakdown stays off the page.
+    let out = vault.run(["status"]);
+    out.assert_ok();
+    assert!(!out.stdout.contains("largest items:"), "{}", out.stdout);
+}
