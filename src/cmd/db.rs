@@ -100,8 +100,14 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     };
 
     let date = timefmt::fmt_date_utc(timefmt::now_unix());
-    let staging = db_dir.join(format!(".{slug}.tmp-{}", std::process::id()));
-    remove_staging(&staging);
+    // Unguessable staging name, as in movefs: ownership is established by
+    // creating the path, never by deleting whatever sits at a predictable
+    // name (the R4 lesson). Nothing is removed before the copy.
+    let staging = db_dir.join(format!(
+        ".{slug}.tmp-{}-{}",
+        std::process::id(),
+        crate::movefs::staging_nonce()
+    ));
 
     // ---- Phase 1 (validation) is above; phase 2: the copy, alone ---------
     let (bytes, proof) = match (&args.source, &args.pg) {
@@ -188,7 +194,7 @@ fn validate_sqlite_source(ctx: &Ctx, source: &str) -> Result<PathBuf> {
             abs.display()
         )));
     }
-    let canonical = std::fs::canonicalize(&abs)
+    let canonical = crate::platform::canonicalize(&abs)
         .map_err(|e| Error::io(format!("resolving {}", abs.display()), e))?;
     validate::refuse_forbidden_locations(&canonical, &ctx.vault)?;
     let mut header = [0u8; 16];

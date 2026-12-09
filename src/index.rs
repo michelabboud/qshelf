@@ -11,7 +11,7 @@
 //! `rename`, which swaps the inode — a competitor holding a lock on the *old*
 //! inode would think it owned a file nobody was writing to any more.
 
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 
@@ -164,22 +164,18 @@ fn replace_status(line: &str, status: &str) -> String {
 /// Write through a temp file and `rename`, so a ledger is never observed
 /// half-written — not even by a reader that ignores the lock.
 fn write_atomically(path: &Path, contents: &str) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-
     // Unique per process, as in `manifest::write_atomically`. The ledger write
     // is already serialised by the lock, so this is belt and braces — but it
     // also makes any leftover temp file attributable to the lane that died.
     let tmp = path.with_extension(format!("md.{}.tmp", std::process::id()));
     {
-        // 0600 explicitly: `File::create` would take the umask default,
-        // usually 0644, and the rename would then carry that mode onto the
-        // ledger — quietly undoing the 0600 the vault set when it created it.
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
+        // Owner-only creation (0600 on Unix, owner-only DACL on Windows):
+        // `File::create` would take the inherited default and the rename
+        // would carry that onto the ledger. Any stale temp at this name —
+        // including a planted symlink — is unlinked first, and creation
+        // then refuses to write through anything that remains.
+        let _ = std::fs::remove_file(&tmp);
+        let mut file = crate::platform::create_file_excl_owner_only(&tmp)
             .ctx(format!("creating {}", tmp.display()))?;
         file.write_all(contents.as_bytes())
             .ctx(format!("writing {}", tmp.display()))?;
@@ -190,10 +186,8 @@ fn write_atomically(path: &Path, contents: &str) -> Result<()> {
         path.display(),
         tmp.display()
     ))?;
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = File::open(parent)
-    {
-        let _ = dir.sync_all();
+    if let Some(parent) = path.parent() {
+        let _ = crate::platform::sync_dir(parent);
     }
     Ok(())
 }

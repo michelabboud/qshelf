@@ -236,17 +236,29 @@ fn a_stale_index_is_reported_rather_than_believed() {
 
     // Quarantine something with the index made read-only, so the row cannot be
     // written and the index falls behind the filesystem.
-    use std::os::unix::fs::PermissionsExt;
     let db = db_path(&vault);
-    let read_only = std::fs::Permissions::from_mode(0o400);
-    std::fs::set_permissions(&db, read_only).unwrap();
+    qshelf::platform::restore_mode_path(
+        &db,
+        &qshelf::platform::PortableMode {
+            bits: 0o400,
+            readonly: true,
+        },
+    )
+    .unwrap();
 
     vault.write("late.txt", "arrived after the index froze");
     let out = vault.run(["put", "late.txt", "--reason", "late", "--task", "delta"]);
     // The quarantine still succeeds — the index is derived.
     out.assert_ok();
 
-    std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+    qshelf::platform::restore_mode_path(
+        &db,
+        &qshelf::platform::PortableMode {
+            bits: 0o600,
+            readonly: false,
+        },
+    )
+    .unwrap();
     let status = vault.run(["status"]);
     status.assert_ok();
     assert!(

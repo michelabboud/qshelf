@@ -13,7 +13,6 @@
 //! it happened".
 
 use std::fs::{self, File};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, IoContext, Result};
@@ -61,6 +60,9 @@ impl MoveKind {
             // from the kernel, and that is not atomic.
             MoveKind::Rename(NoReplaceMethod::ClaimAndVerify) => {
                 "rename with a held-open claim (this filesystem lacks RENAME_NOREPLACE)"
+            }
+            MoveKind::Rename(NoReplaceMethod::WindowsClaim) => {
+                "rename with a held CREATE_NEW claim moved into place (Windows has no atomic no-replace rename)"
             }
             MoveKind::CopyVerify => "copy + fsync + re-hash + verify + remove (EXDEV fallback)",
         }
@@ -376,9 +378,9 @@ fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
     while let Some(task) = stack.pop() {
         let (src, dest) = match task {
             CopyTask::FinishDir(dir_dest, meta) => {
-                fs::set_permissions(
+                crate::platform::restore_mode_path(
                     &dir_dest,
-                    fs::Permissions::from_mode(meta.permissions().mode()),
+                    &crate::platform::portable_mode_of(&meta),
                 )
                 .ctx(format!("restoring the mode of {}", dir_dest.display()))?;
                 set_times(&dir_dest, &meta);
@@ -389,9 +391,7 @@ fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
                 // a rewrite and claimed by two rounds of documents; it is
                 // checked to be in the bytes. Durability itself cannot be
                 // falsified without power-loss hardware.)
-                if let Ok(handle) = File::open(&dir_dest) {
-                    let _ = handle.sync_all();
-                }
+                let _ = crate::platform::sync_dir(&dir_dest);
                 continue;
             }
             CopyTask::Copy(src, dest) => (src, dest),
@@ -409,7 +409,7 @@ fn copy_one(src: &Path, dest: &Path, stack: &mut Vec<CopyTask>) -> Result<()> {
 
     if file_type.is_symlink() {
         let target = fs::read_link(src).ctx(format!("reading symlink {}", src.display()))?;
-        std::os::unix::fs::symlink(&target, dest).ctx(format!(
+        crate::platform::create_symlink(&target, dest).ctx(format!(
             "recreating symlink {} -> {}",
             dest.display(),
             target.display()
@@ -461,8 +461,7 @@ fn copy_one(src: &Path, dest: &Path, stack: &mut Vec<CopyTask>) -> Result<()> {
         src.display(),
         dest.display()
     ))?;
-    writer
-        .set_permissions(fs::Permissions::from_mode(meta.permissions().mode()))
+    crate::platform::restore_mode_file(&writer, &crate::platform::portable_mode_of(&meta))
         .ctx(format!("restoring the mode of {}", dest.display()))?;
     writer
         .sync_all()
@@ -476,24 +475,14 @@ fn copy_one(src: &Path, dest: &Path, stack: &mut Vec<CopyTask>) -> Result<()> {
 /// not a reason to fail a quarantine, and the manifest records the original
 /// mtime regardless.
 fn set_times(path: &Path, meta: &fs::Metadata) {
-    let (Ok(accessed), Ok(modified)) = (meta.accessed(), meta.modified()) else {
-        return;
-    };
-    let times = fs::FileTimes::new()
-        .set_accessed(accessed)
-        .set_modified(modified);
-    if let Ok(file) = File::options().write(true).open(path) {
-        let _ = file.set_times(times);
-    }
+    crate::platform::set_times(path, meta);
 }
 
 /// Flush a directory entry so the rename/creation survives a power loss.
 /// Best-effort by design: durability is a bonus, not a precondition.
 fn sync_parent(path: &Path) {
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = File::open(parent)
-    {
-        let _ = dir.sync_all();
+    if let Some(parent) = path.parent() {
+        let _ = crate::platform::sync_dir(parent);
     }
 }
 
@@ -519,7 +508,7 @@ fn discard_staging(staging: &Path) {
 /// path exists" can never be mistaken for "this path is mine". A malicious
 /// same-user process is out of model (see ARCHITECTURE's threat model); it
 /// does not need to guess a name to delete a file.
-fn staging_nonce() -> String {
+pub(crate) fn staging_nonce() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -616,7 +605,7 @@ mod tests {
 
     /// Identity of a path, for tests that call the movers directly.
     fn ident(path: &Path) -> FileIdentity {
-        FileIdentity::of(path).unwrap()
+        crate::platform::identity_of_path(path).unwrap()
     }
 
     /// An authorisation for a path, using the test-only constructor.
@@ -654,7 +643,9 @@ mod tests {
         // primitive is still caught.
         #[cfg(target_os = "linux")]
         assert_eq!(kind, MoveKind::Rename(NoReplaceMethod::Kernel));
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        assert_eq!(kind, MoveKind::Rename(NoReplaceMethod::WindowsClaim));
+        #[cfg(not(any(target_os = "linux", windows)))]
         assert_eq!(kind, MoveKind::Rename(NoReplaceMethod::ClaimAndVerify));
 
         assert!(!src.exists());
@@ -668,7 +659,11 @@ mod tests {
         fs::create_dir_all(src.join("sub")).unwrap();
         fs::write(src.join("a.txt"), b"aaa").unwrap();
         fs::write(src.join("sub/b.txt"), b"bbb").unwrap();
-        fs::set_permissions(src.join("a.txt"), fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(src.join("a.txt"), fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let expected = hash::describe(&src).unwrap();
 
         let dest = dir.join("dest-tree");
@@ -685,15 +680,19 @@ mod tests {
             "the original must be gone after verification"
         );
         assert_eq!(fs::read(dest.join("sub/b.txt")).unwrap(), b"bbb");
-        assert_eq!(
-            fs::metadata(dest.join("a.txt"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600,
-            "modes must survive the copy"
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(dest.join("a.txt"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "modes must survive the copy"
+            );
+        }
     }
 
     #[test]
@@ -866,8 +865,8 @@ mod tests {
         let expected = hash::describe(&src).unwrap();
 
         // Pin it the way `validate_put` does, then swap the path underneath.
-        let pin = File::open(&src).unwrap();
-        let pinned = FileIdentity::of_handle(&pin).unwrap();
+        let pin = crate::platform::open_handle_no_follow(&src).unwrap();
+        let pinned = crate::platform::identity_of_handle(&pin).unwrap();
         fs::remove_file(&src).unwrap();
         fs::write(&src, b"an impostor").unwrap();
 
@@ -895,7 +894,9 @@ mod tests {
         // Depth fits macOS PATH_MAX (1024) there; see the disk_size test.
         #[cfg(target_os = "linux")]
         const DEPTH: usize = 1200;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        const DEPTH: usize = 60;
+        #[cfg(not(any(target_os = "linux", windows)))]
         const DEPTH: usize = 400;
         let mut current = src.clone();
         for _ in 0..DEPTH {
@@ -903,7 +904,11 @@ mod tests {
         }
         fs::create_dir_all(&current).unwrap();
         fs::write(current.join("leaf.txt"), b"deep bytes").unwrap();
-        fs::set_permissions(src.join("d"), fs::Permissions::from_mode(0o751)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(src.join("d"), fs::Permissions::from_mode(0o751)).unwrap();
+        }
         let dest = dir.join("copy");
         let (src2, dest2) = (src.clone(), dest.clone());
         let handle = std::thread::Builder::new()
@@ -916,15 +921,19 @@ mod tests {
             copied = copied.join("d");
         }
         assert_eq!(fs::read(copied.join("leaf.txt")).unwrap(), b"deep bytes");
-        assert_eq!(
-            fs::metadata(dir.join("copy/d"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o751,
-            "directory modes survive the deep copy"
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(dir.join("copy/d"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o751,
+                "directory modes survive the deep copy"
+            );
+        }
     }
 
     #[test]

@@ -69,28 +69,30 @@ Requires Rust **1.89** or newer (`std::fs::File::lock` was stabilised there)
 and a C compiler at build time (the vendored SQLite). Nothing extra is needed
 at runtime.
 
-Five dependencies, each vetted: `clap`, `clap_complete`, and `sha2`
+Direct dependencies, each vetted: `clap`, `clap_complete`, and `sha2`
 ([report 0001](docs/reports/0001-dependency-vetting.md)), `rusqlite`
-([report 0004](docs/reports/0004-rusqlite-vetting.md)), `libc`
-([report 0005](docs/reports/0005-libc-vetting.md)) and `clap_complete` ([report 0007](docs/reports/0007-clap-complete-vetting.md)).
+([report 0004](docs/reports/0004-rusqlite-vetting.md)), `clap_complete`
+([report 0007](docs/reports/0007-clap-complete-vetting.md)), and the OS
+crates' own `libc` ([report 0005](docs/reports/0005-libc-vetting.md)) and
+`windows-sys` ([report 0008](docs/reports/0008-windows-sys-vetting.md),
+already transitive via clap before it became direct).
 
-**Supported platform: Linux.** Other Unixes compile and fall back to a
-documented, non-atomic no-replace path; CI exercises macOS, but Linux is the
-platform the guarantees are written against. macOS was paused 2026-10-03 and
-resumed 2026-12-09 ([report 0006](docs/reports/0006-macos-concurrency-open-finding.md),
-resolved): the full suite passes on macOS in CI, claim-and-verify fallback
-included.
-
-**Windows is not supported, and this is a design decision rather than a gap.**
-qshelf's safety is not a layer above the filesystem — it *is* the Unix
-primitives: `renameat2(RENAME_NOREPLACE)` for a move that cannot clobber,
-`O_NOFOLLOW` against symlink swaps, `0700`/`0600` modes for a private vault,
-and `(dev, inode)` for identity that survives a rename. Windows has analogues
-for some of these and no equivalent for others, so a Windows build would ship a
-materially weaker guarantee under the same name — which is the exact failure
-this tool exists to prevent. CI asserts the claim rather than merely printing
-it: the `windows-platform-claim` job fails if the build ever starts succeeding
-there, or if this paragraph disappears.
+**Supported platforms: Linux, macOS and Windows** — in three honest tiers,
+because qshelf's safety is not a layer above the filesystem, it *is* the
+filesystem primitives, and they differ per OS ([ADR 0009](docs/adr/0009-platform-tiers-and-os-crates.md),
+superseding the Windows refusal in ADR 0007). Linux gets the kernel-atomic
+`renameat2(RENAME_NOREPLACE)` move. macOS and other Unixes take the
+claim-and-verify fallback (an `O_EXCL` claim held open and re-verified,
+not atomic). Windows takes a `CREATE_NEW` claim moved into place with
+`MoveFileEx` — fail-safe rather than atomic — with identity from volume
+serial + file index, owner-only access from an inheritance-blocked DACL
+instead of `0700`/`0600`, and a wider parent-swap window because Win32 has
+no handle-relative rename. Every move reports which tier it used. CI runs
+the full suite on all three OSes (debug and release), and the release
+publishes Linux x86_64, macOS arm64 + x86_64, and Windows x86_64 artifacts.
+On Windows the vault belongs on NTFS (or ReFS): FAT/exFAT has neither the
+file indexes nor the ACLs the guarantees rest on, and UNC vault roots are
+refused. Vaults are single-OS — manifests store OS-native paths.
 
 ## The front door
 

@@ -1,0 +1,22 @@
+[package]
+name = "qshelf-os-windows"
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Windows filesystem primitives for qshelf"
+license = "MIT"
+publish = false
+
+[dependencies]
+qshelf-os-api = { path = "../qshelf-os-api" }
+# Microsoft's own Win32 bindings. Already in the tree transitively via
+# clap/anstyle 0.101 — this makes the features qshelf needs explicit.
+# Vetted 2026-12-09 — see docs/reports/0008-windows-sys-vetting.md.
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_WindowsProgramming",
+    "Win32_System_SystemInformation",
+] }

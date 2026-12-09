@@ -65,7 +65,7 @@ pub struct Validation {
     /// Advisory findings that do not refuse the quarantine but must be seen.
     pub notes: Vec<String>,
     /// Identity of the target as seen through the handle below.
-    pub identity: crate::fsident::FileIdentity,
+    pub identity: crate::platform::FileId,
     /// An open handle to the target, held for as long as this `Validation`
     /// lives. The kernel cannot recycle an inode a descriptor still holds, so
     /// while this exists a file created at the same path is provably a
@@ -73,7 +73,7 @@ pub struct Validation {
     /// [`crate::movefs::move_path`] able to detect a swap at all. Remembering
     /// dev+inode without the pin would not: a delete-then-create in the same
     /// directory very often reuses the freed inode.
-    _pin: std::sync::Arc<std::fs::File>,
+    _pin: std::sync::Arc<crate::platform::Handle>,
 }
 
 impl Validation {
@@ -120,6 +120,16 @@ pub fn validate_put(raw: &Path, allow_dir: bool, vault: &Vault) -> Result<Valida
             .with_detail("use the hand procedure in QUARANTINE.md §2 for this one"));
     }
 
+    // Same faithfulness problem, Windows spelling: a name NTFS would
+    // alter (trailing dot/space) or refuse (reserved device name,
+    // forbidden characters) cannot be recorded and later restored to the
+    // same name. Always `None` on Unix.
+    if let Some(name) = target.file_name()
+        && let Some(reason) = crate::platform::illegal_name_reason(name)
+    {
+        return Err(Error::refused(laws::NAME_ILLEGAL, &target).with_detail(reason));
+    }
+
     refuse_forbidden_locations(&target, vault)?;
 
     if meta.is_dir() && !allow_dir {
@@ -148,6 +158,12 @@ pub fn validate_put(raw: &Path, allow_dir: bool, vault: &Vault) -> Result<Valida
             )),
         );
     }
+    if let Some(bad) = hash::first_illegal_name(&target)? {
+        return Err(Error::refused(laws::NAME_ILLEGAL, &target).with_detail(format!(
+            "it contains {}, whose name is not legal on this filesystem — use the hand procedure in QUARANTINE.md §2 for this tree",
+            bad.display()
+        )));
+    }
     let (kind, size, sha256) = if meta.is_dir() {
         (EntryKind::Dir, hash::total_size(&entries), None)
     } else {
@@ -165,11 +181,11 @@ pub fn validate_put(raw: &Path, allow_dir: bool, vault: &Vault) -> Result<Valida
 
     // Pin the target. Opening a directory read-only is legal on Linux and is
     // what keeps a tree's identity as well as a file's.
-    let pin = std::fs::File::open(&target).ctx(format!(
+    let pin = crate::platform::open_handle_no_follow(&target).ctx(format!(
         "opening {} to pin its identity for the move",
         target.display()
     ))?;
-    let identity = crate::fsident::FileIdentity::of_handle(&pin)
+    let identity = crate::platform::identity_of_handle(&pin)
         .map_err(|e| Error::io(format!("reading the identity of {}", target.display()), e))?;
 
     Ok(Validation {
@@ -210,7 +226,7 @@ pub fn resolve(raw: &Path) -> Result<PathBuf> {
     let parent = absolute
         .parent()
         .ok_or_else(|| Error::refused(laws::TARGET_MUST_EXIST, &absolute))?;
-    let parent = std::fs::canonicalize(parent).map_err(|_| {
+    let parent = crate::platform::canonicalize(parent).map_err(|_| {
         Error::refused(laws::TARGET_MUST_EXIST, &absolute)
             .with_detail("the containing directory does not exist")
     })?;
@@ -244,11 +260,18 @@ pub fn resolve_destination(raw: &Path) -> Result<PathBuf> {
     // go is what catches a SYMLINKED parent — `work/vaultlink/x` where
     // `vaultlink` points into the vault reads as an ordinary path and would
     // otherwise sail past a textual prefix check.
-    let mut resolved = PathBuf::from("/");
+    let mut resolved = PathBuf::new();
     for component in absolute.components() {
         use std::path::Component;
         match component {
-            Component::RootDir | Component::Prefix(_) => {}
+            // The prefix IS the drive on Windows; seeding from "/" would
+            // resolve a D:\\ original onto the current drive.
+            Component::Prefix(prefix) => {
+                resolved = PathBuf::from(prefix.as_os_str());
+            }
+            Component::RootDir => {
+                resolved.push(component.as_os_str());
+            }
             Component::CurDir => {}
             Component::ParentDir => {
                 resolved.pop();
@@ -257,7 +280,7 @@ pub fn resolve_destination(raw: &Path) -> Result<PathBuf> {
                 resolved.push(name);
                 // Follow an existing symlink component immediately, so the
                 // next `..` pops from where the link really points.
-                if let Ok(canonical) = std::fs::canonicalize(&resolved) {
+                if let Ok(canonical) = crate::platform::canonicalize(&resolved) {
                     resolved = canonical;
                 }
             }
@@ -277,7 +300,7 @@ pub fn resolve_destination(raw: &Path) -> Result<PathBuf> {
             _ => break,
         }
     }
-    let mut out = std::fs::canonicalize(&existing).unwrap_or(existing);
+    let mut out = crate::platform::canonicalize(&existing).unwrap_or(existing);
     for name in tail.iter().rev() {
         out.push(name);
     }
@@ -291,22 +314,28 @@ pub fn resolve_destination(raw: &Path) -> Result<PathBuf> {
 /// back *to* the same place is not a law. It is deliberately free of any
 /// existence check so it can judge a destination that is not there yet.
 pub fn refuse_forbidden_locations(target: &Path, vault: &Vault) -> Result<()> {
-    let vault_root = std::fs::canonicalize(vault.root()).unwrap_or_else(|_| vault.root().into());
+    let vault_root =
+        crate::platform::canonicalize(vault.root()).unwrap_or_else(|_| vault.root().into());
     if target == vault_root {
         return Err(Error::refused(laws::NOT_VAULT_ROOT, target));
     }
-    if target.starts_with(&vault_root) {
+    if crate::platform::path_starts_with_folded(target, &vault_root) {
         return Err(Error::refused(laws::NOT_IN_VAULT, target));
     }
 
-    let tmp = std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
-    if target.starts_with(&tmp) || target.starts_with("/tmp") {
-        return Err(Error::refused(laws::NOT_IN_TMP, target));
+    for temp_root in crate::platform::temp_roots() {
+        let canonical_temp =
+            crate::platform::canonicalize(&temp_root).unwrap_or_else(|_| temp_root.clone());
+        if crate::platform::path_starts_with_folded(target, &canonical_temp)
+            || crate::platform::path_starts_with_folded(target, &temp_root)
+        {
+            return Err(Error::refused(laws::NOT_IN_TMP, target));
+        }
     }
 
     if target
         .components()
-        .any(|c| c.as_os_str() == std::ffi::OsStr::new(".git"))
+        .any(|c| crate::platform::component_eq(c.as_os_str(), ".git"))
     {
         return Err(Error::refused(laws::NOT_IN_GIT_DIR, target));
     }
@@ -318,10 +347,10 @@ pub fn refuse_forbidden_locations(target: &Path, vault: &Vault) -> Result<()> {
     // symlink, either of which would slip past a `starts_with($HOME/...)`.
     let components: Vec<&std::ffi::OsStr> = target.components().map(|c| c.as_os_str()).collect();
     for pair in components.windows(2) {
-        if pair[0] == std::ffi::OsStr::new(".claude")
+        if crate::platform::component_eq(pair[0], ".claude")
             && TRANSCRIPT_DIRS
                 .iter()
-                .any(|d| pair[1] == std::ffi::OsStr::new(d))
+                .any(|d| crate::platform::component_eq(pair[1], d))
         {
             return Err(
                 Error::refused(laws::NO_TRANSCRIPTS, target).with_detail(format!(
@@ -333,11 +362,10 @@ pub fn refuse_forbidden_locations(target: &Path, vault: &Vault) -> Result<()> {
     }
     // Belt and braces: the same law via a canonicalised home, which also covers
     // a session store relocated outside a `.claude` directory.
-    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        let home = PathBuf::from(home);
-        let home = std::fs::canonicalize(&home).unwrap_or(home);
+    if let Some(home) = crate::platform::home_dir() {
+        let home = crate::platform::canonicalize(&home).unwrap_or(home);
         for dir in TRANSCRIPT_DIRS {
-            if target.starts_with(home.join(".claude").join(dir)) {
+            if crate::platform::path_starts_with_folded(target, &home.join(".claude").join(dir)) {
                 return Err(Error::refused(laws::NO_TRANSCRIPTS, target)
                     .with_detail(format!("~/.claude/{dir} is a session store")));
             }
@@ -345,8 +373,8 @@ pub fn refuse_forbidden_locations(target: &Path, vault: &Vault) -> Result<()> {
     }
 
     for prefix in Vault::extra_deny_prefixes() {
-        let prefix = std::fs::canonicalize(&prefix).unwrap_or(prefix);
-        if target.starts_with(&prefix) {
+        let prefix = crate::platform::canonicalize(&prefix).unwrap_or(prefix);
+        if crate::platform::path_starts_with_folded(target, &prefix) {
             return Err(Error::refused(laws::DENIED_PREFIX, target)
                 .with_detail(format!("prefix: {}", prefix.display())));
         }
@@ -457,7 +485,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("real.txt"), b"x").unwrap();
-        std::os::unix::fs::symlink(dir.join("real.txt"), dir.join("link.txt")).unwrap();
+        crate::platform::create_symlink(&dir.join("real.txt"), &dir.join("link.txt")).unwrap();
 
         let resolved = resolve(&dir.join("sub/../link.txt")).unwrap();
         assert_eq!(resolved, dir.join("link.txt"));
@@ -520,7 +548,7 @@ mod tests {
 pub struct MoveAuthorization {
     pub(crate) source: PathBuf,
     pub(crate) entries: Vec<PayloadEntry>,
-    pub(crate) identity: crate::fsident::FileIdentity,
+    pub(crate) identity: crate::platform::FileId,
     /// Unconstructable outside this module. The whole point.
     _sealed: (),
 }
@@ -540,7 +568,7 @@ impl MoveAuthorization {
     pub fn for_test(
         source: &Path,
         entries: Vec<PayloadEntry>,
-        identity: crate::fsident::FileIdentity,
+        identity: crate::platform::FileId,
     ) -> Self {
         MoveAuthorization {
             source: source.to_path_buf(),
@@ -574,11 +602,11 @@ impl Validation {
 /// weaker than `put`'s guarantee and it has exactly one caller
 /// (`cmd::restore`). ADR 0002 and ARCHITECTURE.md say so in those words.
 pub fn authorize_restore(source: &Path, entries: &[PayloadEntry]) -> Result<MoveAuthorization> {
-    let pin = std::fs::File::open(source).ctx(format!(
+    let pin = crate::platform::open_handle_no_follow(source).ctx(format!(
         "opening {} to pin it before restoring",
         source.display()
     ))?;
-    let identity = crate::fsident::FileIdentity::of_handle(&pin)
+    let identity = crate::platform::identity_of_handle(&pin)
         .map_err(|e| Error::io(format!("reading the identity of {}", source.display()), e))?;
 
     // The comparison happens HERE, not at the call site, so no caller can

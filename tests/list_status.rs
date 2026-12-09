@@ -51,6 +51,7 @@ fn an_existing_readme_and_ledger_are_never_rewritten() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_loose_vault_is_tightened_to_owner_only_with_a_warning() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -154,7 +155,7 @@ fn the_laws_verb_works_without_a_usable_vault() {
     let vault = TestVault::new("laws");
     let out = vault
         .qshelf()
-        .env("QSHELF_ROOT", "/proc/qshelf-cannot-exist")
+        .env("QSHELF_ROOT", vault.work.join("qshelf-cannot-exist"))
         .args(["laws"])
         .output()
         .unwrap();

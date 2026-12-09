@@ -13,6 +13,7 @@
 mod common;
 
 use common::TestVault;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 // ---------------------------------------------------------------- R1 --------
@@ -27,12 +28,12 @@ use std::os::unix::fs::PermissionsExt;
 #[test]
 fn r1_a_tmp_root_that_does_not_exist_yet_is_still_refused_by_the_tmp_law() {
     let vault = TestVault::new("r1-tmp-absent");
-    let tmp = std::path::PathBuf::from("/tmp");
+    let tmp = common::temp_root();
 
     // A symlink into /tmp, and a `..` route, each with an ABSENT leaf.
     let link = vault.work.join("tmplink");
     let _ = std::fs::remove_file(&link);
-    std::os::unix::fs::symlink(&tmp, &link).unwrap();
+    common::make_symlink(&tmp, &link);
 
     let cases = [
         link.join(format!("qshelf-r1-{}", std::process::id())),
@@ -69,6 +70,7 @@ fn r1_a_tmp_root_that_does_not_exist_yet_is_still_refused_by_the_tmp_law() {
 /// R2: adoption checks TYPES and CONTENT, not names. Every malformed sentinel
 /// shape refuses loudly, and nothing is chmodded or created first.
 #[test]
+#[cfg(unix)]
 fn r2_a_malformed_sentinel_refuses_and_mutates_nothing() {
     let vault = TestVault::new("r2-sentinel");
 
@@ -91,7 +93,7 @@ fn r2_a_malformed_sentinel_refuses_and_mutates_nothing() {
         (
             "sentinel as a symlink",
             Box::new(|root: &std::path::Path| {
-                std::os::unix::fs::symlink("/etc/hostname", root.join(".qshelf-vault")).unwrap();
+                common::make_symlink("/etc/hostname", root.join(".qshelf-vault"));
             }),
         ),
         (
@@ -141,6 +143,7 @@ fn r2_a_malformed_sentinel_refuses_and_mutates_nothing() {
 /// the name check, get the root chmodded and the missing directories created,
 /// and only then fail — so `status` against a non-vault did mutate something.
 #[test]
+#[cfg(unix)]
 fn r2_a_legacy_layout_with_the_wrong_types_refuses_before_touching_anything() {
     let vault = TestVault::new("r2-types");
 
@@ -197,6 +200,7 @@ fn r2_a_legacy_layout_with_the_wrong_types_refuses_before_touching_anything() {
 /// "nothing moved" — false for exactly this error — and left an anonymous
 /// payload in the vault that `restore` and `close` could not touch.
 #[test]
+#[cfg(unix)]
 fn r3_a_published_copy_never_loses_its_manifest_when_source_removal_fails() {
     let vault = TestVault::new("r3-late-failure");
 
@@ -331,6 +335,7 @@ fn r4_a_real_exdev_put_leaves_no_staging_directory_behind() {
 /// attacker needed — qshelf deliberately supports newline filenames, and
 /// quarantining a suspicious file is the whole point.
 #[test]
+#[cfg(unix)]
 fn r5_a_hostile_filename_cannot_forge_a_second_warn_line() {
     let vault = TestVault::new("r5-warn");
     let sink = vault.work.join("delivered.txt");
@@ -435,6 +440,7 @@ fn r5_a_hostile_restore_destination_cannot_inject_a_manifest_line() {
 /// stdin fills the pipe buffer and blocks `write_all` — before the deadline
 /// logic was ever reached.
 #[test]
+#[cfg(unix)]
 fn r6_a_child_that_never_reads_stdin_cannot_pin_the_lane() {
     let vault = TestVault::new("r6-blocked-stdin");
     // `sh -c 'sleep 60'` with a piped stdin it never reads.
@@ -550,6 +556,7 @@ fn r8_restore_without_a_payload_directory_explains_instead_of_enoent() {
 /// `$'\xHH'` emits ONE byte, so a C1 codepoint (two bytes in UTF-8) written as
 /// a single `\xHH` names a different file than the one quarantined.
 #[test]
+#[cfg(unix)]
 fn r9_the_fallback_mv_line_names_the_real_file_for_c1_bytes() {
     let vault = TestVault::new("r9-c1");
     let hostile = "c1\u{85}name.txt";
@@ -643,14 +650,9 @@ fn r11_a_future_ledger_schema_version_is_refused_at_open_time() {
 
     // Stamp a version from a qshelf that does not exist yet.
     let db = vault.root.join("ledger.db");
-    let status = std::process::Command::new("sqlite3")
-        .arg(&db)
-        .arg("PRAGMA user_version = 99;")
-        .status();
-    if !matches!(status, Ok(s) if s.success()) {
-        eprintln!("SKIPPED: sqlite3 CLI unavailable to stamp a future version");
-        return;
-    }
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+    drop(conn);
 
     // The verb still works — the ledger is derived — but it says so.
     let out = vault.run(["status"]);
@@ -673,6 +675,7 @@ fn r11_a_future_ledger_schema_version_is_refused_at_open_time() {
 }
 
 /// A directory's shape, for asserting nothing changed.
+#[cfg(unix)]
 fn snapshot(dir: &std::path::Path) -> Vec<(String, u32, u64)> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -684,7 +687,7 @@ fn snapshot(dir: &std::path::Path) -> Vec<(String, u32, u64)> {
         });
         out.push((
             entry.file_name().to_string_lossy().into_owned(),
-            meta.permissions().mode() & 0o777,
+            qshelf::platform::portable_mode_of(&meta).bits & 0o777,
             meta.len(),
         ));
     }
@@ -784,7 +787,7 @@ fn h2_a_successful_deletion_still_records_deleted() {
 fn h6_a_dangling_parent_symlink_root_refuses_with_a_law() {
     let vault = TestVault::new("h6-dangling");
     let link = vault.work.join("dangling");
-    std::os::unix::fs::symlink(vault.work.join("nowhere"), &link).unwrap();
+    common::make_symlink(vault.work.join("nowhere"), &link);
 
     let out = vault
         .qshelf()
@@ -829,25 +832,11 @@ fn r11_an_unknown_version_seen_inside_the_transaction_names_its_remedy() {
     // Start fresh so qshelf's outer read sees version 0.
     std::fs::remove_file(&db).unwrap();
 
-    let holder = std::process::Command::new("sqlite3")
-        .arg(&db)
-        .arg("BEGIN IMMEDIATE; PRAGMA user_version=99; SELECT sleep_is_not_a_thing_so_use_shell;")
-        .stderr(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .spawn();
-    let Ok(mut holder) = holder else {
-        eprintln!("SKIPPED: sqlite3 CLI unavailable");
-        return;
-    };
-    let _ = holder.wait();
-
-    // The simple, deterministic half: with the version already stamped, the
-    // next qshelf run must name the remedy rather than surface SQL internals.
-    std::process::Command::new("sqlite3")
-        .arg(&db)
-        .arg("PRAGMA user_version=99;")
-        .status()
-        .ok();
+    // With the version already stamped, the next qshelf run must name the
+    // remedy rather than surface SQL internals.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+    drop(conn);
 
     vault.write("b.txt", "x");
     let out = vault.run(["put", "b.txt", "--reason", "race a future schema"]);

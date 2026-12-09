@@ -108,6 +108,7 @@ fn hold_does_not_announce_because_nothing_left_the_vault() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_configured_backend_receives_the_message_on_stdin() {
     // A stand-in for the telefox CLI: `sh -c 'cat >> <file>'` proves the
     // message really reaches the child's stdin, which is how a CLI without a
@@ -145,6 +146,7 @@ fn a_configured_backend_receives_the_message_on_stdin() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_target_placeholder_is_substituted_into_the_argument_template() {
     let vault = TestVault::new("warn-target");
     let sink = vault.work.join("args.txt");

@@ -10,9 +10,10 @@
 # 2. **The version gate runs first and cheapest.** The 0.2.2 defect — an
 #    unbumped `Cargo.toml` shipping a binary that misnamed itself — was
 #    invisible for three days because nothing compared the three sources.
-# 3. **Windows is asserted, not assumed.** See the `windows-platform-claim`
-#    job at the bottom: the build is *required to fail* there, for the
-#    documented reason. A gate nobody has watched go red is not a gate.
+# 3. **All three platforms run the full suite.** Linux, macOS and Windows
+#    (ADR 0009): a platform claim nobody executes is not a claim. Windows
+#    was the negative-claim job that required the build to fail; it is a
+#    real test + clippy job now.
 
 name: CI
 
@@ -141,10 +142,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Linux is the supported platform. macOS is the "other Unixes compile
-        # and fall back to a non-atomic no-replace path" claim from the README
-        # — until now that fallback had never been exercised by anything.
-        os: [ubuntu-latest, macos-latest]
+        # Linux (kernel-atomic tier), macOS (claim-and-verify tier) and
+        # Windows (CREATE_NEW-claim tier) — ADR 0009. The tiers differ in
+        # which kernel guarantee backs the move, not in what is tested.
+        os: [ubuntu-latest, macos-latest, windows-latest]
         profile: [debug, release]
     steps:
       - uses: actions/checkout@v5
@@ -164,6 +165,16 @@ jobs:
             target
           key: test-${{ runner.os }}-${{ matrix.profile }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: test-${{ runner.os }}-${{ matrix.profile }}-
+
+      - name: Install clippy (Windows lint gate)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: rustup component add clippy
+
+      - name: cargo clippy -D warnings (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cargo clippy --all-targets --all-features -- -D warnings
 
       # Release matters as its own job, not as a nicety: `overflow-checks` is
       # deliberately ON in the release profile, and the deletion test hook is
@@ -225,60 +236,11 @@ jobs:
 
       - run: cargo audit --deny warnings
 
-  # ---------------------------------------------------- the Windows claim ----
-  windows-platform-claim:
-    name: windows — the unsupported claim, measured
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Install stable
-        shell: bash
-        run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
-          rustc --version
-
-      # This job passes when the build FAILS. That is not a trick: qshelf's
-      # safety model is the Unix primitives themselves (renameat2 NOREPLACE,
-      # O_NOFOLLOW, 0700/0600, dev+inode identity), so a Windows build would
-      # ship a weaker guarantee under the same name. The gate exists so that
-      # the day someone ports it — or the day a dependency change makes it
-      # accidentally half-compile — a human is forced to read this file.
-      - name: The build must fail here, for the documented reason
-        shell: bash
-        run: |
-          set -uo pipefail
-          if cargo check --all-targets > windows-check.log 2>&1; then
-            echo "::error::qshelf COMPILED on Windows. That is not good news by default — the safety guarantees are Unix primitives. Either a real port landed (update README + this job) or the Unix-specific code was weakened. Read before shipping."
-            exit 1
-          fi
-
-          echo "--- build failed, as declared. Confirming the reason: ---"
-          tail -n 40 windows-check.log
-
-          if ! grep -qE "could not find .unix. in .os.|os::unix" windows-check.log; then
-            echo "::error::the Windows build failed, but NOT for the documented std::os::unix reason. That is an unexpected failure hiding behind an expected one — investigate."
-            exit 1
-          fi
-
-          echo "Confirmed unsupported for the documented reason."
-
-      - name: The documentation must still say so
-        shell: bash
-        run: |
-          set -euo pipefail
-          grep -qF "Windows is not supported" README.md || {
-            echo "::error file=README.md::the README no longer declares Windows unsupported, but the build still fails there. Docs and reality have drifted."
-            exit 1
-          }
-          echo "README still declares the claim this job measures."
-
   # ---------------------------------------------------------------- release --
   release:
     name: release — ${{ matrix.os }} artifact
     if: github.ref_type == 'tag'
-    needs: [version, lint, test, msrv, audit, windows-platform-claim]
+    needs: [version, lint, test, msrv, audit]
     permissions:
       contents: write
     runs-on: ${{ matrix.os }}
@@ -297,6 +259,9 @@ jobs:
           - os: macos-latest
             label: x86_64-macos
             rust_target: x86_64-apple-darwin
+          - os: windows-latest
+            label: x86_64-windows
+            rust_target: ""
     steps:
       - uses: actions/checkout@v5
 
@@ -312,6 +277,7 @@ jobs:
         run: cargo build --release --locked ${{ matrix.rust_target && format('--target {0}', matrix.rust_target) || '' }}
 
       - name: Package with a checksum
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -330,6 +296,20 @@ jobs:
           shasum -a 256 "dist/${name}.tar.gz" > "dist/${name}.tar.gz.sha256"
           cat "dist/${name}.tar.gz.sha256"
 
+      - name: Package the Windows zip with a checksum
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $v = (Get-Content VERSION -Raw).Trim()
+          $name = "qshelf-$v-${{ matrix.label }}"
+          New-Item -ItemType Directory -Force "dist/$name" | Out-Null
+          Copy-Item target/release/qshelf.exe "dist/$name/"
+          Copy-Item README.md, LICENSE, CHANGELOG.md "dist/$name/"
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Set-Content -Encoding ascii "dist/$name.zip.sha256"
+          Get-Content "dist/$name.zip.sha256"
+
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -339,4 +319,6 @@ jobs:
           gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 \
             || gh release create "${GITHUB_REF_NAME}" \
                  --title "${GITHUB_REF_NAME}" --notes "See CHANGELOG.md."
-          gh release upload "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.sha256 --clobber
+          shopt -s nullglob
+          files=(dist/*.tar.gz dist/*.zip dist/*.sha256)
+          gh release upload "${GITHUB_REF_NAME}" "${files[@]}" --clobber

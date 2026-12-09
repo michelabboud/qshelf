@@ -13,6 +13,7 @@
 //! | [`vault`] | the vault layout, its states, item naming |
 //! | [`validate`] | phase one: read-only inspection and every refusal |
 //! | [`movefs`] | phase two: the move, and the `EXDEV` copy-verify fallback |
+//! | [`platform`] | the only door to OS primitives (per-OS crates, ADR 0009) |
 //! | [`manifest`] | `MANIFEST.md`, in `QUARANTINE.md`'s own format |
 //! | [`index`] | `INDEX.md`, under an advisory lock |
 //! | [`hash`] | SHA-256 and deterministic payload description |
@@ -39,6 +40,7 @@ pub mod laws;
 pub mod ledger;
 pub mod manifest;
 pub mod movefs;
+pub mod platform;
 pub mod style;
 pub mod timefmt;
 pub mod validate;

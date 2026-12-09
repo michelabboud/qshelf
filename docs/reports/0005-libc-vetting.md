@@ -91,7 +91,9 @@ than left to assume atomicity.
 fleet runs, where the vault lives, and where the test suite's real
 cross-device and concurrency work is exercised. Other Unixes should build and
 behave correctly, and nothing in the code assumes otherwise — but they are
-untested, and this report is the place that says so.
+untested at the time of writing. (Errata 2026-12-09: macOS is now
+CI-tested in full, report 0006; `libc` moved into the `qshelf-os-unix`
+crate in 0.4.0, ADR 0009.)
 
 ## Verdict
 

@@ -18,6 +18,17 @@ of truth and the git tag derived from it.
   scripts generated from the CLI definition (new dependency
   `clap_complete`, vetted in [report 0007](docs/reports/0007-clap-complete-vetting.md);
   five dependencies total now).
+- **Windows support** ([ADR 0009](docs/adr/0009-platform-tiers-and-os-crates.md),
+  superseding ADR 0007's refusal) — all OS-specific functionality now lives
+  in per-OS crates (`qshelf-os-api`, `qshelf-os-unix`, `qshelf-os-windows`)
+  behind `crate::platform`. Windows gets held-handle identity (volume
+  serial + file index), a `CREATE_NEW`-claim no-replace move reported
+  honestly as its own tier, DACL owner-only vaults instead of mode bits,
+  case-folded path laws, the `%TEMP%` spelling of the temp law, refusal of
+  NTFS-illegal names, and a PowerShell `Move-Item` restore line. The full
+  test suite runs on `windows-latest` in CI, and the release publishes an
+  x86_64 Windows zip. New dependency `windows-sys` in the Windows crate
+  only, already transitive via clap ([report 0008](docs/reports/0008-windows-sys-vetting.md)).
 - **`qshelf db`** — consistent database copies into `db/`: SQLite through
   the Online Backup API read-only, PostgreSQL through `pg_dump` (custom
   format). Verified in staging before publish (integrity + row counts;

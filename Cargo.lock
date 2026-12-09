@@ -280,9 +280,31 @@ version = "0.4.0"
 dependencies = [
  "clap",
  "clap_complete",
- "libc",
+ "qshelf-os-api",
+ "qshelf-os-unix",
+ "qshelf-os-windows",
  "rusqlite",
  "sha2",
+]
+
+[[package]]
+name = "qshelf-os-api"
+version = "0.4.0"
+
+[[package]]
+name = "qshelf-os-unix"
+version = "0.4.0"
+dependencies = [
+ "libc",
+ "qshelf-os-api",
+]
+
+[[package]]
+name = "qshelf-os-windows"
+version = "0.4.0"
+dependencies = [
+ "qshelf-os-api",
+ "windows-sys",
 ]
 
 [[package]]

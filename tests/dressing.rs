@@ -10,7 +10,10 @@ use std::process::Command;
 fn qshelf() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_qshelf"));
     // Never let a test touch the operator's real vault, even for a help screen.
-    c.env("QSHELF_ROOT", "/dev/shm/qshelf-it-dressing-never-created");
+    c.env(
+        "QSHELF_ROOT",
+        std::env::temp_dir().join("qshelf-it-dressing-never-created"),
+    );
     c
 }
 
@@ -65,7 +68,7 @@ fn a_bare_invocation_opens_the_front_door_not_a_flag_dump() {
 fn the_front_door_names_the_vault_it_would_use() {
     let out = stdout_of(&mut qshelf());
     assert!(
-        out.contains("/dev/shm/qshelf-it-dressing-never-created"),
+        out.contains("qshelf-it-dressing-never-created"),
         "the front door must report the resolved root, honouring QSHELF_ROOT"
     );
 }

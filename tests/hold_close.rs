@@ -203,7 +203,7 @@ fn a_symlink_planted_in_a_state_directory_is_not_an_item() {
     // Any invocation asserts the layout, so inbox/ exists to plant into.
     vault.run(["status"]).assert_ok();
     let planted = "2026-08-15_planted_link_01";
-    std::os::unix::fs::symlink(&outside, vault.state_dir("inbox").join(planted)).unwrap();
+    common::make_symlink(&outside, vault.state_dir("inbox").join(planted));
 
     vault
         .run([

@@ -98,7 +98,7 @@ fn restore_to_obeys_the_location_laws_for_canonical_paths_control_only() {
     vault.run(["put", "a.txt", "--reason", "x"]).assert_ok();
     let item = vault.only_item("inbox");
 
-    let into_tmp = std::path::PathBuf::from("/tmp").join("qshelf-should-never-land-here");
+    let into_tmp = common::temp_root().join("qshelf-should-never-land-here");
     vault
         .run(["restore", &item, "--to", into_tmp.to_str().unwrap()])
         .assert_refused("not-in-tmp");
@@ -118,6 +118,7 @@ fn restore_to_obeys_the_location_laws_for_canonical_paths_control_only() {
 /// chmods the root to 0700 on EVERY invocation — including `status`. A typo
 /// could therefore lock every user out of `/home`.
 #[test]
+#[cfg(unix)]
 fn a_root_that_is_not_a_vault_is_refused_before_anything_is_chmodded() {
     use std::os::unix::fs::PermissionsExt;
 

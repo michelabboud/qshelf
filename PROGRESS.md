@@ -5,8 +5,13 @@
 **Current version:** 0.4.0 (2026-12-09) · **Status:** **checkpointed
 `checkpoint/0.4.0`, not released.** 0.4.0 adds `status --disk`,
 `review --state held`, `qshelf completions` (clap_complete, report 0007),
-and `qshelf db` (verified SQLite/PostgreSQL copies into `db/`). Last
-release: 0.3.8, tagged `v0.3.8` (Linux + macOS arm64 artifacts).
+`qshelf db` (verified SQLite/PostgreSQL copies into `db/`), and **Windows
+support**: per-OS crates (`qshelf-os-api`/`-unix`/`-windows`), a platform
+facade, DACL owner-only vaults, and a WindowsClaim no-replace tier
+(ADR 0009 supersedes 0007; report 0008 vets `windows-sys`). CI now runs
+the full suite on Linux, macOS and Windows, and the release adds an
+x86_64 Windows zip. Last release: 0.3.8, tagged `v0.3.8` (Linux + macOS
+arm64 artifacts).
 0.3.8 fixes the macOS compile of the
 Q4 fallback. 0.3.7 fixes status's endless-STALE
 wording for unreadable manifests. 0.3.6 is the Q4 dirfd upgrade (ADR

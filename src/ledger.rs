@@ -238,9 +238,8 @@ impl Ledger {
     /// The vault is 0700 and its contents 0600; the database is no exception,
     /// since it carries the same paths and reasons the manifests do.
     fn restrict(&self) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         if self.path.exists() {
-            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
+            let _ = crate::platform::set_owner_only(&self.path, false);
         }
         Ok(())
     }

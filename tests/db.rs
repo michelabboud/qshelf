@@ -7,6 +7,7 @@
 mod common;
 
 use common::TestVault;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 fn make_sqlite(path: &std::path::Path, rows: i64) {
@@ -80,8 +81,7 @@ fn sqlite_copy_refuses_non_sqlite_missing_and_tmp_sources() {
     assert_eq!(out.code, 1, "stderr: {}", out.stderr);
 
     // A real SQLite file under /tmp is still refused: reboots eat it.
-    let tmp_db =
-        std::path::PathBuf::from("/tmp").join(format!("qshelf-db-test-{}.db", std::process::id()));
+    let tmp_db = common::temp_root().join(format!("qshelf-db-test-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&tmp_db);
     make_sqlite(&tmp_db, 1);
     let out = vault.run(["db", &tmp_db.to_string_lossy(), "--reason", "x"]);
@@ -96,12 +96,13 @@ fn sqlite_copy_refuses_a_symlinked_source() {
     let vault = TestVault::new("db-symlink");
     let source = vault.work.join("real.db");
     make_sqlite(&source, 1);
-    std::os::unix::fs::symlink(&source, vault.work.join("link.db")).unwrap();
+    common::make_symlink(&source, vault.work.join("link.db"));
     vault
         .run(["db", "link.db", "--reason", "x"])
         .assert_refused("no-symlinks");
 }
 
+#[cfg(unix)]
 fn stub_pg_tools(vault: &TestVault, dump_exit: i32) -> std::path::PathBuf {
     let bin = vault.work.join("stubbin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -117,6 +118,7 @@ fn stub_pg_tools(vault: &TestVault, dump_exit: i32) -> std::path::PathBuf {
     bin
 }
 
+#[cfg(unix)]
 fn run_pg(vault: &TestVault, stubbin: &std::path::Path) -> common::Out {
     let path_var = format!(
         "{}:{}",
@@ -137,6 +139,7 @@ fn run_pg(vault: &TestVault, stubbin: &std::path::Path) -> common::Out {
 }
 
 #[test]
+#[cfg(unix)]
 fn pg_copy_publishes_the_dump_and_records_it() {
     let vault = TestVault::new("db-pg");
     let bin = stub_pg_tools(&vault, 0);
@@ -155,6 +158,7 @@ fn pg_copy_publishes_the_dump_and_records_it() {
 }
 
 #[test]
+#[cfg(unix)]
 fn pg_dump_failure_publishes_nothing() {
     let vault = TestVault::new("db-pg-fail");
     let bin = stub_pg_tools(&vault, 3);

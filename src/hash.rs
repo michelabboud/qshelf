@@ -11,7 +11,6 @@
 
 use std::fs::{self, File};
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -203,7 +202,7 @@ fn entry_for(path: &Path, rel: String) -> Result<PayloadEntry> {
         return Ok(PayloadEntry {
             rel,
             kind: EntryKind::File,
-            size: meta.size(),
+            size: meta.len(),
             sha256: Some(sha256_file(path)?),
         });
     }
@@ -250,6 +249,30 @@ pub fn first_non_utf8_name(root: &Path) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+/// The first path under `root` whose file name is illegal on this OS
+/// (NTFS reserved names and friends; always `None` on Unix).
+pub fn first_illegal_name(root: &Path) -> Result<Option<PathBuf>> {
+    let meta = fs::symlink_metadata(root).ctx(format!("stat {}", root.display()))?;
+    if !meta.is_dir() {
+        return Ok(None);
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for child in read_dir_sorted(&dir)? {
+            if child
+                .file_name()
+                .is_some_and(|n| crate::platform::illegal_name_reason(n).is_some())
+            {
+                return Ok(Some(child));
+            }
+            if fs::symlink_metadata(&child).is_ok_and(|m| m.is_dir()) {
+                stack.push(child);
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Total byte size of an entry list (directories contribute nothing).
 pub fn total_size(entries: &[PayloadEntry]) -> u64 {
     entries
@@ -280,7 +303,7 @@ pub fn disk_size(path: &Path) -> u64 {
                 }
             }
         } else if !meta.file_type().is_symlink() {
-            total += meta.size();
+            total += meta.len();
         }
     }
     total
@@ -344,7 +367,7 @@ mod tests {
         fs::write(tree.join("a.txt"), b"aaa").unwrap();
         fs::write(tree.join("sub/b.txt"), b"bbb").unwrap();
         fs::write(dir.join("outside.txt"), b"secret outside the payload").unwrap();
-        std::os::unix::fs::symlink(dir.join("outside.txt"), tree.join("link")).unwrap();
+        crate::platform::create_symlink(&dir.join("outside.txt"), &tree.join("link")).unwrap();
 
         let first = describe(&tree).unwrap();
         let second = describe(&tree).unwrap();
@@ -398,7 +421,9 @@ mod tests {
         // that overflows the recursive form on this stack size.
         #[cfg(target_os = "linux")]
         const DEPTH: usize = 1200;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        const DEPTH: usize = 60;
+        #[cfg(not(any(target_os = "linux", windows)))]
         const DEPTH: usize = 400;
         let mut current = deep.clone();
         for _ in 0..DEPTH {

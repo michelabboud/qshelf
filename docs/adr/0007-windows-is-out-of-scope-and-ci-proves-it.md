@@ -1,8 +1,8 @@
 # 0007 — Windows is out of scope, and CI measures the claim
 
-- **Status:** Accepted
+- **Status:** Superseded by [0009](0009-platform-tiers-and-os-crates.md)
 - **Date:** 2026-08-18
-- **Supersedes:** nothing. **Superseded by:** nothing.
+- **Supersedes:** nothing. **Superseded by:** 0009 (2026-12-09)
 
 ## Context
 

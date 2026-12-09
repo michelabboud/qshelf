@@ -46,10 +46,7 @@ impl Ctx {
         {
             return env;
         }
-        let user = std::env::var("USER")
-            .ok()
-            .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| "unknown-user".to_string());
+        let user = crate::platform::current_user();
         format!("{user}@{}", hostname())
     }
 
@@ -72,17 +69,7 @@ impl Ctx {
 }
 
 fn hostname() -> String {
-    if let Some(h) = std::env::var_os("HOSTNAME")
-        .map(|v| v.to_string_lossy().trim().to_string())
-        .filter(|v| !v.is_empty())
-    {
-        return h;
-    }
-    std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .map(|h| h.trim().to_string())
-        .ok()
-        .filter(|h| !h.is_empty())
-        .unwrap_or_else(|| "unknown-host".to_string())
+    crate::platform::hostname()
 }
 
 /// Width of the label column in every verb's output.

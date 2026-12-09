@@ -70,7 +70,7 @@ law!(
     NOT_IN_TMP,
     "not-in-tmp",
     "QUARANTINE.md §1 law 4",
-    "quarantine never involves /tmp — reboots eat it, so a file there is neither safely kept nor safely taken"
+    "quarantine never involves the system temp directory — reboots and cleaners eat it, so a file there is neither safely kept nor safely taken"
 );
 
 law!(
@@ -158,6 +158,13 @@ law!(
 );
 
 law!(
+    NAME_ILLEGAL,
+    "name-illegal-on-this-os",
+    "ADR 0009 (platform tiers)",
+    "this name is not legal on this filesystem — a reserved device name, a forbidden character, or a trailing dot or space — so it cannot be recorded and restored faithfully"
+);
+
+law!(
     NAME_MUST_BE_UTF8,
     "name-must-be-utf8",
     "QUARANTINE.md §1 law 3 (provenance travels with the file)",
@@ -182,7 +189,7 @@ law!(
     VAULT_ROOT_IN_TMP,
     "vault-root-in-tmp",
     "QUARANTINE.md §1 law 4",
-    "a vault under /tmp is eaten by a reboot, and a quarantine whose only copy lives there is a deletion with extra steps"
+    "a vault under the system temp directory is eaten by a reboot, and a quarantine whose only copy lives there is a deletion with extra steps"
 );
 
 law!(
@@ -196,7 +203,7 @@ law!(
     SOURCE_SWAPPED,
     "source-swapped",
     "Rule 32 (evaluated validation must still describe the thing being acted on)",
-    "the target is no longer the same file that was validated — its device and inode changed under us"
+    "the target is no longer the same file that was validated — its file identity changed under us"
 );
 
 /// Every law, for the `qshelf laws` listing and for the test that asserts the
@@ -221,6 +228,7 @@ pub const ALL: &[Law] = &[
     COPY_VERIFY_FAILED,
     SOURCE_CHANGED,
     NAME_MUST_BE_UTF8,
+    NAME_ILLEGAL,
     ITEM_NAME_INVALID,
     VAULT_ROOT_UNSAFE,
     VAULT_ROOT_IN_TMP,

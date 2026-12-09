@@ -1,3 +1,11 @@
+[workspace]
+members = [
+    ".",
+    "crates/qshelf-os-api",
+    "crates/qshelf-os-unix",
+    "crates/qshelf-os-windows",
+]
+
 [package]
 name = "qshelf"
 # Keep in lockstep with the `VERSION` file — it is the single source of truth
@@ -27,13 +35,19 @@ sha2 = "0.11.0"
 # it costs a C compiler at build time. Vetted 2026-08-15:
 # docs/reports/0004-rusqlite-vetting.md.
 rusqlite = { version = "0.43.0", features = ["bundled", "backup"] }
-# `renameat2(RENAME_NOREPLACE)` and O_NOFOLLOW — the kernel primitives std does
-# not expose. Already in the tree transitively, so this costs nothing new.
-# Vetted 2026-08-15: docs/reports/0005-libc-vetting.md.
-#
-# SUPPORTED PLATFORM: Linux. Other Unixes compile and use the documented
-# claim-and-verify fallback, but are untested — see the report.
-libc = "0.2.189"
+# OS-specific filesystem primitives live in per-OS crates (ADR 0009):
+# `qshelf-os-unix` on Unix (the former `src/fsident.rs`, using `libc` for
+# `renameat2`/`openat` — vetted 2026-08-15, docs/reports/0005), and
+# `qshelf-os-windows` on Windows (using Microsoft's `windows-sys`, already
+# transitive via clap — vetted 2026-12-09, docs/reports/0008). The binary
+# crate talks only to `crate::platform`, never to an OS API directly.
+qshelf-os-api = { path = "crates/qshelf-os-api" }
+
+[target.'cfg(unix)'.dependencies]
+qshelf-os-unix = { path = "crates/qshelf-os-unix" }
+
+[target.'cfg(windows)'.dependencies]
+qshelf-os-windows = { path = "crates/qshelf-os-windows" }
 
 # Tests build real SQLite fixtures through the same already-vetted crate
 # (no new crates enter the tree via dev-dependencies).

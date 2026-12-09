@@ -67,7 +67,11 @@ fn a_leading_dash_in_a_name_survives_the_whole_round_trip() {
 #[test]
 fn newlines_tabs_and_pipes_together_still_round_trip() {
     let vault = TestVault::new("debt-newline");
-    let hostile = "danger\nname|with\ttabs and spaces .env";
+    let hostile = if cfg!(windows) {
+        "danger\nname with\ttabs and spaces .env"
+    } else {
+        "danger\nname|with\ttabs and spaces .env"
+    };
     let target = vault.write(hostile, "SECRET=preserved");
 
     vault

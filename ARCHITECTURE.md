@@ -73,7 +73,10 @@ Three consequences worth stating plainly, because they are real and permanent:
    syscall can still win that much — which is out of model above. Tree
    removal replays the descent from the held ancestor per visit instead of
    holding a descriptor per level, so depth costs time, not descriptors
-   (the 1200-deep test runs on a 256 KiB stack).
+   (the 1200-deep test runs on a 256 KiB stack). On Windows there is no
+   handle-relative rename or unlink, so the held directory handle pins and
+   proves the parent is not a reparse point while names resolve under its
+   path — a wider terminal window, stated in ADR 0009 rather than hidden.
 2. **The `--approved` gate is friction plus an audit record, not
    authentication.** Any caller can write a string containing "Michel".
 3. **`flock` is advisory**, so a process that never takes the lock can still
@@ -98,7 +101,11 @@ src/
 ├── error.rs       Error enum, Display, exit codes (2 refusal, 3 integrity)
 ├── vault.rs       root resolution, layout assertion, states, item naming
 ├── validate.rs    PHASE 1 — read-only inspection, and every refusal
-├── fsident.rs     renameat2(RENAME_NOREPLACE) and inode identity (v0.2.1)
+├── platform.rs    the ONLY door to OS primitives (ADR 0009)
+├── fsident.rs     compatibility names over crate::platform
+├── crates/qshelf-os-api/     FileId, RenameOutcome, PortableMode (no OS deps)
+├── crates/qshelf-os-unix/    renameat2/openat/fd-relative ops + modes (libc)
+└── crates/qshelf-os-windows/ handles, MoveFileEx claims, DACLs (windows-sys)
 ├── movefs.rs      PHASE 2 — the no-replace move, and the EXDEV staging path
 ├── manifest.rs    MANIFEST.md, in QUARANTINE.md's own field order
 ├── index.rs       INDEX.md, under an advisory flock
@@ -168,7 +175,7 @@ allocation safe.
 4a. **The validated file is the file that moves.** The target is held open from
    validation onward, so its inode cannot be recycled, and identity is
    re-checked immediately before the move and before any `EXDEV` removal. Note
-   the reason for the open handle rather than a remembered dev+inode pair: a
+   the reason for the open handle rather than a remembered file identity: a
    delete-then-create in the same directory very often reuses the freed inode,
    so remembered numbers alone would call an impostor the same file.
 5. **Contents are never printed.** Name, path, size, hash — everywhere,

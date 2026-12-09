@@ -45,7 +45,11 @@ fn a_file_is_moved_recorded_and_never_printed() {
         "- original path: ",
         "- sha256: ",
         "- reason: the Jest message referred",
-        "- restore: mv ",
+        if cfg!(windows) {
+            "- restore: Move-Item -LiteralPath "
+        } else {
+            "- restore: mv "
+        },
         "- notified: ",
         "- outcome: ",
     ] {
@@ -77,6 +81,7 @@ fn a_file_is_moved_recorded_and_never_printed() {
 }
 
 #[test]
+#[cfg(unix)]
 fn the_vault_is_created_with_owner_only_permissions() {
     use std::os::unix::fs::PermissionsExt;
     let vault = TestVault::new("put-perms");
@@ -138,7 +143,7 @@ fn a_directory_needs_the_dir_flag_and_then_moves_whole() {
 fn a_symlink_is_refused_rather_than_followed() {
     let vault = TestVault::new("put-symlink");
     let real = vault.write("real.txt", "the actual bytes");
-    std::os::unix::fs::symlink(&real, vault.work.join("link.txt")).unwrap();
+    common::make_symlink(&real, vault.work.join("link.txt"));
 
     vault
         .run(["put", "link.txt", "--reason", "x"])
@@ -163,8 +168,7 @@ fn a_missing_target_is_refused_before_anything_is_created() {
 #[test]
 fn tmp_is_refused_because_reboots_eat_it() {
     let vault = TestVault::new("put-tmp");
-    let probe =
-        std::path::PathBuf::from("/tmp").join(format!("qshelf-probe-{}", std::process::id()));
+    let probe = common::temp_root().join(format!("qshelf-probe-{}", std::process::id()));
     std::fs::write(&probe, "x").unwrap();
 
     vault
@@ -348,7 +352,11 @@ fn a_file_whose_name_contains_a_newline_can_be_quarantined_and_restored() {
     // manifest field and the payload table row, so the file quarantined
     // cleanly and could then never be restored by the tool that took it.
     let vault = TestVault::new("put-newline");
-    let hostile = "danger\nname|with\ttabs.txt";
+    let hostile = if cfg!(windows) {
+        "danger\nname with\ttabs.txt"
+    } else {
+        "danger\nname|with\ttabs.txt"
+    };
     let target = vault.write(hostile, "hostile but precious");
 
     vault

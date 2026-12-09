@@ -66,17 +66,19 @@ fn a_real_cross_filesystem_put_copies_verifies_and_removes() {
 
 #[test]
 fn the_forced_fallback_preserves_a_whole_tree_with_its_modes() {
-    use std::os::unix::fs::PermissionsExt;
-
     let vault = TestVault::new("exdev-forced");
     vault.write("tree/a.txt", "aaa");
     vault.write("tree/nested/b.txt", "bbb");
-    std::fs::set_permissions(
-        vault.work.join("tree/a.txt"),
-        std::fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
-    std::os::unix::fs::symlink("a.txt", vault.work.join("tree/link")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            vault.work.join("tree/a.txt"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    common::make_symlink("a.txt", vault.work.join("tree/link"));
 
     let out = vault
         .qshelf()
@@ -98,15 +100,19 @@ fn the_forced_fallback_preserves_a_whole_tree_with_its_modes() {
         std::fs::read_to_string(payload.join("nested/b.txt")).unwrap(),
         "bbb"
     );
-    assert_eq!(
-        std::fs::metadata(payload.join("a.txt"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600,
-        "modes must survive a copy"
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(payload.join("a.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "modes must survive a copy"
+        );
+    }
     assert!(
         std::fs::symlink_metadata(payload.join("link"))
             .unwrap()

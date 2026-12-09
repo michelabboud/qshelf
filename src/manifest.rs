@@ -464,7 +464,22 @@ pub fn shell_quote(path: &Path) -> String {
 /// The `restore:` line in `QUARANTINE.md`'s own words: a literal `mv` with no
 /// globs, usable when the binary is absent.
 pub fn restore_command(payload_path: &Path, original: &Path) -> String {
-    format!("mv {} {}", shell_quote(payload_path), shell_quote(original))
+    #[cfg(windows)]
+    {
+        // The binary-absent procedure in PowerShell's own words.
+        fn ps_quote(path: &Path) -> String {
+            format!("'{}'", path.to_string_lossy().replace('\'', "''"))
+        }
+        format!(
+            "Move-Item -LiteralPath {} -Destination {}",
+            ps_quote(payload_path),
+            ps_quote(original)
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        format!("mv {} {}", shell_quote(payload_path), shell_quote(original))
+    }
 }
 
 /// Write a record through a temp file and `rename`, at mode 0600, flushing both
@@ -478,7 +493,6 @@ pub fn restore_command(payload_path: &Path, original: &Path) -> String {
 /// matters more should not be written more carelessly.
 pub fn write_atomically(path: &Path, contents: &str) -> Result<()> {
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
 
     // The temp name carries this process's id. Two lanes writing outcomes into
     // the same manifest at the same moment would otherwise share one temp path:
@@ -487,22 +501,18 @@ pub fn write_atomically(path: &Path, contents: &str) -> Result<()> {
     // one-character cause.
     let tmp = path.with_extension(format!("md.{}.tmp", std::process::id()));
     {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
+        // As in the ledger writer: unlink any stale temp (a planted link
+        // included), then create owner-only and exclusive.
+        let _ = std::fs::remove_file(&tmp);
+        let mut file = crate::platform::create_file_excl_owner_only(&tmp)
             .ctx(format!("creating {}", tmp.display()))?;
         file.write_all(contents.as_bytes())
             .ctx(format!("writing {}", tmp.display()))?;
         file.sync_all().ctx(format!("flushing {}", tmp.display()))?;
     }
     std::fs::rename(&tmp, path).ctx(format!("replacing {}", path.display()))?;
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = std::fs::File::open(parent)
-    {
-        let _ = dir.sync_all();
+    if let Some(parent) = path.parent() {
+        let _ = crate::platform::sync_dir(parent);
     }
     Ok(())
 }

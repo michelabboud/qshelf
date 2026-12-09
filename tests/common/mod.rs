@@ -16,7 +16,6 @@
 
 #![allow(dead_code)] // each test binary uses a different subset of the harness
 
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -49,9 +48,11 @@ impl TestVault {
         let disk = repo_target();
         std::fs::create_dir_all(&ram).ok()?;
         std::fs::create_dir_all(&disk).ok()?;
+        // First identity word: device on Unix, volume serial on Windows —
+        // equality is all the cross-device check needs.
         let (ram_dev, disk_dev) = (
-            std::fs::metadata(&ram).ok()?.dev(),
-            std::fs::metadata(&disk).ok()?.dev(),
+            qshelf::platform::identity_of_path(&ram).ok()?.words()[0],
+            qshelf::platform::identity_of_path(&disk).ok()?.words()[0],
         );
         if ram_dev == disk_dev {
             return None;
@@ -62,14 +63,10 @@ impl TestVault {
     }
 
     fn build(base: PathBuf, root: PathBuf, work: PathBuf) -> Self {
-        use std::os::unix::fs::DirBuilderExt;
         std::fs::create_dir_all(&work).expect("creating the harness workspace");
-        // 0700 from the start: a root created at the umask default would make
-        // qshelf tighten it and warn, on every single test.
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&root)
+        // Owner-only from the start: a root created at the inherited
+        // default would make qshelf tighten it and warn, on every test.
+        qshelf::platform::create_dir_mode(&root, 0o700, true)
             .expect("creating the harness vault root");
         // A real vault carries the sentinel that says it is one. Tests that
         // are specifically ABOUT adoption create their own roots without it.
@@ -302,6 +299,15 @@ impl Out {
 }
 
 fn ram_base() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        // %TEMP% is forbidden vault territory by the temp law, and target/
+        // inside the checkout is the repo. A sibling of the checkout is
+        // neither, and is writable in a checkout-shaped CI workspace.
+        if let Some(parent) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent() {
+            return Some(parent.join(".qshelf-it-bases"));
+        }
+    }
     let shm = Path::new("/dev/shm");
     if shm.is_dir() {
         return Some(shm.to_path_buf());
@@ -341,4 +347,25 @@ fn base_dir(name: &str, preferred: Option<PathBuf>) -> PathBuf {
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(&path).expect("creating a harness base directory");
     path
+}
+
+/// Create a symlink the way this OS spells it (file vs directory links on
+/// Windows). Panics on failure: on the Unixes this always works, and on
+/// Windows CI it works on current runner images.
+pub fn make_symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) {
+    qshelf::platform::create_symlink(target.as_ref(), link.as_ref())
+        .expect("creating a test symlink");
+}
+
+/// The system temp root as the not-in-tmp law sees it (canonical).
+pub fn temp_root() -> PathBuf {
+    for root in qshelf::platform::temp_roots() {
+        if let Ok(c) = qshelf::platform::canonicalize(&root) {
+            return c;
+        }
+        if root.exists() {
+            return root;
+        }
+    }
+    qshelf::platform::temp_roots()[0].clone()
 }

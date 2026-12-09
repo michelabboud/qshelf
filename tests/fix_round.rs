@@ -10,6 +10,7 @@
 mod common;
 
 use common::TestVault;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 // ---------------------------------------------------------------- Q1 --------
@@ -19,12 +20,12 @@ use std::os::unix::fs::PermissionsExt;
 #[test]
 fn q1_a_tmp_rooted_vault_is_refused_not_warned() {
     let vault = TestVault::new("q1-tmp");
-    // Literal /tmp, not temp_dir(): on macOS TMPDIR is /var/folders/...,
-    // which the /tmp law deliberately does not cover, so a temp_dir() root
-    // is legitimately allowed there and this test would go green-for-nothing
-    // (measured on the macOS CI runner while resuming report 0006).
-    let tmp_vault =
-        std::path::PathBuf::from("/tmp").join(format!("qshelf-q1-{}", std::process::id()));
+    // The law's own temp root (platform temp_roots, canonical), NOT
+    // std temp_dir(): on macOS TMPDIR is /var/folders/..., which the /tmp
+    // law deliberately does not cover, so a temp_dir() root is legitimately
+    // allowed there and this test would go green-for-nothing (measured on
+    // the macOS CI runner while resuming report 0006).
+    let tmp_vault = common::temp_root().join(format!("qshelf-q1-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp_vault);
 
     let out = vault
@@ -73,6 +74,7 @@ fn q1_a_repo_contained_vault_is_refused_not_warned() {
 /// not a vault, and `status` — a read-only verb — must not chmod it, populate
 /// it, or put a schema in a SQLite file that is not ours.
 #[test]
+#[cfg(unix)]
 fn q1_status_against_a_non_vault_mutates_nothing_at_all() {
     let vault = TestVault::new("q1-adopt");
     let stranger = vault.work.join("someones-app");
@@ -197,6 +199,7 @@ fn q2_integrity_failure_refuses_the_deletion_entirely() {
 /// Q2: an unreadable payload is the same answer — it cannot be shown to be
 /// what was approved, so it is not destroyed.
 #[test]
+#[cfg(unix)]
 fn q2_an_unreadable_payload_also_refuses_the_deletion() {
     let vault = TestVault::new("q2-unreadable");
     vault.write("a.txt", "x");
@@ -300,7 +303,7 @@ fn q5_restore_to_cannot_be_evaded_by_dot_dot_or_a_symlinked_parent() {
 
     // A symlink into the vault, with no unusual path syntax at all.
     let vaultlink = vault.work.join("vaultlink");
-    std::os::unix::fs::symlink(&vault.root, &vaultlink).unwrap();
+    common::make_symlink(&vault.root, &vaultlink);
 
     let smuggle = vault.root.join("smuggled.txt");
     let hostile = [
@@ -392,11 +395,15 @@ fn q5_tmp_cannot_be_evaded_by_dot_dot() {
     vault.run(["put", "a.txt", "--reason", "x"]).assert_ok();
     let item = vault.only_item("inbox");
 
-    let tmp = std::path::PathBuf::from("/tmp");
+    let tmp = common::temp_root();
+    let mut evasive = tmp.clone();
+    evasive.push("..");
+    evasive.push(tmp.file_name().unwrap());
+    evasive.push("qshelf-q5.txt");
     for destination in [
         tmp.join("qshelf-q5.txt"),
         tmp.join("sub/../qshelf-q5.txt"),
-        tmp.join("../tmp/qshelf-q5.txt"),
+        evasive,
     ] {
         let out = vault.run(["restore", &item, "--to", destination.to_str().unwrap()]);
         assert_eq!(out.code, 2, "{} was not refused", destination.display());
@@ -479,6 +486,7 @@ fn q7_a_manifest_with_two_original_paths_is_refused() {
 /// Q8: a wedged backend is killed rather than pinning the lane after the
 /// quarantine is already durably done.
 #[test]
+#[cfg(unix)]
 fn q8_a_hung_warn_backend_does_not_pin_the_lane() {
     let vault = TestVault::new("q8-hang");
     std::fs::write(
@@ -658,6 +666,7 @@ fn q13_the_cli_help_does_not_overclaim_the_approval_gate() {
 }
 
 /// A directory's shape, for asserting nothing changed.
+#[cfg(unix)]
 fn snapshot(dir: &std::path::Path) -> Vec<(String, u32, u64)> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -667,7 +676,7 @@ fn snapshot(dir: &std::path::Path) -> Vec<(String, u32, u64)> {
         let meta = entry.metadata().unwrap();
         out.push((
             entry.file_name().to_string_lossy().into_owned(),
-            meta.permissions().mode() & 0o777,
+            qshelf::platform::portable_mode_of(&meta).bits & 0o777,
             meta.len(),
         ));
     }

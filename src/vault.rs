@@ -4,9 +4,7 @@
 //! state, and changing state is a `rename(2)` of that directory. There is no
 //! status field anywhere that can disagree with where the bytes actually are.
 
-use std::fs::{self, DirBuilder};
-use std::os::unix::fs::DirBuilderExt;
-use std::os::unix::fs::PermissionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, IoContext, Result};
@@ -143,7 +141,7 @@ impl Vault {
             if path.as_os_str().is_empty() {
                 return Err(Error::env(format!("{ROOT_ENV} is set but empty")));
             }
-            if !path.is_absolute() {
+            if !crate::platform::is_fully_qualified(&path) {
                 return Err(Error::env(format!(
                     "{ROOT_ENV} must be an absolute path (got {})",
                     path.display()
@@ -151,14 +149,12 @@ impl Vault {
             }
             return Ok(path);
         }
-        let home = std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .ok_or_else(|| {
-                Error::env(format!(
-                    "HOME is unset, so the default vault path cannot be resolved — set {ROOT_ENV}"
-                ))
-            })?;
-        Ok(PathBuf::from(home).join(".quarantine"))
+        let home = crate::platform::home_dir().ok_or_else(|| {
+            Error::env(format!(
+                "HOME (USERPROFILE on Windows) is unset, so the default vault path cannot be resolved — set {ROOT_ENV}"
+            ))
+        })?;
+        Ok(home.join(".quarantine"))
     }
 
     /// Is this root safe to treat as a vault?
@@ -177,8 +173,8 @@ impl Vault {
             return Err(Error::refused(laws::VAULT_ROOT_UNSAFE, &self.root)
                 .with_detail("the filesystem root is not a vault"));
         }
-        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
-            && self.root.as_os_str() == home
+        if let Some(home) = crate::platform::home_dir()
+            && crate::platform::paths_equal_folded(&self.root, &home)
         {
             return Err(Error::refused(laws::VAULT_ROOT_UNSAFE, &self.root)
                 .with_detail("a home directory is not a vault"));
@@ -196,9 +192,14 @@ impl Vault {
         // walked straight through. This is fable's B1 disease in its last den.
         let canonical =
             crate::validate::resolve_destination(&self.root).unwrap_or_else(|_| self.root.clone());
-        let tmp = std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
-        if canonical.starts_with(&tmp) || canonical.starts_with("/tmp") {
-            return Err(Error::refused(laws::VAULT_ROOT_IN_TMP, &self.root));
+        for temp_root in crate::platform::temp_roots() {
+            let canonical_temp =
+                crate::platform::canonicalize(&temp_root).unwrap_or_else(|_| temp_root.clone());
+            if crate::platform::path_starts_with_folded(&canonical, &canonical_temp)
+                || crate::platform::path_starts_with_folded(&canonical, &temp_root)
+            {
+                return Err(Error::refused(laws::VAULT_ROOT_IN_TMP, &self.root));
+            }
         }
         // Likewise the repo rule: a vault inside a repository is a vault git
         // can see, commit, and clean. v0.2.0 only warned.
@@ -361,14 +362,7 @@ impl Vault {
             // thing that establishes trust in a directory; creating it must
             // not be the step that trusts something.
             use std::io::Write as _;
-            use std::os::unix::fs::OpenOptionsExt as _;
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .mode(0o600)
-                .open(&sentinel)
-            {
+            match crate::platform::create_file_excl_owner_only(&sentinel) {
                 Ok(mut file) => {
                     file.write_all(SENTINEL_CONTENT.as_bytes())
                         .ctx(format!("writing {}", sentinel.display()))?;
@@ -416,14 +410,14 @@ impl Vault {
     fn ensure_dir(&mut self, path: &Path) -> Result<()> {
         match fs::symlink_metadata(path) {
             Ok(meta) if meta.is_dir() => {
-                let mode = meta.permissions().mode() & 0o777;
-                if mode & 0o077 != 0 {
-                    fs::set_permissions(path, fs::Permissions::from_mode(VAULT_MODE))
+                if !crate::platform::owner_only_ok(path).unwrap_or(true) {
+                    let mode = crate::platform::portable_mode_of(&meta);
+                    crate::platform::set_owner_only(path, true)
                         .ctx(format!("tightening {} to 0700", path.display()))?;
                     self.warnings.push(format!(
                         "tightened {} from {:04o} to 0700 (the vault is owner-only)",
                         path.display(),
-                        mode
+                        mode.bits
                     ));
                 }
                 Ok(())
@@ -432,17 +426,16 @@ impl Vault {
                 "{} exists but is not a directory — the vault layout cannot be asserted",
                 path.display()
             ))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => DirBuilder::new()
-                .recursive(true)
-                .mode(VAULT_MODE)
-                .create(path)
-                .ctx(format!("creating {} with mode 0700", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                crate::platform::create_dir_mode(path, VAULT_MODE, true)
+                    .ctx(format!("creating {} with mode 0700", path.display()))
+            }
             Err(e) => Err(Error::io(format!("stat {}", path.display()), e)),
         }
     }
 
     fn restrict_file(&self, path: &Path) -> Result<()> {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        crate::platform::set_owner_only(path, false)
             .ctx(format!("restricting {} to 0600", path.display()))
     }
 
@@ -554,11 +547,9 @@ impl Vault {
             }
             let name = format!("{prefix}{seq}");
             let dir = self.state_dir(State::Inbox).join(&name);
-            match DirBuilder::new().mode(VAULT_MODE).create(&dir) {
+            match crate::platform::create_dir_mode(&dir, VAULT_MODE, false) {
                 Ok(()) => {
-                    DirBuilder::new()
-                        .mode(VAULT_MODE)
-                        .create(dir.join("payload"))
+                    crate::platform::create_dir_mode(&dir.join("payload"), VAULT_MODE, false)
                         .ctx(format!("creating {}/payload", dir.display()))?;
                     return Ok(Item {
                         name,
@@ -676,7 +667,7 @@ impl Vault {
         std::env::var_os(DENY_ENV)
             .map(|raw| {
                 raw.to_string_lossy()
-                    .split(':')
+                    .split(crate::platform::deny_separator())
                     .filter(|s| !s.trim().is_empty())
                     .map(PathBuf::from)
                     .collect()

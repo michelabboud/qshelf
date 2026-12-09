@@ -48,7 +48,11 @@ powershell, or elvish.
 By default the vault is `~/.quarantine`, exactly as `QUARANTINE.md` §2
 describes: a single root, mode `0700`, holding `inbox/`, `held/`, `closed/`
 and `db/`. `qshelf` creates this layout on first run and tightens
-permissions if it finds them loosened.
+permissions if it finds them loosened. On Windows the default is
+`%USERPROFILE%\.quarantine` and "owner-only" is an inheritance-blocked
+DACL rather than mode bits; the vault must live on NTFS or ReFS (see
+ADR 0009). `QSHELF_DENY_PREFIXES` splits on `:` on Unix and `;` on
+Windows, like PATH.
 
 Set `QSHELF_ROOT` to point the vault somewhere else. This override exists
 for two reasons, and only two: tests, so a test run never touches the real
