@@ -38,11 +38,21 @@ qshelf put /abs/path/to/file --reason "one honest sentence of WHY" --task <slug>
 # A directory (explicit flag required — moves the whole tree):
 qshelf put /abs/path/to/dir --dir --reason "..." --task <slug>
 
-# See what is shelved:            Inspect the vault:      The 21 laws:
+# See what is shelved:            Inspect the vault:      The 23 laws:
 qshelf list                       qshelf status           qshelf laws
 
-# Bring it back (refuses to overwrite; --to <alt> for a different target):
+# Close-out review walk (restore / hold / leave per item, from stdin):
+qshelf review
+
+# Ask the derived index; emit the close-out section from the manifests:
+qshelf query [--system S] [--task T] [--state S] [--outcome X] [--since D]
+qshelf report --since <DATE>
+
+# Bring it back (refuses to overwrite; --to <alt> for a different target;
+# --dry-run verifies and reports without moving):
 qshelf restore <ITEM>
+# Machine-readable pages: list / status / query accept --json;
+# status --disk adds the largest-items breakdown.
 
 # Keep it shelved deliberately after review:
 qshelf hold <ITEM>
@@ -72,7 +82,9 @@ qshelf close <ITEM> --outcome deleted --approved "<Michel's words, verbatim>"
    an attestation yourself without his explicit instruction is forbidden —
    the gate is friction plus an audit record, and the audit must be true.
 5. **Report every quarantine at close-out** — a "Quarantined" section: item
-   id, original path, reason, restore command. A silent quarantine is a
+   id, original path, reason, restore command. Prefer generating it:
+   `qshelf report --since <DATE>` emits exactly that section from the
+   manifests, so it cannot drift from the vault. A silent quarantine is a
    silent failure. (The tool also warns on stderr and via telefox when
    configured — that is telemetry, not a substitute for your report.)
 6. **Never quarantine**: session transcripts (never-remove law), actively
