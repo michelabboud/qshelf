@@ -38,6 +38,11 @@ fn concurrent_puts_produce_distinct_items_and_intact_ledger_rows() {
                     "same",
                 ])
                 .stdout(std::process::Stdio::null())
+                // Piped, not inherited: the assertion below prints stderr, and
+                // an unpiped child's stderr never reaches it. On macOS this
+                // discarded exactly the refusal line names the law (report
+                // 0006), leaving "lane 0 failed:" with nothing after it.
+                .stderr(std::process::Stdio::piped())
                 .spawn()
                 .expect("spawning a lane")
         })
@@ -104,12 +109,18 @@ fn concurrent_status_updates_do_not_lose_rows() {
                 .qshelf()
                 .args(["hold", item])
                 .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
                 .spawn()
                 .expect("spawning a lane")
         })
         .collect();
     for child in children {
-        assert!(child.wait_with_output().unwrap().status.success());
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "hold lane failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     let rows = vault.index_rows();
