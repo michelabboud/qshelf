@@ -643,13 +643,22 @@ impl Vault {
                 item.dir.display(),
                 dest.display()
             ))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Err(Error::env(self.explain_vanished(item, state)))
+            Err(e) => {
+                // Any failure after the source vanished — or after the
+                // destination became a real item — is a won race, whatever
+                // the OS called it (Windows answers a losing concurrent
+                // MoveFileEx with ERROR_ACCESS_DENIED as readily as with
+                // NOT_FOUND; measured flaky on windows-latest). Only a
+                // failure with both sides intact is ours to report raw.
+                if !item.dir.exists() || dest.join("MANIFEST.md").exists() {
+                    Err(Error::env(self.explain_vanished(item, state)))
+                } else {
+                    Err(Error::io(
+                        format!("moving {} to {}", item.dir.display(), dest.display()),
+                        e,
+                    ))
+                }
             }
-            Err(e) => Err(Error::io(
-                format!("moving {} to {}", item.dir.display(), dest.display()),
-                e,
-            )),
         }
     }
 
