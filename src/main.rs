@@ -75,6 +75,10 @@ enum Command {
     Close(CloseArgs),
     /// One-screen summary of the vault.
     Status(StatusArgs),
+    /// Ask the derived index: filter items by system, task, state, outcome.
+    Query(QueryArgs),
+    /// Emit the close-out "Quarantined" section for a date window.
+    Report(ReportArgs),
     /// Rebuild the derived SQLite ledger from the manifests on disk.
     Reindex(ReindexArgs),
     /// Print every law this tool enforces.
@@ -153,6 +157,53 @@ struct ReindexArgs {
     /// tables. Use this when the file itself is damaged or from a newer qshelf.
     #[arg(long)]
     drop: bool,
+}
+
+#[derive(Args, Debug)]
+struct QueryArgs {
+    /// Only items from this system (the item name's system slot).
+    #[arg(long)]
+    system: Option<String>,
+
+    /// Only items quarantined under this task slug.
+    #[arg(long)]
+    task: Option<String>,
+
+    /// Only items in this state.
+    #[arg(long, value_parser = ["inbox", "held", "closed", "db"])]
+    state: Option<String>,
+
+    /// Only items whose outcome text contains this (e.g. `restored`).
+    #[arg(long)]
+    outcome: Option<String>,
+
+    /// Quarantined on or after this date (YYYY-MM-DD).
+    #[arg(long)]
+    since: Option<String>,
+
+    /// Quarantined on or before this date (YYYY-MM-DD, inclusive).
+    #[arg(long)]
+    until: Option<String>,
+
+    /// Machine-readable output: one JSON object instead of the human page.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct ReportArgs {
+    /// Window start, inclusive (YYYY-MM-DD). Required: a report without a
+    /// window dumps the vault's whole history into every close-out.
+    #[arg(long)]
+    since: String,
+
+    /// Window end, inclusive (YYYY-MM-DD). Default: today.
+    #[arg(long)]
+    until: Option<String>,
+
+    /// Machine-readable output: one JSON object instead of the markdown.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -317,6 +368,26 @@ fn run(cli: Cli, style: Style) -> Result<(), Error> {
             },
         ),
         Command::Status(args) => cmd::status::run(&ctx, args.json),
+        Command::Query(args) => cmd::query::run(
+            &ctx,
+            cmd::query::Args {
+                system: args.system,
+                task: args.task,
+                state: args.state,
+                outcome: args.outcome,
+                since: args.since,
+                until: args.until,
+                json: args.json,
+            },
+        ),
+        Command::Report(args) => cmd::report::run(
+            &ctx,
+            cmd::report::Args {
+                since: args.since,
+                until: args.until,
+                json: args.json,
+            },
+        ),
         Command::Reindex(args) => cmd::reindex::run(&ctx, args.drop),
         Command::Laws => unreachable!("handled before the vault is opened"),
     }

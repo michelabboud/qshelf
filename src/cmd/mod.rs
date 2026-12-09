@@ -9,7 +9,9 @@
 pub mod close;
 pub mod list;
 pub mod put;
+pub mod query;
 pub mod reindex;
+pub mod report;
 pub mod restore;
 pub mod status;
 
@@ -120,6 +122,33 @@ pub fn json_string(value: &str) -> String {
     out
 }
 
+/// Validate a `YYYY-MM-DD` date bound. Shape-only (real digits, real ranges
+/// for month and day): the values are compared lexicographically against
+/// ISO timestamps, which needs the shape, not a calendar. Anything else is
+/// an operator typo better named here than silently matching nothing.
+pub fn check_date(value: &str, flag: &str) -> Result<(), crate::error::Error> {
+    let bytes = value.as_bytes();
+    let well_formed = bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
+    let in_range = well_formed && {
+        let month: u32 = value[5..7].parse().unwrap_or(0);
+        let day: u32 = value[8..10].parse().unwrap_or(0);
+        (1..=12).contains(&month) && (1..=31).contains(&day)
+    };
+    if in_range {
+        Ok(())
+    } else {
+        Err(crate::error::Error::env(format!(
+            "{flag} expects a date as YYYY-MM-DD (got {value:?})"
+        )))
+    }
+}
+
 /// A detail line whose label wants attention rather than recession.
 pub fn note(style: &Style, label: &str, value: &str) {
     println!(
@@ -159,5 +188,17 @@ mod tests {
         // Unicode passes through: JSON text is Unicode, and escaping it into
         // \uXXXX would be correct but needless noise in paths people read.
         assert_eq!(json_string("café"), "\"café\"");
+    }
+
+    #[test]
+    fn date_bounds_are_shape_checked() {
+        assert!(check_date("2026-12-09", "--since").is_ok());
+        assert!(check_date("2026-13-01", "--since").is_err());
+        assert!(check_date("2026-12-32", "--since").is_err());
+        assert!(check_date("2026/12/09", "--since").is_err());
+        assert!(check_date("2026-12-9", "--since").is_err());
+        assert!(check_date("café-date", "--since").is_err());
+        let err = check_date("yesterday", "--until").unwrap_err();
+        assert!(err.to_string().contains("--until"), "{err}");
     }
 }
