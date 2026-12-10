@@ -151,6 +151,18 @@ jobs:
           if command -v pwsh >/dev/null 2>&1; then
             pwsh -NoProfile -Command "\$t=\$null; \$e=\$null; [System.Management.Automation.Language.Parser]::ParseFile('scripts/install.ps1', [ref]\$t, [ref]\$e) | Out-Null; if (\$e) { \$e | ForEach-Object { \$_.Message }; exit 1 }"
             echo "install.ps1 parses."
+            # Invocation, not just parsing: parameter binding and the
+            # script body's first steps must reach the download. A bogus
+            # version must 404 at the download — anything else (a binding
+            # error) means the documented install command is broken.
+            TEMP="${RUNNER_TEMP:-/tmp}" LOCALAPPDATA="${RUNNER_TEMP:-/tmp}" \
+              pwsh -NoProfile -File scripts/install.ps1 -Version v0.0.0-nonexistent -NoPath > /tmp/ps1-probe.log 2>&1 || true
+            if ! grep -q "downloading qshelf-0.0.0-nonexistent" /tmp/ps1-probe.log; then
+              echo "::error::install.ps1 did not reach the download step:"
+              cat /tmp/ps1-probe.log
+              exit 1
+            fi
+            echo "install.ps1 binds parameters and reaches the download."
           else
             echo "::warning::pwsh not available; install.ps1 parse check skipped"
           fi
@@ -264,10 +276,32 @@ jobs:
       - run: cargo audit --deny warnings
 
   # ---------------------------------------------------------------- release --
+  # One draft release, created BEFORE the matrix: four jobs racing to
+  # create it would leave the loser exiting before upload and a public
+  # release missing archives (and the dependent checksums job skipped).
+  # The draft is published only after every archive + SHA256SUMS lands.
+  release-draft:
+    name: release — create draft
+    if: github.ref_type == 'tag'
+    needs: [version, lint, test, msrv, audit]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create the draft release (once)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 \
+            || gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" \
+                 --draft --title "${GITHUB_REF_NAME}" --notes "See CHANGELOG.md."
+
   release:
     name: release — ${{ matrix.os }} artifact
     if: github.ref_type == 'tag'
-    needs: [version, lint, test, msrv, audit]
+    needs: [release-draft]
     permissions:
       contents: write
     runs-on: ${{ matrix.os }}
@@ -338,18 +372,15 @@ jobs:
           [System.IO.File]::WriteAllText("dist/$name.zip.sha256", "$hash  $name.zip`n")
           Get-Content "dist/$name.zip.sha256"
 
-      - name: Attach to the release
+      - name: Attach to the draft release
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 \
-            || gh release create "${GITHUB_REF_NAME}" \
-                 --title "${GITHUB_REF_NAME}" --notes "See CHANGELOG.md."
           shopt -s nullglob
           files=(dist/*.tar.gz dist/*.zip dist/*.sha256)
-          gh release upload "${GITHUB_REF_NAME}" "${files[@]}" --clobber
+          gh release upload "${GITHUB_REF_NAME}" "${files[@]}" --clobber --repo "${GITHUB_REPOSITORY}"
 
   # ---------------------------------------------------------------- checksums --
   # One SHA256SUMS for the whole release, written only after every matrix
@@ -386,3 +417,22 @@ jobs:
         run: |
           set -euo pipefail
           gh release upload "${GITHUB_REF_NAME}" dist/SHA256SUMS --clobber --repo "${GITHUB_REPOSITORY}"
+
+  # ------------------------------------------------------------------- publish --
+  # Flip the draft public only once the matrix and SHA256SUMS are in:
+  # a public release is never observable half-assembled.
+  release-publish:
+    name: release — publish
+    if: github.ref_type == 'tag'
+    needs: [release, checksums]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --draft=false

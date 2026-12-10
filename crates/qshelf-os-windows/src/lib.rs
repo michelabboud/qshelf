@@ -421,6 +421,15 @@ fn remove_link_or_file(path: &Path) -> io::Result<()> {
     } else {
         unsafe { DeleteFileW(w.as_ptr()) }
     };
+    if ok == 0 && attrs & FILE_ATTRIBUTE_READONLY != 0 {
+        // The deletion failed, so the file survives — put its
+        // attributes back. Clearing readonly and leaving it cleared
+        // would change the surviving payload's recorded mode, and the
+        // next restore would refuse it on integrity grounds: a failed
+        // deletion must not itself damage what it failed to delete.
+        // SAFETY: `w` outlives the call.
+        let _ = unsafe { SetFileAttributesW(w.as_ptr(), attrs) };
+    }
     check_bool(ok)
 }
 
@@ -592,10 +601,11 @@ pub fn set_owner_only(path: &Path, _is_dir: bool) -> io::Result<()> {
 /// string form: an allow ACE whose principal is neither the Owner
 /// Rights SID, the owner's own SID, nor SYSTEM means the vault is not
 /// owner-only.
-/// `(file_index, ctime_ns)` stand-in of the file at `path`, or `(0, 0)`
-/// when it cannot be stated. Windows has no ctime; mtime stands in. The
-/// file index still changes when a writer replaces the file atomically,
-/// which is the race the ledger fingerprint guards (see the Unix twin).
+/// `(file_index, change_time_ns)` of the file at `path`, or `(0, 0)`
+/// when it cannot be stated. ChangeTime is NTFS's metadata-change
+/// stamp (the ctime analogue); the file index changes when a writer
+/// replaces the file atomically. Together they are the race the
+/// ledger fingerprint guards (see the Unix twin).
 pub fn stat_identity(path: &Path) -> (u64, i64) {
     // mtime stands in for the ctime Unix has; the identity word is the
     // file index folded with the volume serial, from the same held-handle
@@ -608,13 +618,56 @@ pub fn stat_identity(path: &Path) -> (u64, i64) {
         }
         Err(_) => 0,
     };
-    let ctime_ns = std::fs::metadata(path)
-        .ok()
-        .and_then(|meta| meta.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
-        .unwrap_or(0);
+    // ChangeTime (not another copy of mtime): a same-size in-place edit
+    // with preserved mtime still bumps it, which is what stops the
+    // ledger fingerprint from stale-keeping such an edit forever.
+    let ctime_ns = change_time_ns(path).unwrap_or_else(|| {
+        std::fs::metadata(path)
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+            .unwrap_or(0)
+    });
     (ino, ctime_ns)
+}
+
+fn change_time_ns(path: &Path) -> Option<i64> {
+    use std::os::windows::io::AsRawHandle;
+    let handle = open_handle_no_follow(path).ok()?;
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: `info` outlives the call and is sized for FileBasicInfo;
+    // the handle is ours.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle.0.as_raw_handle() as HANDLE,
+            FileBasicInfo,
+            &mut info as *mut FILE_BASIC_INFO as *mut std::ffi::c_void,
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    // windows-sys models FILETIME fields as i64 tick counts.
+    let ticks = info.ChangeTime as u64 as u128;
+    // FILETIME epoch (1601) to Unix epoch, in 100ns ticks.
+    const EPOCH_DIFF_100NS: u128 = 116_444_736_000_000_000;
+    ticks
+        .checked_sub(EPOCH_DIFF_100NS)
+        .map(|past| i64::try_from(past * 100).unwrap_or(i64::MAX))
+}
+
+/// Number of hard links to the file at `path` (0 when it cannot be
+/// stated). The deletion test hook consults this so its corruption
+/// simulation can never rewrite a shared inode outside the vault.
+pub fn link_count(path: &Path) -> u64 {
+    match open_handle_no_follow(path) {
+        Ok(handle) => info_of(&handle.0)
+            .map(|info| info.nNumberOfLinks as u64)
+            .unwrap_or(0),
+        Err(_) => 0,
+    }
 }
 
 pub fn owner_only_ok(path: &Path) -> io::Result<bool> {
@@ -1012,30 +1065,24 @@ pub fn illegal_name_reason(name: &OsStr) -> Option<&'static str> {
 }
 
 /// The filesystem type holding `path` (`NTFS`, `FAT32`, ...), from
-/// `GetVolumeInformationW` on the path's volume root. `None` when the
-/// volume cannot be asked (a path whose root does not exist yet still
-/// resolves through its drive).
+/// `GetVolumeInformationW` on the deepest existing ancestor of `path`.
+/// That ancestor is on the volume the path would be created on —
+/// including a FAT volume mounted in a folder of an NTFS drive, which
+/// asking the drive root would misidentify as NTFS. `None` when no
+/// ancestor can be asked (drive-relative paths refuse earlier laws).
 pub fn filesystem_name(path: &Path) -> Option<String> {
     use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
-    // Volume root: walk up to the ancestor that carries a drive prefix
-    // and a root dir (`C:\\`), so a not-yet-created vault asks about the
-    // volume it would be created on.
-    let mut root = path.to_path_buf();
+    let mut existing = path;
     loop {
-        let s = root.to_string_lossy();
-        if s.len() <= 3 && s.ends_with(':') {
-            root.push("\\");
+        if std::fs::symlink_metadata(existing).is_ok() {
             break;
         }
-        if s.ends_with(":\\") || s.ends_with(":/") || s == "\\\\" {
-            break;
-        }
-        match root.parent() {
-            Some(parent) => root = parent.to_path_buf(),
+        match existing.parent() {
+            Some(parent) => existing = parent,
             None => break,
         }
     }
-    let w = wide(&root);
+    let w = wide(existing);
     let mut name_buf = vec![0u16; 64];
     // SAFETY: buffers outlive the call; null out-params are documented.
     let ok = unsafe {

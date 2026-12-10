@@ -114,11 +114,24 @@ src=$(find "${tmp}/x" -name qshelf -type f | head -n 1)
 [ -n "$src" ] || fail "no qshelf binary inside ${asset}"
 
 mkdir -p "$install_dir"
-cp "$src" "${install_dir}/qshelf"
-chmod +x "${install_dir}/qshelf"
-
-installed_version=$("${install_dir}/qshelf" --version 2>/dev/null) \
-    || fail "installed binary at ${install_dir}/qshelf cannot execute (wrong OS/arch or libc?) — refusing to call this success"
+# Stage beside the destination, prove the candidate runs and reports
+# the expected version, THEN replace. Copying straight over the
+# installed binary would destroy a working installation when the new
+# one cannot execute (wrong libc/arch); mv within the directory also
+# replaces a destination symlink itself instead of following it.
+staged="${install_dir}/.qshelf.new.$$"
+cp "$src" "$staged"
+chmod +x "$staged"
+installed_version=$("$staged" --version 2>/dev/null) || {
+    rm -f "$staged"
+    fail "downloaded qshelf cannot execute (wrong OS/arch or libc?) — existing installation kept"
+}
+case "$installed_version" in
+    *"$version"*) ;;
+    *) rm -f "$staged"
+       fail "downloaded binary reports '${installed_version}', expected version ${version} — existing installation kept" ;;
+esac
+mv -f "$staged" "${install_dir}/qshelf"
 echo "install.sh: installed ${installed_version} to ${install_dir}/qshelf"
 
 case ":$PATH:" in

@@ -28,7 +28,20 @@ pub fn run(ctx: &Ctx, drop_file: bool) -> Result<()> {
         std::fs::remove_file(&path)
             .map_err(|e| Error::io(format!("removing {}", path.display()), e))?;
         detail(style, "dropped", "the existing file was deleted first");
-    } else if path.exists() && ledger::Ledger::schema_version_of(&path).is_none() {
+    } else if matches!(
+        ledger::Ledger::schema_state(&path),
+        ledger::SchemaState::Busy(_)
+    ) {
+        // Another process holds the ledger. Unlinking it here would
+        // strand that writer on an unlinked inode while a second
+        // database appears at the path — refuse and let it finish.
+        let ledger::SchemaState::Busy(msg) = ledger::Ledger::schema_state(&path) else {
+            unreachable!("just matched Busy")
+        };
+        return Err(Error::env(format!(
+            "the ledger is busy ({msg}) — another qshelf process holds it; nothing was deleted, retry when it finishes"
+        )));
+    } else if let ledger::SchemaState::Damaged(why) = ledger::Ledger::schema_state(&path) {
         // Present but not readable as SQLite at all (truncated/corrupt):
         // this verb's header promises repair without --drop, and the
         // ledger is derived, so replace it here rather than failing at
@@ -38,7 +51,7 @@ pub fn run(ctx: &Ctx, drop_file: bool) -> Result<()> {
         detail(
             style,
             "damaged",
-            "the existing file was not a readable ledger — deleted and rebuilt",
+            &format!("the existing file was not a readable ledger ({why}) — deleted and rebuilt"),
         );
     } else if let Some(version) = ledger::Ledger::schema_version_of(&path)
         && version != ledger::SCHEMA_VERSION

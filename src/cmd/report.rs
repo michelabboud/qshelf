@@ -287,7 +287,14 @@ fn retention_buckets(items: &[ReportItem], today_days: i64) -> Retention {
 /// subtraction.
 fn parse_date_days(text: &str) -> Option<i64> {
     let mut parts = text.splitn(3, '-');
-    let year: i64 = parts.next()?.parse().ok()?;
+    let year_text = parts.next()?;
+    // The documented format is a four-digit year. Anything else is not
+    // a date we bucket — and an unbounded year would overflow the
+    // calendar arithmetic below (release overflow-checks would panic).
+    if year_text.len() != 4 || !year_text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i64 = year_text.parse().ok()?;
     let month: i64 = parts.next()?.parse().ok()?;
     let day_text = parts.next()?.split('T').next()?;
     let day: i64 = day_text.parse().ok()?;

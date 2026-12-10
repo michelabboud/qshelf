@@ -55,17 +55,13 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     };
     let rows = ledger.search(&filter)?;
 
-    // Stale is a count comparison, computed the same way `status` does it:
-    // what the index holds against what the walk finds. Unreadable
-    // manifests make the counts disagree forever; that is stated, not hidden.
-    let on_disk: usize = crate::vault::State::ALL
-        .iter()
-        .map(|s| ctx.vault.items_in(*s))
-        .collect::<Result<Vec<_>>>()?
-        .iter()
-        .map(Vec::len)
-        .sum();
-    let stale = ledger.count().is_ok_and(|n| n as usize != on_disk);
+    // Stale means the rows disagree with the manifests — names, states
+    // or fingerprints — computed the same way `status` does it. A count
+    // match alone would certify stale rows (state changed, row didn't),
+    // and an error determining it is reported as stale, never as fresh:
+    // unreadable manifests make this disagree forever; that is stated,
+    // not hidden.
+    let stale = !ledger.matches_disk(&ctx.vault).unwrap_or(false);
 
     if args.json {
         return print_json(&rows, stale);

@@ -18,12 +18,19 @@ Parameters:
 [CmdletBinding()]
 param(
     [string]$Version = $env:QSHELF_VERSION,
-    [string]$InstallDir = (if ($env:QSHELF_INSTALL_DIR) { $env:QSHELF_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\qshelf' }),
+    [string]$InstallDir,
     [string]$Repo = 'michelabboud/qshelf',
     [switch]$NoPath
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Defaulted in the body, not the param block: an `if` expression in a
+# parameter default fails parameter binding ("The term 'if' is not
+# recognized") before the script body ever runs.
+if (-not $InstallDir) {
+    $InstallDir = if ($env:QSHELF_INSTALL_DIR) { $env:QSHELF_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\qshelf' }
+}
 
 function Fail([string]$Msg) { throw "install.ps1: $Msg" }
 
@@ -51,22 +58,34 @@ try {
 
     # Verify before anything is installed. Prefer the release-wide
     # SHA256SUMS; fall back to the per-archive sidecar on older releases.
+    # Checksums are downloaded TO FILES and read back as text explicitly:
+    # reading `.Content` depends on the response Content-Type (an
+    # octet-stream response arrives as bytes, and splitting that as text
+    # can reject a perfectly valid checksums file).
     $expected = $null
+    $sumsPath = Join-Path $tmp 'SHA256SUMS'
+    $sumsFetched = $false
     try {
-        $sums = Invoke-WebRequest -Uri "$base/SHA256SUMS" -UseBasicParsing
-        foreach ($line in ($sums.Content -split "`n")) {
+        Invoke-WebRequest -Uri "$base/SHA256SUMS" -OutFile $sumsPath -UseBasicParsing
+        $sumsFetched = $true
+    } catch {
+        # Fetch failed (404 under 5.1's WebException or PS7's
+        # HttpRequestException): no SHA256SUMS on this release. Only
+        # this fetch failure falls back — a fetched file with no entry
+        # for our asset is a hard refusal below, never a fallback.
+        $sumsFetched = $false
+    }
+    if ($sumsFetched) {
+        foreach ($line in ((Get-Content $sumsPath -Raw) -split "`n")) {
             $parts = $line.Trim() -split '\s+'
             if ($parts.Count -ge 2 -and $parts[1].TrimStart('*') -eq $asset) { $expected = $parts[0]; break }
         }
         if (-not $expected) { Fail "SHA256SUMS has no entry for $asset — refusing to install unverified" }
-    } catch {
-        # Any terminating fetch error (404 under 5.1's WebException or
-        # PS7's HttpRequestException) means "no SHA256SUMS here" — fall
-        # through to the sidecar. Verification stays mandatory below:
-        # a sidecar failure or empty/mismatched digest still aborts.
+    } else {
         Write-Host "install.ps1: no SHA256SUMS on $tag; falling back to $asset.sha256"
-        $side = Invoke-WebRequest -Uri "$base/$asset.sha256" -UseBasicParsing
-        $expected = ($side.Content -split '\s+')[0]
+        $sidePath = Join-Path $tmp 'sidecar.sha256'
+        Invoke-WebRequest -Uri "$base/$asset.sha256" -OutFile $sidePath -UseBasicParsing
+        $expected = ((Get-Content $sidePath -Raw) -split '\s+')[0]
         if (-not $expected) { Fail "empty checksum for $asset — refusing to install unverified" }
     }
 
@@ -82,9 +101,22 @@ try {
     if (-not $exe) { Fail "no qshelf.exe inside $asset" }
 
     New-Item -ItemType Directory -Force $InstallDir | Out-Null
-    Copy-Item $exe.FullName (Join-Path $InstallDir 'qshelf.exe') -Force
     $dest = Join-Path $InstallDir 'qshelf.exe'
-    $installed = & $dest --version
+    # Stage beside the destination, prove the candidate runs and reports
+    # the expected version, THEN replace. Copying straight over the
+    # installed exe would destroy a working installation when the new
+    # one cannot execute.
+    $staged = Join-Path $InstallDir ('qshelf.exe.new-' + [guid]::NewGuid().ToString('N'))
+    Copy-Item $exe.FullName $staged
+    try {
+        $installed = & $staged --version
+        if ($LASTEXITCODE -ne 0) { Fail "staged qshelf.exe cannot execute (exit $LASTEXITCODE) — keeping the existing installation" }
+        if ($installed -notlike "*$Version*") { Fail "staged binary reports '$installed', expected version $Version — keeping the existing installation" }
+        Move-Item $staged $dest -Force
+    } catch {
+        Remove-Item $staged -Force -ErrorAction SilentlyContinue
+        throw
+    }
     Write-Host "install.ps1: installed $installed to $dest"
 
     if (-not $NoPath) {

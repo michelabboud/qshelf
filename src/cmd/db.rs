@@ -163,16 +163,22 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     detail(style, "copied to", &dest.display().to_string());
     detail(style, "size", &timefmt::fmt_size(bytes));
     detail(style, "verified", &proof);
-    index::append(
+    // The backup is published and verified; an INDEX failure must not
+    // fail the copy. It does lose the provenance row, so say so plainly.
+    if let Err(e) = index::append(
         &ctx.vault,
         &index::Entry {
             date: date.clone(),
-            item: dest_name,
+            item: dest_name.clone(),
             original_path: original_label,
             by: crate::manifest::encode_field(&ctx.identity),
             status: format!("db copy · {}", args.reason.trim()),
         },
-    )?;
+    ) {
+        eprintln!(
+            "warning: INDEX.md was not updated for {dest_name}: {e} — the backup is published and verified, but its provenance row is missing; the manifests and INDEX.md remain separate records"
+        );
+    }
     Ok(())
 }
 

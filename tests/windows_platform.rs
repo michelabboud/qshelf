@@ -236,6 +236,8 @@ fn a_held_payload_refuses_deletion_entirely() {
 
     let payload = vault.item_dir("inbox", &item).join("payload");
     let _hold = hold_file(&payload.join("a.txt"), 0);
+    let manifest_before =
+        std::fs::read_to_string(vault.item_dir("inbox", &item).join("MANIFEST.md")).unwrap();
 
     let out = vault.run([
         "close",
@@ -258,6 +260,20 @@ fn a_held_payload_refuses_deletion_entirely() {
         "NOTHING may be deleted"
     );
     assert_eq!(vault.only_item("inbox"), item, "the item did not move");
+    // The refusal happened before any approval was recorded: the
+    // manifest is byte-identical, so no later run can mistake this
+    // interrupted close for an approved deletion.
+    let manifest_after =
+        std::fs::read_to_string(vault.item_dir("inbox", &item).join("MANIFEST.md")).unwrap();
+    assert_eq!(
+        manifest_after, manifest_before,
+        "the manifest must be untouched"
+    );
+    assert!(
+        !out.stderr.contains("deleted"),
+        "the failure must not claim a deletion happened:\n{}",
+        out.stderr
+    );
 }
 
 /// Windows equivalent of r3: the forced cross-volume copy verifies and

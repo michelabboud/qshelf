@@ -82,6 +82,24 @@ pub const LABEL_WIDTH: usize = 9;
 /// The label is padded *before* it is styled: padding a string that already
 /// carries ANSI escapes counts those escapes as visible characters and ruins
 /// the alignment the moment colour is switched on.
+/// Update an item's INDEX.md status row AFTER its operation completed.
+/// A failure here must never fail the operation: the payload has already
+/// moved (or been deleted), and reporting that move as failed would send
+/// the operator to retry work that already happened. INDEX.md is a
+/// secondary record like the ledger — warn loudly, continue, and let
+/// `doctor`/`status` name the drift until the next successful update.
+pub fn index_status_or_warn(vault: &Vault, item: &str, status: &str) -> bool {
+    match crate::index::set_status(vault, item, status) {
+        Ok(found) => found,
+        Err(e) => {
+            eprintln!(
+                "warning: INDEX.md was not updated for {item}: {e} — the operation itself completed; INDEX.md is a secondary record and the manifests remain the truth"
+            );
+            false
+        }
+    }
+}
+
 pub fn detail(style: &Style, label: &str, value: &str) {
     println!("  {} {value}", style.dim(&format!("{label:<LABEL_WIDTH$}")));
 }

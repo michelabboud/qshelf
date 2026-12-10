@@ -155,47 +155,82 @@ fn check_root(root: &std::path::Path, checks: &mut Vec<Check>) {
 
         // INDEX.md rows vs manifests on disk, by name — count equality
         // alone hides a missing row traded for a duplicate. Only
-        // manifest-bearing dirs count (a stray dir can never gain a row).
-        let disk_names: std::collections::HashSet<String> = State::ALL
-            .iter()
-            .flat_map(|s| vault.items_in(*s).unwrap_or_default())
-            .filter(|item| item.manifest_path().exists())
-            .map(|item| item.name)
-            .collect();
-        let total_items = disk_names.len();
-        match crate::index::rows(&vault) {
-            Ok(rows)
-                if rows.len() == total_items
-                    && crate::index::row_item_names(&rows) == disk_names =>
-            {
-                push(
-                    checks,
-                    "INDEX.md drift",
-                    Level::Pass,
-                    format!("{} rows for {total_items} items", rows.len()),
-                )
+        // manifest-bearing dirs count (a stray dir can never gain a row);
+        // db backups count too (their INDEX rows carry the provenance).
+        // A failed state scan is reported as an incomplete check, never
+        // silently treated as an empty vault.
+        let mut disk_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut scan_error: Option<String> = None;
+        for state in State::ALL {
+            match vault.items_in(state) {
+                Ok(items) => {
+                    disk_names.extend(
+                        items
+                            .into_iter()
+                            .filter(|item| item.manifest_path().exists())
+                            .map(|item| item.name),
+                    );
+                }
+                Err(e) => {
+                    scan_error = Some(e.to_string());
+                    break;
+                }
             }
-            Ok(rows) => push(
+        }
+        let expected = crate::index::expected_index_names(&vault, &disk_names);
+        let total_items = expected.len();
+        match &scan_error {
+            Some(e) => push(
                 checks,
                 "INDEX.md drift",
                 Level::Warn,
-                format!(
-                    "{} rows for {total_items} manifest-bearing items on disk — INDEX.md and the manifests disagree",
-                    rows.len()
-                ),
+                format!("state scan incomplete ({e}) — drift unknown"),
             ),
-            Err(e) => push(checks, "INDEX.md drift", Level::Warn, e.to_string()),
+            None => match crate::index::rows(&vault) {
+                Ok(rows) if !crate::index::drifts(&rows, &expected) => push(
+                    checks,
+                    "INDEX.md drift",
+                    Level::Pass,
+                    format!("{} rows for {total_items} indexed things", rows.len()),
+                ),
+                Ok(rows) => push(
+                    checks,
+                    "INDEX.md drift",
+                    Level::Warn,
+                    format!(
+                        "{} rows for {total_items} indexed things on disk (manifests + db backups) — INDEX.md and the manifests disagree",
+                        rows.len()
+                    ),
+                ),
+                Err(e) => push(checks, "INDEX.md drift", Level::Warn, e.to_string()),
+            },
         }
 
         let db_path = root.join(crate::ledger::FILE_NAME);
         match crate::ledger::Ledger::schema_version_of(&db_path) {
             Some(v) if v == crate::ledger::SCHEMA_VERSION => {
-                match crate::ledger::Ledger::open_readonly(root).and_then(|l| l.count()) {
-                    Ok(n) => push(
+                // Rows agreeing with the manifests, not merely countable:
+                // a current-schema ledger full of stale rows is a Fail,
+                // not a Pass with a row count.
+                let ledger = crate::ledger::Ledger::open_readonly(root);
+                match ledger.and_then(|l| {
+                    let matches = l.matches_disk(&vault)?;
+                    let n = l.count()?;
+                    Ok((matches, n))
+                }) {
+                    Ok((true, n)) => push(
                         checks,
                         "derived ledger",
                         Level::Pass,
-                        format!("schema v{v}, {n} rows"),
+                        format!("schema v{v}, {n} rows · in step with the manifests"),
+                    ),
+                    Ok((false, _)) => push(
+                        checks,
+                        "derived ledger",
+                        Level::Fail,
+                        format!(
+                            "schema v{v} but rows disagree with the manifests (names, states or fingerprints) — run `qshelf reindex`"
+                        ),
                     ),
                     Err(e) => push(checks, "derived ledger", Level::Warn, e.to_string()),
                 }
@@ -273,7 +308,10 @@ fn private_probe_dir(base: &std::path::Path, tag: &str) -> Option<PathBuf> {
             "qshelf-doctor-{tag}-{}-{nanos}-{attempt}",
             std::process::id()
         ));
-        match std::fs::create_dir(&dir) {
+        // Owner-only from birth (0700 / owner-only DACL): with a
+        // group-writable umask a shared-mode directory would let another
+        // user plant entries our cleanup must never delete for them.
+        match crate::platform::create_dir_mode(&dir, 0o700, false) {
             Ok(()) => return Some(dir),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => return None,
@@ -311,8 +349,11 @@ fn check_temp_probe(checks: &mut Vec<Check>) {
     let outcome = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&probe);
-    let _ = std::fs::remove_dir_all(&dir);
+        .open(&probe)
+        .map(|_| ());
+    // Remove only what we made, then the (now empty) directory itself —
+    // never recursively: anything else in there is not ours to delete.
+    let _cleanup = std::fs::remove_file(&probe).and_then(|()| std::fs::remove_dir(&dir));
     match outcome {
         Ok(_) => push(
             checks,
@@ -345,7 +386,10 @@ fn check_symlink_probe(checks: &mut Vec<Check>) {
         .write(true)
         .create_new(true)
         .open(&target)
-        .and_then(|_| crate::platform::create_symlink(&target, &link));
+        .and_then(|file| {
+            drop(file);
+            crate::platform::create_symlink(&target, &link)
+        });
     let outcome = match probed {
         Ok(()) => Level::Pass,
         Err(_) => Level::Warn,
@@ -357,7 +401,19 @@ fn check_symlink_probe(checks: &mut Vec<Check>) {
             "symlink creation denied ({e}) — cross-device copies of symlinks will fail until this is fixed (developer mode or privilege on Windows)"
         ),
     };
-    let _ = std::fs::remove_dir_all(&dir);
+    // Only our own two entries, then the empty directory. A leftover
+    // (someone else's entry appeared despite the owner-only directory)
+    // is reported in the detail instead of silently recursed into.
+    let cleanup = std::fs::remove_file(&link)
+        .and_then(|()| std::fs::remove_file(&target))
+        .and_then(|()| std::fs::remove_dir(&dir));
+    let detail = match cleanup {
+        Ok(()) => detail,
+        Err(e) => format!(
+            "{detail} (probe directory {} may remain: {e})",
+            dir.display()
+        ),
+    };
     push(checks, "symlink creation", outcome, detail);
 }
 
@@ -365,21 +421,27 @@ fn check_long_paths(checks: &mut Vec<Check>) {
     #[cfg(windows)]
     {
         match crate::platform::long_paths_enabled() {
-            Some(true) => push(
+            // Full support needs BOTH: the MSVC manifest opts this
+            // process in, but qshelf also makes ordinary Win32 calls —
+            // without the registry policy, long paths can still fail
+            // inside qshelf itself, not just in other tools.
+            Some(true) if cfg!(target_env = "msvc") => push(
                 checks,
                 "long paths",
                 Level::Pass,
-                if cfg!(target_env = "msvc") {
-                    "LongPathsEnabled is on, and qshelf ships a longPathAware manifest"
-                } else {
-                    "LongPathsEnabled is on (this non-MSVC build ships no longPathAware manifest)"
-                },
+                "LongPathsEnabled is on, and this MSVC build ships a longPathAware manifest",
+            ),
+            Some(true) => push(
+                checks,
+                "long paths",
+                Level::Warn,
+                "LongPathsEnabled is on, but this non-MSVC build has no longPathAware manifest — paths over 260 characters may fail",
             ),
             Some(false) => push(
                 checks,
                 "long paths",
                 Level::Warn,
-                "LongPathsEnabled is off in the registry — qshelf's manifest opts this process in, but paths over 260 characters may still fail in other tools",
+                "LongPathsEnabled is off in the registry — this build's manifest opts the process in, but qshelf's ordinary Win32 path calls can still fail over 260 characters; enable the policy for full support",
             ),
             None => push(
                 checks,

@@ -512,9 +512,16 @@ fn write_man_pages(dir: &std::path::Path) -> Result<(), Error> {
 
     std::fs::create_dir_all(dir).ctx(format!("creating man page directory {}", dir.display()))?;
 
-    let cmd = Cli::command().bin_name("qshelf");
+    // Build the root first, then clone its BUILT subcommands: clones of an
+    // unbuilt tree lose inherited globals (per-verb pages would omit
+    // `--no-color`), and stamping a version onto each clone would
+    // advertise a per-verb `--version` the parser does not provide. The
+    // manual's version metadata is set on the Man instead.
+    let mut cmd = Cli::command().bin_name("qshelf");
+    cmd.build();
     let version = env!("CARGO_PKG_VERSION");
-    let mut pages: Vec<(String, clap::Command)> = vec![("qshelf.1".to_string(), cmd.clone())];
+    let mut pages: Vec<(String, clap::Command, bool)> =
+        vec![("qshelf.1".to_string(), cmd.clone(), false)];
     for sub in cmd.get_subcommands() {
         if sub.get_name() == "help" {
             continue;
@@ -522,18 +529,33 @@ fn write_man_pages(dir: &std::path::Path) -> Result<(), Error> {
         let page = sub
             .clone()
             .bin_name(format!("qshelf {}", sub.get_name()))
-            .display_name(format!("qshelf-{}", sub.get_name()))
-            .version(version);
-        pages.push((format!("qshelf-{}.1", sub.get_name()), page));
+            .display_name(format!("qshelf-{}", sub.get_name()));
+        pages.push((format!("qshelf-{}.1", sub.get_name()), page, true));
     }
 
-    for (file, page_cmd) in &pages {
+    for (file, page_cmd, is_sub) in &pages {
+        let mut man = clap_mangen::Man::new(page_cmd.clone());
+        if *is_sub {
+            man = man.source(format!("qshelf {version}"));
+        }
         let mut buf: Vec<u8> = Vec::new();
-        clap_mangen::Man::new(page_cmd.clone())
-            .render(&mut buf)
+        man.render(&mut buf)
             .ctx(format!("rendering man page {file}"))?;
         let path = dir.join(file);
-        std::fs::write(&path, &buf).ctx(format!("writing {}", path.display()))?;
+        // create_new: a man page we did not make is never truncated, and
+        // a symlink at the destination is never followed — the second
+        // `qshelf man` into the same directory refuses, naming the file.
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .ctx(format!(
+                "writing {} (refusing to overwrite)",
+                path.display()
+            ))?;
+        use std::io::Write as _;
+        out.write_all(&buf)
+            .ctx(format!("writing {}", path.display()))?;
         println!("wrote {}", path.display());
     }
     println!("{} man page(s) in {}", pages.len(), dir.display());

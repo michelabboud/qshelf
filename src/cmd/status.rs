@@ -111,15 +111,18 @@ pub fn run(ctx: &Ctx, json: bool, disk: bool) -> Result<()> {
         .filter(|(_, path)| path.exists())
         .map(|(name, _)| name.clone())
         .collect();
-    let index_md_drift = ledger_rows != disk_manifest_names.len()
-        || index::row_item_names(&index_rows) != disk_manifest_names;
+    let expected_index_names = index::expected_index_names(&ctx.vault, &disk_manifest_names);
+    let index_md_drift = index::drifts(&index_rows, &expected_index_names);
 
     let db_path = ctx.vault.root().join(crate::ledger::FILE_NAME);
     let index_state = if db_path.exists() {
         match crate::ledger::Ledger::open(ctx.vault.root()) {
-            Ok(ledger) => match ledger.count() {
-                Ok(indexed) if indexed as usize == total_items => IndexState::InStep(indexed),
-                Ok(indexed) => {
+            Ok(ledger) => match ledger.matches_disk(&ctx.vault) {
+                // Names + states + fingerprints, not just the count: a
+                // crashed lane can leave counts equal and rows stale.
+                Ok(true) => IndexState::InStep(ledger.count().unwrap_or(0)),
+                Ok(false) => {
+                    let indexed = ledger.count().unwrap_or(0);
                     // Which items are missing, and why: only manifests that
                     // fail to parse explain a gap reindex cannot close.
                     let indexed_names: std::collections::HashSet<String> = ledger
@@ -235,8 +238,8 @@ pub fn run(ctx: &Ctx, json: bool, disk: bool) -> Result<()> {
             "  {} {}",
             style.dim("index.md:"),
             style.yellow(&format!(
-                "{ledger_rows} rows for {} manifest-bearing items on disk — DRIFT from the manifests (INDEX.md is a secondary record; the manifests are the truth)",
-                disk_manifest_names.len()
+                "{ledger_rows} rows for {} indexed things on disk (manifests + db backups) — DRIFT from the manifests (INDEX.md is a secondary record; the manifests are the truth)",
+                expected_index_names.len()
             ))
         );
     }

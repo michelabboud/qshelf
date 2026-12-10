@@ -32,8 +32,13 @@ class Qshelf < Formula
   end
 
   on_linux do
-    url "https://github.com/michelabboud/qshelf/releases/download/v#{version}/qshelf-#{version}-x86_64-linux.tar.gz"
-    sha256 "0000000000000000000000000000000000000000000000000000000000000000" # PLACEHOLDER
+    # Intel only: releases ship no Linux ARM asset yet. On ARM Linux
+    # this formula must fail rather than select the x86_64 binary and
+    # then fail executing it (which happens when generating man pages).
+    on_intel do
+      url "https://github.com/michelabboud/qshelf/releases/download/v#{version}/qshelf-#{version}-x86_64-linux.tar.gz"
+      sha256 "0000000000000000000000000000000000000000000000000000000000000000" # PLACEHOLDER
+    end
   end
 
   def install

@@ -609,7 +609,24 @@ pub fn home_dir() -> Option<std::path::PathBuf> {
 
 /// Roots that count as "the temp dir" for the not-in-tmp law.
 pub fn temp_roots() -> Vec<std::path::PathBuf> {
-    vec![std::path::PathBuf::from("/tmp")]
+    // `/tmp` by name, plus the OS temp directory canonicalised — on
+    // macOS `$TMPDIR` is `/var/folders/.../T` (canonical
+    // `/private/var/folders/...`), which is every bit as
+    // cleanup-subject as `/tmp` and must fall under the temp law too.
+    let mut roots = vec![std::path::PathBuf::from("/tmp")];
+    let temp = std::env::temp_dir();
+    let canonical = std::fs::canonicalize(&temp).unwrap_or(temp);
+    if !roots.contains(&canonical) {
+        roots.push(canonical);
+    }
+    roots
+}
+
+/// Number of hard links to the file at `path` (0 when it cannot be
+/// stated). The deletion test hook consults this so its corruption
+/// simulation can never rewrite a shared inode outside the vault.
+pub fn link_count(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.nlink()).unwrap_or(0)
 }
 
 /// The separator `QSHELF_DENY_PREFIXES` splits on.
@@ -640,10 +657,14 @@ pub fn filesystem_name(path: &Path) -> Option<String> {
     {
         filesystem_name_linux(path)
     }
+    #[cfg(target_os = "netbsd")]
+    {
+        // NetBSD has no statfs in libc; its statvfs carries the name.
+        filesystem_name_statvfs(path)
+    }
     #[cfg(any(
         target_os = "macos",
         target_os = "freebsd",
-        target_os = "netbsd",
         target_os = "openbsd",
         target_os = "dragonfly"
     ))]
@@ -666,7 +687,10 @@ pub fn filesystem_name(path: &Path) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn filesystem_name_linux(path: &Path) -> Option<String> {
-    let mounts = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    // Lossy on purpose: one unrelated non-UTF-8 mount name must not
+    // disable detection for the whole machine.
+    let bytes = std::fs::read("/proc/self/mountinfo").ok()?;
+    let mounts = String::from_utf8_lossy(&bytes);
     fstype_for_mountinfo(&mounts, &path.to_string_lossy())
 }
 
@@ -716,6 +740,10 @@ fn fstype_for_mountinfo(mounts: &str, target: &str) -> Option<String> {
     best.map(|(_, fstype)| fstype)
 }
 
+/// The deepest existing ancestor of `path` (itself when it exists).
+/// statfs-family calls fail on a not-yet-created vault leaf; asking
+/// about the ancestor that exists names the volume the leaf would be
+/// created on — which is the question the vault law actually asks.
 #[cfg(any(
     target_os = "macos",
     target_os = "freebsd",
@@ -723,10 +751,45 @@ fn fstype_for_mountinfo(mounts: &str, target: &str) -> Option<String> {
     target_os = "openbsd",
     target_os = "dragonfly"
 ))]
+fn deepest_existing<'a>(path: &'a Path) -> &'a Path {
+    let mut current = path;
+    loop {
+        if std::fs::symlink_metadata(current).is_ok() {
+            return current;
+        }
+        match current.parent() {
+            Some(parent) => current = parent,
+            None => return current,
+        }
+    }
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
 fn filesystem_name_statfs(path: &Path) -> Option<String> {
-    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let existing = deepest_existing(path);
+    let c_path = CString::new(existing.as_os_str().as_bytes()).ok()?;
     let mut stf: libc::statfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statfs(c_path.as_ptr(), &mut stf) } != 0 {
+        return None;
+    }
+    let raw = stf.f_fstypename;
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let bytes: Vec<u8> = raw[..end].iter().map(|&b| b as u8).collect();
+    let name = String::from_utf8_lossy(&bytes).into_owned();
+    if name.is_empty() { None } else { Some(name) }
+}
+
+#[cfg(target_os = "netbsd")]
+fn filesystem_name_statvfs(path: &Path) -> Option<String> {
+    let existing = deepest_existing(path);
+    let c_path = CString::new(existing.as_os_str().as_bytes()).ok()?;
+    let mut stf: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stf) } != 0 {
         return None;
     }
     let raw = stf.f_fstypename;

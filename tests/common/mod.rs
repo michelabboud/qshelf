@@ -301,40 +301,20 @@ impl Out {
 }
 
 fn ram_base() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        // %TEMP% is forbidden vault territory by the temp law, and target/
-        // inside the checkout is the repo. A sibling of the checkout is
-        // neither, and is writable in a checkout-shaped CI workspace.
-        if let Some(parent) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent() {
-            return Some(parent.join(".qshelf-it-bases"));
-        }
-    }
     let shm = Path::new("/dev/shm");
     if shm.is_dir() {
         return Some(shm.to_path_buf());
     }
-    // No /dev/shm (macOS). The old fallback was `target/` inside the checkout,
-    // which puts the vault inside a repository — and `vault-root-in-repo`
-    // then correctly refuses every integration test there. That is report
-    // 0006's macOS concurrency failure: both lanes in the CI log refused with
-    // that law, naming the harness path under target/it. Lead 1, confirmed.
-    //
-    // The OS temp directory is the honest fallback where it escapes both
-    // laws: macOS `$TMPDIR` is `/var/folders/.../T`, neither `/tmp` nor
-    // inside the repo. Linux temp is `/tmp` itself, so it is rejected here
-    // and the caller keeps the old last-resort behaviour.
-    let temp = std::env::temp_dir();
-    let canonical = std::fs::canonicalize(&temp).unwrap_or(temp.clone());
-    let tmp = std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
-    if canonical.starts_with(&tmp) || canonical.starts_with("/tmp") {
-        return None;
-    }
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if canonical.starts_with(&manifest) {
-        return None;
-    }
-    Some(temp)
+    // No /dev/shm (macOS, Windows). The old fallbacks were both wrong:
+    // `target/` inside the checkout is refused by vault-root-in-repo
+    // (report 0006's macOS concurrency failure), and the OS temp
+    // directory is refused by the temp law — which since 0.5.0 names
+    // the canonical system temp dir on every OS, macOS `$TMPDIR`
+    // included. A sibling of the checkout is neither repo nor temp,
+    // and is writable in a checkout-shaped CI workspace.
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(|parent| parent.join(".qshelf-it-bases"))
 }
 
 fn repo_target() -> PathBuf {

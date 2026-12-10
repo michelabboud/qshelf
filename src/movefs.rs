@@ -577,19 +577,31 @@ pub fn delete_payload(auth: crate::validate::DeletionAuthorization) -> Result<()
     ///
     /// Deliberately not `#[cfg(debug_assertions)]`: the integration tests spawn
     /// the built binary, so `cargo test --release` would silently lose the R7
-    /// proof. A bounded hook that can only ever dirty a payload already
-    /// scheduled for destruction is the smaller cost.
+    /// proof. The hook therefore has to be safe to leave compiled in, which
+    /// is why it additionally refuses to touch anything that is not a
+    /// plain single-link regular file inside the payload: a symlink there
+    /// could point outside the vault, and a hard link with another name
+    /// outside would share the inode its truncating write would corrupt
+    /// (found in review: the corruption landed before the integrity
+    /// refusal that was supposed to make the hook harmless).
     const SWAP_HOOK: &str = "QSHELF_TEST_SWAP_BEFORE_DELETE";
     if let Some(raw) = std::env::var_os(SWAP_HOOK) {
         let name = std::path::PathBuf::from(raw);
         // BOUNDED: a single file-name component, resolved against the payload
         // directory that is about to be destroyed. Anything else — an absolute
-        // path, a `..`, a nested path — is ignored.
-        if name.file_name() == Some(name.as_os_str())
-            && let Err(e) = fs::write(
-                payload.join(&name),
-                b"swapped between authorization and deletion",
-            )
+        // path, a `..`, a nested path — is ignored. The target must also be
+        // a plain regular file with exactly one hard link: following a
+        // symlink or truncating a shared inode would dirty bytes OUTSIDE
+        // the payload, which is the one thing this hook must never do.
+        let target = payload.join(&name);
+        let hookable = name.file_name() == Some(name.as_os_str())
+            && fs::symlink_metadata(&target).is_ok_and(|meta| {
+                meta.is_file()
+                    && !meta.file_type().is_symlink()
+                    && crate::platform::link_count(&target) <= 1
+            });
+        if hookable
+            && let Err(e) = fs::write(&target, b"swapped between authorization and deletion")
         {
             return Err(Error::io(
                 format!("the test hook could not rewrite {}", name.display()),

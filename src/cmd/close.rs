@@ -11,7 +11,6 @@
 
 use crate::cmd::{Ctx, detail};
 use crate::error::{Error, Result};
-use crate::index;
 use crate::laws;
 use crate::ledger;
 use crate::manifest::{self, Manifest};
@@ -38,7 +37,7 @@ pub fn hold(ctx: &Ctx, item_name: &str) -> Result<()> {
     Manifest::set_outcome(&item.manifest_path(), &outcome, None)
         .map_err(|e| ctx.vault.explain_if_vanished(&item, State::Held, e))?;
     let held = ctx.vault.move_to(&item, State::Held)?;
-    let indexed = index::set_status(&ctx.vault, &item.name, "held")?;
+    let indexed = crate::cmd::index_status_or_warn(&ctx.vault, &item.name, "held");
 
     println!(
         "{}",
@@ -212,7 +211,7 @@ pub fn close(ctx: &Ctx, args: CloseArgs) -> Result<()> {
         .vault
         .move_to(&item, State::Closed)
         .map_err(deleted_notice)?;
-    let indexed = index::set_status(&ctx.vault, &item.name, "deleted").map_err(deleted_notice)?;
+    let indexed = crate::cmd::index_status_or_warn(&ctx.vault, &item.name, "deleted");
 
     println!("{}", style.bold("deleted"));
     detail(style, "payload", "removed");
@@ -289,7 +288,7 @@ fn close_restored(ctx: &Ctx, item: &crate::vault::Item) -> Result<()> {
     Manifest::set_outcome(&item.manifest_path(), &outcome, None)
         .map_err(|e| ctx.vault.explain_if_vanished(item, State::Closed, e))?;
     let closed = ctx.vault.move_to(item, State::Closed)?;
-    let indexed = index::set_status(
+    let indexed = crate::cmd::index_status_or_warn(
         &ctx.vault,
         &item.name,
         if was_approved_for_deletion {
@@ -297,7 +296,7 @@ fn close_restored(ctx: &Ctx, item: &crate::vault::Item) -> Result<()> {
         } else {
             "restored"
         },
-    )?;
+    );
     ledger::record(
         &ctx.vault,
         &closed.name,

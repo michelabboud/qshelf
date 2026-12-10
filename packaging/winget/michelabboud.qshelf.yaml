@@ -1,4 +1,4 @@
-# winget manifest for qshelf — TEMPLATE (single-file manifest).
+# winget manifest for qshelf — TEMPLATE (singleton manifest).
 #
 # Publication needs a PR to microsoft/winget-pkgs by the package owner;
 # this file is kept in-repo so a release only has to fill the three
@@ -7,15 +7,17 @@
 #   1. `PackageVersion` — the release version, without the `v`.
 #   2. `InstallerUrl` — follows PackageVersion; keep them in step.
 #   3. `InstallerSha256` — the qshelf-<version>-x86_64-windows.zip line
-#      of that release's SHA256SUMS. The all-zero digest fails closed:
-#      winget refuses the download until a real value replaces it.
+#      of that release's SHA256SUMS, quoted. The all-zero digest fails
+#      closed: winget refuses the download until a real value replaces it.
 #
-# The release zip nests qshelf.exe plus README/LICENSE/CHANGELOG under
-# a qshelf-<version>-x86_64-windows/ folder, exactly as the tarballs
-# nest theirs; `portable` installs the exe onto the PATH without an
-# admin prompt. If winget-pkgs now requires multi-file manifests
+# The release zip nests its payload under a
+# `qshelf-<version>-x86_64-windows\` folder (exactly like the tarballs
+# nest theirs), so the installer is declared as a zip with a NESTED
+# portable installer naming that exact exe path — submitting the zip
+# itself as the portable executable installs nothing runnable.
+# If winget-pkgs now requires the multi-file split
 # (version/installer/locale) rather than this singleton, split these
-# keys accordingly at submission time — the placeholders stay the same.
+# keys accordingly at submission time; the placeholders stay the same.
 # Vaults Windows-side belong on NTFS (or ReFS) — see README.
 PackageIdentifier: michelabboud.qshelf
 PackageVersion: 0.5.0 # PLACEHOLDER — bump with each release
@@ -36,12 +38,16 @@ Tags:
   - quarantine
   - safety
   - cli
-InstallerType: portable
-Architecture: x64
-Scope: user
-InstallerUrl: https://github.com/michelabboud/qshelf/releases/download/v0.5.0/qshelf-0.5.0-x86_64-windows.zip # PLACEHOLDER — keep the version in step with PackageVersion
-InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000 # PLACEHOLDER
-Commands:
-  - qshelf.exe
+DefaultLocale: en-US
 ManifestType: singleton
 ManifestVersion: 1.9.0
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    Scope: user
+    InstallerUrl: https://github.com/michelabboud/qshelf/releases/download/v0.5.0/qshelf-0.5.0-x86_64-windows.zip # PLACEHOLDER — keep the version in step with PackageVersion
+    InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000" # PLACEHOLDER
+    NestedInstallerFiles:
+      - RelativeFilePath: qshelf-0.5.0-x86_64-windows\qshelf.exe # PLACEHOLDER — keep the version in step
+        PortableCommandAlias: qshelf.exe

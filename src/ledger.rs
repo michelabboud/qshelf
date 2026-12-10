@@ -168,6 +168,30 @@ impl Row {
     }
 }
 
+/// What [`Ledger::schema_state`] found at a ledger path.
+pub enum SchemaState {
+    /// No file there.
+    Missing,
+    /// A readable ledger at this schema version.
+    Version(i64),
+    /// Present but not readable as SQLite (corrupt/truncated): the one
+    /// case where replacing the derived file is the repair.
+    Damaged(String),
+    /// Another process holds the database: replacing it would unlink a
+    /// live ledger under its writer. Report and retry, never replace.
+    Busy(String),
+}
+
+fn classify_schema_error(e: rusqlite::Error) -> SchemaState {
+    use rusqlite::ffi::ErrorCode;
+    match e.sqlite_error_code() {
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
+            SchemaState::Busy(e.to_string())
+        }
+        _ => SchemaState::Damaged(e.to_string()),
+    }
+}
+
 /// Filters for [`Ledger::search`]. Every field optional; set fields AND
 /// together. Dates are `YYYY-MM-DD` bounds on `quarantined_at`.
 #[derive(Debug, Clone, Default)]
@@ -233,11 +257,70 @@ impl Ledger {
     /// The `user_version` stored in a ledger file, read without opening it
     /// for mutation. `None` when the file is absent or unreadable as SQLite.
     pub fn schema_version_of(path: &Path) -> Option<i64> {
+        match Ledger::schema_state(path) {
+            SchemaState::Version(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// What a ledger file at `path` actually is, distinguishing the two
+    /// failures `schema_version_of` used to collapse into one `None`:
+    /// a BUSY database (another process holds it — replacing it would
+    /// unlink a live database out from under a writer) versus a DAMAGED
+    /// one (not SQLite, truncated — safe to replace). Repair paths must
+    /// never treat the first as the second.
+    pub fn schema_state(path: &Path) -> SchemaState {
+        if !path.exists() {
+            return SchemaState::Missing;
+        }
         let connection =
-            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-        connection
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .ok()
+            match Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) {
+                Ok(c) => c,
+                Err(e) => return classify_schema_error(e),
+            };
+        match connection.query_row("PRAGMA user_version", [], |row| row.get(0)) {
+            Ok(v) => SchemaState::Version(v),
+            Err(e) => classify_schema_error(e),
+        }
+    }
+
+    /// Whether every row agrees with the manifest on disk: same item
+    /// names, same states, same manifest paths, same stat fingerprints.
+    /// This is the honest "in step" test — a count match alone certifies
+    /// stale rows whenever an item changed state (or a vault was
+    /// renamed) without its row following.
+    pub fn matches_disk(&self, vault: &Vault) -> Result<bool> {
+        let rows = self.all()?;
+        let mut disk: std::collections::HashMap<String, (String, ManifestStat, String)> =
+            std::collections::HashMap::new();
+        for state in crate::vault::State::ALL {
+            for item in vault.items_in(state)? {
+                let manifest_path = item.manifest_path();
+                if manifest_path.exists() {
+                    disk.insert(
+                        item.name.clone(),
+                        (
+                            state.dir_name().to_string(),
+                            manifest_stat(&manifest_path),
+                            manifest_path.display().to_string(),
+                        ),
+                    );
+                }
+            }
+        }
+        if rows.len() != disk.len() {
+            return Ok(false);
+        }
+        Ok(rows.iter().all(|row| {
+            disk.get(&row.item).is_some_and(|(state, stat, path)| {
+                row.state == *state
+                    && row.manifest_path == *path
+                    && row.manifest_mtime_ns == stat.mtime_ns
+                    && row.manifest_size == stat.size
+                    && row.manifest_ino == stat.ino
+                    && row.manifest_ctime_ns == stat.ctime_ns
+            })
+        }))
     }
 
     /// In-memory, for tests and for a dry query.
@@ -549,6 +632,10 @@ pub fn rebuild(vault: &Vault, ledger: &Ledger) -> Result<RebuildStats> {
                     && row.manifest_ino == stat.ino
                     && row.manifest_ctime_ns == stat.ctime_ns
                     && row.state == state.dir_name()
+                    // A renamed vault keeps every fingerprint but moves
+                    // every absolute path; a kept row would keep naming
+                    // the old location forever.
+                    && row.manifest_path == manifest_path.display().to_string()
             });
             if unchanged {
                 stats.kept += 1;

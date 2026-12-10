@@ -102,19 +102,41 @@ impl Manifest {
         }
 
         out.push_str("\n## Payload manifest\n\n");
-        out.push_str("| rel | kind | size | sha256 | mode |\n|---|---|---|---|---|\n");
+        // The header follows the entries: a mode column is written only
+        // when every entry carries a recorded mode. (Production entries
+        // always do — `describe` records one per kind — but a manifest
+        // assembled from a legacy load must re-render in the legacy
+        // four-column shape rather than emitting five-column rows a
+        // header-aware reader would void. render→load must round-trip
+        // for every value, not just the ones put() builds.)
+        let with_mode = !self.entries.is_empty() && self.entries.iter().all(|e| e.mode.is_some());
+        if with_mode {
+            out.push_str("| rel | kind | size | sha256 | mode |\n|---|---|---|---|---|\n");
+        } else {
+            out.push_str("| rel | kind | size | sha256 |\n|---|---|---|---|\n");
+        }
         for entry in &self.entries {
-            out.push_str(&format!(
-                "| {} | {} | {} | {} | {} |\n",
-                encode_field(&entry.rel),
-                entry.kind.as_str(),
-                entry.size,
-                entry.sha256.as_deref().unwrap_or("—"),
-                entry
-                    .mode
-                    .map(|bits| format!("{bits:04o}"))
-                    .unwrap_or_else(|| "—".to_string())
-            ));
+            if with_mode {
+                out.push_str(&format!(
+                    "| {} | {} | {} | {} | {} |\n",
+                    encode_field(&entry.rel),
+                    entry.kind.as_str(),
+                    entry.size,
+                    entry.sha256.as_deref().unwrap_or("—"),
+                    entry
+                        .mode
+                        .map(|bits| format!("{bits:04o}"))
+                        .unwrap_or_else(|| "—".to_string())
+                ));
+            } else {
+                out.push_str(&format!(
+                    "| {} | {} | {} | {} |\n",
+                    encode_field(&entry.rel),
+                    entry.kind.as_str(),
+                    entry.size,
+                    entry.sha256.as_deref().unwrap_or("—")
+                ));
+            }
         }
         out
     }
@@ -163,6 +185,13 @@ impl Manifest {
             }
         };
         let mut in_approval_block = false;
+        // The payload-table header decides the row format: a header
+        // naming a `mode` column makes a valid octal mode mandatory on
+        // every row (a blank/dash cell then voids the row, and the
+        // entry-count check refuses — a damaged current manifest must
+        // not silently lose mode verification). A legacy four-column
+        // header keeps the old skip-the-check behaviour.
+        let mut header_has_mode = false;
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with("## ") {
@@ -228,10 +257,12 @@ impl Manifest {
                 if in_approval_block {
                     manifest.approved = Some(decode_field(rest));
                 }
-            } else if line.starts_with('|')
-                && let Some(entry) = parse_entry_row(line)
-            {
-                manifest.entries.push(entry);
+            } else if line.starts_with('|') {
+                if let Some(has_mode) = table_header_mode(line) {
+                    header_has_mode = has_mode;
+                } else if let Some(entry) = parse_entry_row(line, header_has_mode) {
+                    manifest.entries.push(entry);
+                }
             }
         }
 
@@ -316,22 +347,62 @@ fn parse_hash_line(rest: &str, manifest: &mut Manifest) {
     }
 }
 
-fn parse_entry_row(line: &str) -> Option<PayloadEntry> {
-    let cells: Vec<&str> = line
-        .trim_matches('|')
+/// Split a table line into trimmed cells.
+fn table_cells(line: &str) -> Vec<&str> {
+    line.trim_matches('|')
         .split('|')
         .map(|c| c.trim())
-        .collect();
+        .collect()
+}
+
+/// Whether `line` is the payload-table header, and whether that header
+/// names a `mode` column. Exact cell match, never a prefix: a payload
+/// file literally named `rel` (or starting `--`) is data, not furniture.
+fn table_header_mode(line: &str) -> Option<bool> {
+    let cells = table_cells(line);
+    if cells == ["rel", "kind", "size", "sha256", "mode"] {
+        Some(true)
+    } else if cells == ["rel", "kind", "size", "sha256"] {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Whether every cell is a dash-rule (`---`, `:---`, `---:`), i.e. the
+/// markdown separator row under the header.
+fn is_separator_row(cells: &[&str]) -> bool {
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let body = c.strip_prefix(':').unwrap_or(c);
+            let body = body.strip_suffix(':').unwrap_or(body);
+            !body.is_empty() && body.bytes().all(|b| b == b'-')
+        })
+}
+
+fn parse_entry_row(line: &str, require_mode: bool) -> Option<PayloadEntry> {
+    let cells = table_cells(line);
     // Four columns in manifests written before modes were recorded, five
     // since. The mode column is LAST so a 0.5.0 reader copes with legacy
     // rows; note the asymmetry honestly — a pre-0.5 reader required
     // exactly four cells and drops five-column rows outright, so a
     // downgrade restore fails entry-count verification (fail-closed)
     // rather than silently accepting modes it cannot see.
-    if !(4..=5).contains(&cells.len()) || cells[0] == "rel" || cells[0].starts_with("---") {
+    if !(4..=5).contains(&cells.len()) || is_separator_row(&cells) {
         return None;
     }
     let kind = EntryKind::parse(cells[1])?;
+    // Mode cell: an octal value is required whenever the table header
+    // names the column (current manifests always write one). A dash,
+    // blank, missing or garbage cell then voids the whole row instead
+    // of silently disabling the mode check — the entry count
+    // mismatches on verify and the restore refuses. Under a legacy
+    // header a missing mode stays `None` and verification skips it.
+    let mode = match cells.get(4) {
+        Some(&octal) if !matches!(octal, "—" | "") => Some(u32::from_str_radix(octal, 8).ok()?),
+        _ if require_mode => return None,
+        _ => None,
+    };
     Some(PayloadEntry {
         rel: decode_field(cells[0]),
         kind,
@@ -340,15 +411,7 @@ fn parse_entry_row(line: &str) -> Option<PayloadEntry> {
             "—" | "" => None,
             hash => Some(hash.to_string()),
         },
-        // A dash means "no mode recorded" (legitimate). Anything else
-        // must parse as octal: a garbage cell voids the whole row
-        // instead of silently disabling the mode check — the entry
-        // count then mismatches on verify and the restore refuses.
-        mode: match cells.get(4) {
-            None => None,
-            Some(&"—") | Some(&"") => None,
-            Some(&octal) => Some(u32::from_str_radix(octal, 8).ok()?),
-        },
+        mode,
     })
 }
 
@@ -573,7 +636,7 @@ mod tests {
                 kind: EntryKind::File,
                 size: 956,
                 sha256: Some("a".repeat(64)),
-                mode: None,
+                mode: Some(0o600),
             }],
         }
     }
@@ -647,16 +710,41 @@ mod tests {
 
     #[test]
     fn entry_rows_parse_with_and_without_the_mode_column() {
-        // Manifests written before modes were recorded have four columns;
-        // both shapes must load, with `None` for the missing mode.
-        let legacy =
-            parse_entry_row("| .env | file | 956 | abc123 |").expect("four-column row parses");
+        // The header decides: legacy four-column tables load with no
+        // mode; current five-column tables REQUIRE a valid octal mode
+        // (dash/blank/garbage voids the row, so verification fail-closes
+        // on the entry count instead of silently skipping the check).
+        let legacy = parse_entry_row("| .env | file | 956 | abc123 |", false)
+            .expect("four-column row parses");
         assert_eq!(legacy.mode, None);
-        let current = parse_entry_row("| .env | file | 956 | abc123 | 0600 |")
+        let current = parse_entry_row("| .env | file | 956 | abc123 | 0600 |", true)
             .expect("five-column row parses");
         assert_eq!(current.mode, Some(0o600));
-        let dash = parse_entry_row("| .env | file | 956 | abc123 | — |").expect("dash mode parses");
-        assert_eq!(dash.mode, None);
+        assert_eq!(
+            parse_entry_row("| .env | file | 956 | abc123 | — |", true),
+            None
+        );
+        assert_eq!(
+            parse_entry_row("| .env | file | 956 | abc123 |  |", true),
+            None
+        );
+        assert_eq!(
+            parse_entry_row("| .env | file | 956 | abc123 |", true),
+            None
+        );
+        assert_eq!(
+            parse_entry_row("| .env | file | 956 | abc123 | — |", false).map(|e| e.mode),
+            Some(None)
+        );
+        // A payload literally named `rel` is data, not the header.
+        let rel = parse_entry_row("| rel | file | 3 | abc123 | 0644 |", true)
+            .expect("a file named rel is an entry");
+        assert_eq!(rel.rel, "rel");
+        assert_eq!(
+            table_header_mode("| rel | kind | size | sha256 | mode |"),
+            Some(true)
+        );
+        assert_eq!(table_header_mode("| rel | file | 3 | abc | 0644 |"), None);
     }
 
     #[test]
@@ -748,7 +836,7 @@ mod tests {
             kind: EntryKind::File,
             size: 3,
             sha256: Some("c".repeat(64)),
-            mode: None,
+            mode: Some(0o644),
         }];
         let path = dir.join("MANIFEST.md");
         manifest.write_to(&path).unwrap();

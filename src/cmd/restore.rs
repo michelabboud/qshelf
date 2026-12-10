@@ -12,7 +12,6 @@ use std::path::PathBuf;
 use crate::cmd::{Ctx, detail};
 use crate::error::{Error, Result};
 use crate::hash;
-use crate::index;
 use crate::laws;
 use crate::ledger;
 use crate::manifest::Manifest;
@@ -191,7 +190,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     } else {
         format!("restored to {}", crate::manifest::encode_field(&landed))
     };
-    let indexed = index::set_status(&ctx.vault, &item.name, &status_word).map_err(moved_notice)?;
+    let indexed = crate::cmd::index_status_or_warn(&ctx.vault, &item.name, &status_word);
 
     println!("{}", style.bold("restored"));
     detail(style, "move", move_kind.as_str());

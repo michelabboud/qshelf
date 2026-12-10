@@ -172,7 +172,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         .write_to(&item.manifest_path())
         .map_err(moved_notice)?;
 
-    index::append(
+    // The item is shelved and its manifest written; an INDEX failure
+    // from here must warn, not fail the quarantine that already happened.
+    if let Err(e) = index::append(
         &ctx.vault,
         &index::Entry {
             date,
@@ -186,8 +188,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             by: manifest::encode_field(&ctx.identity),
             status: State::Inbox.index_status().to_string(),
         },
-    )
-    .map_err(moved_notice)?;
+    ) {
+        eprintln!(
+            "warning: INDEX.md was not updated for {}: {e} — the item is quarantined and its manifest is written; INDEX.md is a secondary record and the manifests remain the truth",
+            item.name
+        );
+    }
 
     println!("{}", style.bold("record"));
     detail(

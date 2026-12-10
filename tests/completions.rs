@@ -82,6 +82,22 @@ fn man_writes_a_page_for_the_cli_and_every_verb() {
 }
 
 #[test]
+fn man_refuses_to_overwrite_an_existing_page() {
+    let vault = TestVault::new("man-overwrite");
+    let dir = vault.work.join("man1");
+    vault.run(["man", dir.to_str().unwrap()]).assert_ok();
+    let page = dir.join("qshelf.1");
+    // A second run into the same directory must refuse at the first
+    // colliding page and leave every existing page byte-identical —
+    // `man` never truncates files it did not just create.
+    let before = std::fs::read(&page).unwrap();
+    let out = vault.run(["man", dir.to_str().unwrap()]);
+    assert_eq!(out.code, 1, "stderr:\n{}", out.stderr);
+    assert!(out.stderr.contains("qshelf.1"), "{}", out.stderr);
+    assert_eq!(std::fs::read(&page).unwrap(), before);
+}
+
+#[test]
 fn man_refuses_a_file_as_the_target_directory() {
     let vault = TestVault::new("man-file");
     let file = vault.write("not-a-dir.txt", "x");
