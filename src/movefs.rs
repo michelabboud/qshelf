@@ -12,13 +12,14 @@
 //! failure mode of this tool must always be "nothing happened", never "half of
 //! it happened".
 
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, IoContext, Result};
 use crate::fsident::{self, FileIdentity, NoReplaceMethod, RenameOutcome};
 use crate::hash::{self, EntryKind, PayloadEntry};
 use crate::laws;
+use crate::platform::EntryStamp;
 
 /// Test/diagnostic hook: pretend every rename returns `EXDEV`, so the copy path
 /// can be exercised without a second filesystem. Documented in the README; it
@@ -31,12 +32,25 @@ pub const FORCE_EXDEV_ENV: &str = "QSHELF_FORCE_EXDEV";
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MoveOptions {
     pub force_exdev: bool,
+    /// The destination is inside the vault (`put`): every landed entry is
+    /// passed to [`crate::platform::secure_payload`] (hook 1) before the
+    /// move counts as done. `restore` leaves it false.
+    pub into_vault: bool,
 }
 
 impl MoveOptions {
     pub fn from_env() -> Self {
         MoveOptions {
             force_exdev: std::env::var_os(FORCE_EXDEV_ENV).is_some_and(|v| v == "1"),
+            into_vault: false,
+        }
+    }
+
+    /// [`MoveOptions::from_env`] for a move into the vault.
+    pub fn into_vault() -> Self {
+        MoveOptions {
+            into_vault: true,
+            ..MoveOptions::from_env()
         }
     }
 }
@@ -61,12 +75,26 @@ impl MoveKind {
             MoveKind::Rename(NoReplaceMethod::ClaimAndVerify) => {
                 "rename with a held-open claim (this filesystem lacks RENAME_NOREPLACE)"
             }
-            MoveKind::Rename(NoReplaceMethod::WindowsClaim) => {
-                "rename with a held CREATE_NEW claim moved into place (Windows has no atomic no-replace rename)"
+            MoveKind::Rename(NoReplaceMethod::FilesystemNoReplace) => {
+                "rename through an exclusively held handle without replace, atomic, same volume"
             }
-            MoveKind::CopyVerify => "copy + fsync + re-hash + verify + remove (EXDEV fallback)",
+            MoveKind::CopyVerify => {
+                "copy + fsync + re-hash + verify + bounded remove (EXDEV fallback)"
+            }
         }
     }
+}
+
+/// Points in the copy path where a test can act on the source, to prove
+/// that nothing written at that moment is lost. Production passes a no-op.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopyStage {
+    /// The source has been stamped and is about to be re-hashed.
+    BeforeRehash,
+    /// The re-hash matched; the closing stamp has not been taken.
+    AfterRehash,
+    /// The copy is published; the source has not been removed.
+    AfterPublish,
 }
 
 /// Move `src` to `dest` without ever replacing anything, and without ever
@@ -83,6 +111,11 @@ impl MoveKind {
 ///   handle held open since validation. Because the kernel cannot recycle an
 ///   inode a descriptor still holds, a source swapped between validation and
 ///   this moment necessarily has a different inode, and is refused.
+///
+/// U2: the source's parent is opened ONCE, here, and the identity check, the
+/// rename and (on the copy path) the removal all act through that one
+/// descriptor — v0.5.0 reopened the parent by path for each step while its
+/// comments said otherwise.
 pub fn move_path(
     auth: crate::validate::MoveAuthorization,
     dest: &Path,
@@ -91,12 +124,59 @@ pub fn move_path(
     let src = auth.source.as_path();
     let expected = auth.entries.as_slice();
     let pinned = auth.identity;
-    verify_source_identity(src, pinned)?;
+    let held = HeldSource::open(src)?;
+    held.verify(pinned)?;
 
     if !opts.force_exdev {
-        match fsident::rename_noreplace(src, dest) {
+        let (dst_parent, dst_name) = fsident::open_parent(dest)
+            .map_err(|e| Error::io(format!("opening the parent of {}", dest.display()), e))?;
+        let attempt =
+            || fsident::rename_noreplace_at(&held.parent, &held.name, &dst_parent, &dst_name);
+        let outcome = match attempt() {
+            // U12: renaming a directory to a new parent rewrites its `..`
+            // entry, which needs write permission on the directory itself;
+            // a read-only (0555) directory is given owner write for the
+            // rename and its recorded mode put back on the moved tree.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                match read_only_dir_mode(src) {
+                    Some(mode) => {
+                        let writable = crate::platform::PortableMode {
+                            bits: mode.bits | 0o200,
+                            readonly: false,
+                        };
+                        crate::platform::restore_mode_path(src, &writable).map_err(|_| {
+                            Error::io(format!("moving {} to {}", src.display(), dest.display()), e)
+                        })?;
+                        let retried = attempt();
+                        let landed = matches!(retried, Ok((RenameOutcome::Renamed, _)));
+                        let back = if landed { dest } else { src };
+                        if let Err(e) = crate::platform::restore_mode_path(back, &mode) {
+                            eprintln!(
+                                "warning: could not put the read-only mode {:04o} back on {}: {e}",
+                                mode.bits,
+                                back.display()
+                            );
+                        }
+                        retried
+                    }
+                    None => Err(e),
+                }
+            }
+            other => other,
+        };
+        match outcome {
             Ok((RenameOutcome::Renamed, method)) => {
                 sync_parent(dest);
+                if opts.into_vault {
+                    secure_tree(dest).map_err(|e| {
+                        Error::env(format!(
+                            "THE MOVE ALREADY HAPPENED — the payload is in the vault at {}, but \
+                             restricting access to it failed: {e}. Nothing is lost; check its \
+                             permissions before relying on it",
+                            dest.display()
+                        ))
+                    })?;
+                }
                 return Ok(MoveKind::Rename(method));
             }
             Ok((RenameOutcome::Occupied, _)) => {
@@ -115,54 +195,135 @@ pub fn move_path(
         }
     }
 
-    copy_verify_remove(src, dest, expected, pinned)?;
+    copy_verify_remove_held(&held, dest, expected, pinned, opts, &mut |_| {})?;
     Ok(MoveKind::CopyVerify)
 }
 
-/// Refuse if the name no longer names the inode validation pinned.
-///
-/// Q4: the check itself is fd-relative — the parent is held open and the
-/// identity read by `fstatat` inside it, so a swapped parent component
-/// cannot redirect the check. The act that follows uses the same held
-/// parent (`renameat`/`unlinkat` in `fsident`), leaving only the terminal
-/// name lookup inside a held directory: POSIX has no rename-by-inode, and a
-/// same-uid actor swapping the *name* in that microsecond window remains
-/// out of model (ARCHITECTURE, threat model, consequence 1). What the
-/// pinned handle still buys is detection: a recycled inode cannot hide,
-/// because the held descriptor keeps the original inode alive.
-fn verify_source_identity(src: &Path, pinned: FileIdentity) -> Result<()> {
-    let (parent, name) = fsident::open_parent(src)
-        .map_err(|e| Error::io(format!("re-checking the identity of {}", src.display()), e))?;
-    let now = fsident::identity_at(&parent, &name)
-        .map_err(|e| Error::io(format!("re-checking the identity of {}", src.display()), e))?;
-    if now == pinned {
-        return Ok(());
+/// The mode of `path` when it is a directory without owner write.
+fn read_only_dir_mode(path: &Path) -> Option<crate::platform::PortableMode> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let mode = crate::platform::portable_mode_of(&meta);
+    (meta.is_dir() && mode.bits & 0o200 == 0).then_some(mode)
+}
+
+/// The source of a move, its parent held open for the whole operation.
+struct HeldSource {
+    path: PathBuf,
+    parent: fsident::DirHandle,
+    name: std::ffi::OsString,
+}
+
+impl HeldSource {
+    fn open(src: &Path) -> Result<HeldSource> {
+        let (parent, name) = fsident::open_parent(src)
+            .map_err(|e| Error::io(format!("re-checking the identity of {}", src.display()), e))?;
+        Ok(HeldSource {
+            path: src.to_path_buf(),
+            parent,
+            name,
+        })
     }
-    Err(
-        Error::refused(laws::SOURCE_SWAPPED, src).with_detail(format!(
-            "validated {pinned}, found {now} — something replaced it after it was inspected, \
-             and nothing was moved or removed"
-        )),
-    )
+
+    /// Refuse if the name no longer names the inode validation pinned.
+    ///
+    /// Fd-relative: the identity is read by `fstatat` inside the held
+    /// parent, the same descriptor the act that follows uses. What remains
+    /// is the terminal name lookup inside that held directory: POSIX has no
+    /// rename-by-inode, and a same-uid actor swapping the *name* in that
+    /// microsecond window remains out of model (ARCHITECTURE, threat model,
+    /// consequence 1). The pinned handle still buys detection: a recycled
+    /// inode cannot hide, because the held descriptor keeps the original
+    /// inode alive.
+    fn verify(&self, pinned: FileIdentity) -> Result<()> {
+        let now = fsident::identity_at(&self.parent, &self.name).map_err(|e| {
+            Error::io(
+                format!("re-checking the identity of {}", self.path.display()),
+                e,
+            )
+        })?;
+        if now == pinned {
+            return Ok(());
+        }
+        Err(
+            Error::refused(laws::SOURCE_SWAPPED, &self.path).with_detail(format!(
+                "validated {pinned}, found {now} — something replaced it after it was inspected, \
+                 and nothing was moved or removed"
+            )),
+        )
+    }
+
+    fn stamps(&self) -> Result<Vec<EntryStamp>> {
+        crate::platform::stamp_tree_at(&self.parent, &self.name)
+            .map_err(|e| Error::io(format!("examining {}", self.path.display()), e))
+    }
 }
 
 /// The `EXDEV` fallback, in the only order that is safe.
 ///
-/// Stage → verify → re-verify the source → publish → remove the original.
+/// Stage → verify → stamp the source → re-hash it → stamp it again →
+/// publish → remove exactly the stamped entries.
 ///
 /// The staging step is what closes the hole the old code had: it released its
 /// claim on the destination and then rebuilt the destination in place with
 /// `fs::copy`, which *overwrites*. Now the copy is assembled under a temporary
 /// name **inside the destination's own directory** (so it is on the right
-/// filesystem) and moved into place with a no-replace rename. Between the
-/// decision and the publication there is nothing at the destination path for
-/// anyone to collide with.
+/// filesystem), in a wrapper directory only the owner can enter (U3), and
+/// moved into place with a no-replace rename.
+///
+/// F1: the removal is BOUNDED. v0.5.0 re-hashed the source and then removed
+/// whatever the tree held by then, so anything written or created after the
+/// re-hash looked at it was destroyed while the command exited 0. Now the
+/// source is stamped (identity, size, mtime, ctime per entry) before and
+/// after the re-hash — the two must agree — and only those stamped entries
+/// are removed, each re-stamped immediately before its unlink; a directory
+/// that gained an entry is refused by `rmdir`. A change at any point either
+/// refuses the move (nothing published) or ends as "copy published, source
+/// not removed" — never as silent loss.
 pub fn copy_verify_remove(
     src: &Path,
     dest: &Path,
     expected: &[PayloadEntry],
     pinned: FileIdentity,
 ) -> Result<()> {
+    let held = HeldSource::open(src)?;
+    copy_verify_remove_held(
+        &held,
+        dest,
+        expected,
+        pinned,
+        MoveOptions::default(),
+        &mut |_| {},
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn copy_verify_remove_observed(
+    src: &Path,
+    dest: &Path,
+    expected: &[PayloadEntry],
+    pinned: FileIdentity,
+    observe: &mut dyn FnMut(CopyStage),
+) -> Result<()> {
+    let held = HeldSource::open(src)?;
+    copy_verify_remove_held(
+        &held,
+        dest,
+        expected,
+        pinned,
+        MoveOptions::default(),
+        observe,
+    )
+}
+
+fn copy_verify_remove_held(
+    held: &HeldSource,
+    dest: &Path,
+    expected: &[PayloadEntry],
+    pinned: FileIdentity,
+    opts: MoveOptions,
+    observe: &mut dyn FnMut(CopyStage),
+) -> Result<()> {
+    let src = held.path.as_path();
     let parent = dest
         .parent()
         .ok_or_else(|| Error::env(format!("{} has no parent directory", dest.display())))?;
@@ -172,28 +333,30 @@ pub fn copy_verify_remove(
         .unwrap_or_else(|| "payload".to_string());
     // R4: the staging name carries a RANDOM component, and the directory is
     // created with `create_dir` (which fails if anything is there) rather than
-    // reused. v0.2.1 used a predictable `.qshelf-staging-{pid}-{name}` and
-    // deleted whatever sat there merely because it existed — so a directory
-    // another actor happened to leave at that name was recursively removed.
-    // Ownership is now established by CREATING the path, never assumed from
-    // its name.
-    let staging = parent.join(format!(
+    // reused. Ownership is established by CREATING the path, never assumed
+    // from its name. U3: owner-only from creation, so a restore's staging
+    // beside a user's destination never exposes a secret, not even while
+    // the copy runs or after a kill.
+    let wrapper = parent.join(format!(
         ".qshelf-staging-{}-{}-{name}",
         std::process::id(),
         staging_nonce()
     ));
-    fs::create_dir(&staging).ctx(format!(
+    crate::platform::create_dir_mode(&wrapper, STAGING_MODE, false).ctx(format!(
         "creating the staging directory {}",
-        staging.display()
+        wrapper.display()
     ))?;
-    // From here on `staging` is provably ours: we made it, at a name nobody
+    // From here on `wrapper` is provably ours: we made it, at a name nobody
     // could have predicted, and every cleanup below targets only it.
-    let staging = staging.join(&name);
+    let staging = wrapper.join(&name);
 
-    if let Err(e) = copy_tree(src, &staging) {
-        discard_staging(&staging);
-        return Err(e);
-    }
+    let top = match copy_tree(src, &staging) {
+        Ok(top) => top,
+        Err(e) => {
+            discard_staging(&staging);
+            return Err(e);
+        }
+    };
 
     let actual = match hash::describe(&staging) {
         Ok(entries) => entries,
@@ -209,19 +372,56 @@ pub fn copy_verify_remove(
         discard_staging(&staging);
         return Err(mismatch);
     }
+    if opts.into_vault
+        && let Err(e) = secure_tree(&staging)
+    {
+        discard_staging(&staging);
+        return Err(Error::io(
+            format!("restricting access to the copy at {}", staging.display()),
+            e,
+        ));
+    }
 
     // The copy matches what validation saw — but a copy takes time, and on a
     // large tree it takes minutes. Anything written into the SOURCE during
-    // those minutes exists in no copy, and removing the source now would
-    // destroy it silently. Both claims must hold: same bytes, and same file.
-    if let Err(changed) = source_unchanged(src, expected) {
-        discard_staging(&staging);
-        return Err(changed);
-    }
-    if let Err(swapped) = verify_source_identity(src, pinned) {
-        discard_staging(&staging);
-        return Err(swapped);
-    }
+    // those minutes exists in no copy. Stamp it, re-hash it, stamp it again:
+    // the re-hash proves the bytes, the matching stamps prove nothing moved
+    // while the re-hash was reading.
+    let checked = (|| {
+        let before = held.stamps()?;
+        observe(CopyStage::BeforeRehash);
+        source_unchanged(src, expected)?;
+        observe(CopyStage::AfterRehash);
+        let after = held.stamps()?;
+        if before.len() != after.len()
+            || before
+                .iter()
+                .zip(after.iter())
+                .any(|(b, a)| b.rel != a.rel || !b.still_matches(a))
+        {
+            let changed = before
+                .iter()
+                .zip(after.iter())
+                .find(|(b, a)| b.rel != a.rel || !b.still_matches(a))
+                .map(|(b, _)| b.display_rel())
+                .unwrap_or_else(|| "an entry was added or removed".to_string());
+            return Err(Error::Integrity {
+                law: laws::SOURCE_CHANGED,
+                subject: src.display().to_string(),
+                expected: "the source as re-hashed".to_string(),
+                actual: format!("{changed} changed while it was being re-hashed"),
+            });
+        }
+        held.verify(pinned)?;
+        Ok(after)
+    })();
+    let stamps = match checked {
+        Ok(stamps) => stamps,
+        Err(e) => {
+            discard_staging(&staging);
+            return Err(e);
+        }
+    };
 
     // Publish. No-replace, so a destination that appeared during the copy is
     // refused rather than destroyed.
@@ -253,42 +453,74 @@ pub fn copy_verify_remove(
             ));
         }
     }
-    sync_parent(dest);
-    if let Some(wrapper) = staging.parent() {
-        let _ = remove_path_fd(wrapper);
-    }
-
-    // Only now, and alone: the original. Identity is checked one last time, as
-    // close to the removal as it can be placed.
-    //
+    let _ = remove_path_fd(&wrapper);
     // H5: from HERE the copy is PUBLISHED, so a failure must not read as
-    // "nothing happened". v0.2.1 let this one escape as an ordinary
-    // `source-swapped` refusal saying "nothing was moved or removed", which
-    // was false — the copy was already in the vault.
-    verify_source_identity(src, pinned).map_err(|e| Error::Published {
+    // "nothing happened" — and must not remove the source either.
+    let published = |detail: String| Error::Published {
         dest: dest.display().to_string(),
         source: src.display().to_string(),
-        detail: format!(
-            "the source changed identity after publication, so it was NOT removed: {e}"
-        ),
-    })?;
-    // Q4: the removal is fd-relative to the held parent — file, symlink, or
-    // tree alike (remove_at never follows a symlink out of the tree).
-    let removal = remove_path_fd(src);
-    if let Err(e) = removal {
-        // The verified copy is PUBLISHED and the original is in an unknown
-        // state. A bare I/O error reads as "nothing happened", which here
-        // would be the wrong thing to believe — and the caller's cleanup must
-        // know not to treat this as "nothing moved" either, which is exactly
-        // what deleted the manifest of a surviving payload in v0.2.1.
-        return Err(Error::Published {
-            dest: dest.display().to_string(),
-            source: src.display().to_string(),
-            detail: e.to_string(),
-        });
+        detail,
+    };
+    // U12: the top directory's recorded mode goes on only now — a
+    // read-only directory could not have been renamed into place.
+    if let Some((mode, meta)) = &top {
+        if let Err(e) = crate::platform::restore_mode_path(dest, mode) {
+            eprintln!(
+                "warning: the copy at {} kept owner-writable mode; restoring {:04o} failed: {e}",
+                dest.display(),
+                mode.bits
+            );
+        }
+        crate::platform::set_times(dest, meta);
     }
-    sync_parent(src);
-    sync_parent(dest);
+    // U4: the source goes only once the copy's directory entry is on
+    // stable storage. A failed flush keeps both.
+    crate::platform::sync_dir_required(parent).map_err(|e| {
+        published(format!(
+            "the copy's directory entry could not be flushed to disk ({e}), so the source was NOT removed"
+        ))
+    })?;
+
+    observe(CopyStage::AfterPublish);
+
+    // Only now, and alone: the original. Identity is checked one last time
+    // through the held parent, then exactly the stamped entries are removed.
+    held.verify(pinned).map_err(|e| {
+        published(format!(
+            "the source changed identity after publication, so it was NOT removed: {e}"
+        ))
+    })?;
+    crate::platform::remove_verified_at(&held.parent, &held.name, &stamps).map_err(|e| {
+        published(format!(
+            "{e}. Every entry still at the source is newer than the copy or was not removed; \
+             nothing that was not copied was deleted"
+        ))
+    })?;
+    if let Err(e) = crate::platform::sync_dir_required(src.parent().unwrap_or(Path::new("."))) {
+        eprintln!(
+            "warning: the removal of {} may not survive a power loss: flushing its directory failed: {e}",
+            src.display()
+        );
+    }
+    Ok(())
+}
+
+/// Mode of the wrapper directory a copy is staged in: owner-only (U3).
+const STAGING_MODE: u32 = 0o700;
+
+/// Pass every entry under `root` (not following symlinks) to
+/// [`crate::platform::secure_payload`] (hook 1).
+fn secure_tree(root: &Path) -> std::io::Result<()> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        crate::platform::secure_payload(&path)?;
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            for entry in fs::read_dir(&path)? {
+                stack.push(entry?.path());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -309,6 +541,11 @@ pub fn source_unchanged(src: &Path, expected: &[PayloadEntry]) -> Result<()> {
 /// `law` is supplied by the caller because the same comparison enforces two
 /// different rules: a failed cross-filesystem copy, and a payload that no
 /// longer matches the manifest it was stored with.
+///
+/// F3: the gate is content, kind and size. A file's MODE is not part of it:
+/// `chmod -R go-rwx` on the vault is housekeeping, not corruption, and v0.5.0
+/// refused every restore after one. The recorded mode is metadata to put
+/// back — see [`mode_drift`] and [`apply_recorded_modes`].
 pub fn verify_entries(
     expected: &[PayloadEntry],
     actual: &[PayloadEntry],
@@ -348,25 +585,73 @@ pub fn verify_entries(
                 actual: got.sha256.clone().unwrap_or_else(|| "(none)".into()),
             });
         }
-        // Mode recorded at quarantine time, when the manifest carries one.
-        // `got.mode` is portable bits from a fresh describe: exact on
-        // Unix, the readonly fabrication on Windows (see PortableMode).
-        if let (Some(recorded), Some(current)) = (want.mode, got.mode) {
+    }
+    Ok(())
+}
+
+/// Entries whose current mode differs from the one recorded at quarantine
+/// time, as `rel: recorded → current` lines for a warning. Same comparison
+/// rule as before F3 (`PortableMode::matches_recorded`): exact bits on
+/// Unix, the readonly bit on Windows. Symlinks are skipped — their mode is
+/// not theirs to keep.
+pub fn mode_drift(expected: &[PayloadEntry], actual: &[PayloadEntry]) -> Vec<String> {
+    expected
+        .iter()
+        .zip(actual.iter())
+        .filter(|(want, _)| want.kind != EntryKind::Symlink)
+        .filter_map(|(want, got)| {
+            let (recorded, current) = (want.mode?, got.mode?);
             let mode = crate::platform::PortableMode {
                 bits: current,
                 readonly: current & 0o222 == 0,
             };
-            if !mode.matches_recorded(recorded) {
-                return Err(Error::Integrity {
-                    law,
-                    subject: want.rel.clone(),
-                    expected: format!("{:04o}", recorded),
-                    actual: format!("{:04o}", current),
-                });
+            (!mode.matches_recorded(recorded))
+                .then(|| format!("{}: recorded {recorded:04o}, now {current:04o}", want.rel))
+        })
+        .collect()
+}
+
+/// Put the recorded mode back on every landed entry under `root` (the path
+/// the manifest's first entry now lives at). Files first, then directories
+/// deepest first, so a directory made read-only does not block its
+/// children. Returns one line per entry that could not be restored.
+pub fn apply_recorded_modes(root: &Path, entries: &[PayloadEntry]) -> Vec<String> {
+    let mut failures = Vec::new();
+    let mut dirs: Vec<(&PayloadEntry, PathBuf)> = Vec::new();
+    for entry in entries {
+        let Some(bits) = entry.mode else { continue };
+        let rel = strip_root(&entry.rel);
+        let path = if rel.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(rel)
+        };
+        match entry.kind {
+            EntryKind::Symlink => continue,
+            EntryKind::Dir => dirs.push((entry, path)),
+            _ => {
+                let mode = crate::platform::PortableMode {
+                    bits,
+                    readonly: bits & 0o222 == 0,
+                };
+                if let Err(e) = crate::platform::restore_mode_path(&path, &mode) {
+                    failures.push(format!("{}: {e}", path.display()));
+                }
             }
         }
     }
-    Ok(())
+    dirs.sort_by_key(|(_, p)| std::cmp::Reverse(p.components().count()));
+    for (entry, path) in dirs {
+        let bits = entry.mode.unwrap_or(0o700);
+        let mode = crate::platform::PortableMode {
+            bits,
+            readonly: bits & 0o222 == 0,
+        };
+        if let Err(e) = crate::platform::restore_mode_path(&path, &mode) {
+            failures.push(format!("{}: {e}", path.display()));
+        }
+    }
+    failures
 }
 
 /// Drop the first `/`-separated component of a relative entry path.
@@ -381,41 +666,70 @@ fn strip_root(rel: &str) -> &str {
 /// runs after every child beneath it has been copied.
 enum CopyTask {
     Copy(PathBuf, PathBuf),
-    FinishDir(PathBuf, fs::Metadata),
+    FinishDir(PathBuf, PathBuf, fs::Metadata),
 }
 
-/// Copy a tree preserving mode and mtime, flushing every file to stable
+/// The top directory's recorded mode and metadata, applied by the caller
+/// only after the publish rename (U12).
+type DeferredTop = Option<(crate::platform::PortableMode, fs::Metadata)>;
+
+/// Copy a tree preserving mode, mtime and (where the platform can)
+/// extended attributes, flushing every file and directory to stable
 /// storage before it counts as copied. Iterative (L6): an explicit stack
 /// with a post-order `FinishDir` task, so depth lives on the heap. The
 /// finish step must stay post-order — a directory's final mode and times are
 /// restored only after its children are copied, because a mode tightened
 /// early (say 0500) would refuse the very entries still to be created.
-fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
+///
+/// The TOP directory's mode is not applied here but returned (U12): a
+/// read-only directory cannot be renamed into a new parent.
+fn copy_tree(src: &Path, dest: &Path) -> Result<DeferredTop> {
+    let mut deferred: DeferredTop = None;
     let mut stack = vec![CopyTask::Copy(src.to_path_buf(), dest.to_path_buf())];
     while let Some(task) = stack.pop() {
         let (src, dest) = match task {
-            CopyTask::FinishDir(dir_dest, meta) => {
-                crate::platform::restore_mode_path(
-                    &dir_dest,
-                    &crate::platform::portable_mode_of(&meta),
-                )
-                .ctx(format!("restoring the mode of {}", dir_dest.display()))?;
-                set_times(&dir_dest, &meta);
-                // H3: fsync EVERY created directory, not just the outer
-                // parent, so a power loss after the source is removed cannot
-                // leave the published tree missing entries whose files were
-                // themselves synced. (This line has been lost once before by
-                // a rewrite and claimed by two rounds of documents; it is
-                // checked to be in the bytes. Durability itself cannot be
-                // falsified without power-loss hardware.)
-                let _ = crate::platform::sync_dir(&dir_dest);
+            CopyTask::FinishDir(dir_src, dir_dest, meta) => {
+                carry_xattrs(&dir_src, &dir_dest);
+                let mode = crate::platform::portable_mode_of(&meta);
+                // The top directory's finish task is the last one popped.
+                if dir_dest.as_path() == dest {
+                    deferred = Some((mode, meta));
+                } else {
+                    crate::platform::restore_mode_path(&dir_dest, &mode)
+                        .ctx(format!("restoring the mode of {}", dir_dest.display()))?;
+                    set_times(&dir_dest, &meta);
+                }
+                // H3 + U4: fsync EVERY created directory, and require it, so
+                // a power loss after the source is removed cannot leave the
+                // published tree missing entries whose files were synced.
+                crate::platform::sync_dir_required(&dir_dest)
+                    .ctx(format!("flushing {} to disk", dir_dest.display()))?;
                 continue;
             }
             CopyTask::Copy(src, dest) => (src, dest),
         };
         copy_one(&src, &dest, &mut stack)?;
     }
-    Ok(())
+    Ok(deferred)
+}
+
+/// Copy extended attributes (and, on Linux, the POSIX ACLs stored in
+/// them) from `src` to `dest`, warning by name about any that could not be
+/// carried (U11). Never fails the copy: the bytes are the payload; their
+/// metadata is recorded in the manifest either way.
+fn carry_xattrs(src: &Path, dest: &Path) {
+    match crate::platform::copy_xattrs(src, dest) {
+        Ok(failed) if failed.is_empty() => {}
+        Ok(failed) => eprintln!(
+            "warning: extended attributes of {} were not carried across filesystems: {}",
+            src.display(),
+            failed.join(", ")
+        ),
+        Err(e) => eprintln!(
+            "warning: extended attributes of {} could not be read ({e}); the copy has none",
+            src.display()
+        ),
+    }
 }
 
 /// One step of the iterative copy: a symlink or file is copied outright; a
@@ -444,7 +758,11 @@ fn copy_one(src: &Path, dest: &Path, stack: &mut Vec<CopyTask>) -> Result<()> {
             .map(|e| e.path())
             .collect();
         children.sort();
-        stack.push(CopyTask::FinishDir(dest.to_path_buf(), meta));
+        stack.push(CopyTask::FinishDir(
+            src.to_path_buf(),
+            dest.to_path_buf(),
+            meta,
+        ));
         // Reversed so the pop order is the old recursive sorted order.
         for child in children.into_iter().rev() {
             let name = child
@@ -463,27 +781,33 @@ fn copy_one(src: &Path, dest: &Path, stack: &mut Vec<CopyTask>) -> Result<()> {
         )));
     }
 
-    // `create_new`, not `fs::copy`: `fs::copy` opens the destination with
-    // O_CREAT|O_TRUNC and follows a symlink there, so it will happily truncate
-    // whatever a racing actor put in its way. Inside a staging directory this
-    // is belt and braces, but the primitive itself should not be permissive.
-    let mut reader = File::open(src).ctx(format!("opening {} to copy it", src.display()))?;
-    let mut writer = File::options()
-        .write(true)
-        .create_new(true)
-        .open(dest)
-        .ctx(format!("creating {} for the copy", dest.display()))?;
-    std::io::copy(&mut reader, &mut writer).ctx(format!(
+    // Hook 3: the platform copies one file — created new (never truncating,
+    // never through a symlink), owner-only until its mode is applied below
+    // (U3), bytes flushed.
+    crate::platform::copy_file(src, dest).ctx(format!(
         "copying {} to {}",
         src.display(),
         dest.display()
     ))?;
-    crate::platform::restore_mode_file(&writer, &crate::platform::portable_mode_of(&meta))
+    // Extended attributes before the mode: setting user xattrs needs write
+    // permission, which a recorded 0400 would take away.
+    carry_xattrs(src, dest);
+    if let Ok(extras) = crate::platform::extras_of(src) {
+        if let Some(links) = extras.hard_links {
+            eprintln!(
+                "warning: {} had {links} hard links; the copy across filesystems is a separate file",
+                src.display()
+            );
+        }
+        if extras.sparse {
+            eprintln!(
+                "warning: {} is sparse; the copy across filesystems is written in full",
+                src.display()
+            );
+        }
+    }
+    crate::platform::restore_mode_path(dest, &crate::platform::portable_mode_of(&meta))
         .ctx(format!("restoring the mode of {}", dest.display()))?;
-    writer
-        .sync_all()
-        .ctx(format!("flushing {} to disk", dest.display()))?;
-    drop(writer);
     set_times(dest, &meta);
     Ok(())
 }
@@ -496,7 +820,8 @@ fn set_times(path: &Path, meta: &fs::Metadata) {
 }
 
 /// Flush a directory entry so the rename/creation survives a power loss.
-/// Best-effort by design: durability is a bonus, not a precondition.
+/// Best-effort on the rename path, where the bytes never left their inode;
+/// the copy path uses `sync_dir_required` instead (U4).
 fn sync_parent(path: &Path) {
     if let Some(parent) = path.parent() {
         let _ = crate::platform::sync_dir(parent);
@@ -504,16 +829,46 @@ fn sync_parent(path: &Path) {
 }
 
 /// Remove a path (file, symlink, or tree) relative to its held parent
-/// descriptor. The one removal primitive the destructive steps share (Q4).
+/// descriptor. Only for paths this process created (staging) — a source
+/// or a payload goes through the bounded `remove_verified_at` instead.
 fn remove_path_fd(path: &Path) -> std::io::Result<()> {
     let (parent, name) = fsident::open_parent(path)?;
     fsident::remove_at(&parent, &name)
+}
+
+/// Give every directory under `root` owner write and search permission, so
+/// a staging tree whose directories were already set read-only can be
+/// discarded (U12). Never follows a symlink; best-effort.
+fn make_tree_writable(root: &Path) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let mode = crate::platform::portable_mode_of(&meta);
+        if mode.bits & 0o700 != 0o700 {
+            let _ = crate::platform::restore_mode_path(
+                &path,
+                &crate::platform::PortableMode {
+                    bits: mode.bits | 0o700,
+                    readonly: false,
+                },
+            );
+        }
+        if let Ok(entries) = fs::read_dir(&path) {
+            stack.extend(entries.filter_map(|e| e.ok()).map(|e| e.path()));
+        }
+    }
 }
 
 /// Remove a staging tree AND the wrapper directory this process created for
 /// it. Only ever called on a path this process made, at a name nobody could
 /// have predicted — never on a path merely found.
 fn discard_staging(staging: &Path) {
+    make_tree_writable(staging);
     remove_partial(staging);
     if let Some(wrapper) = staging.parent() {
         let _ = remove_path_fd(wrapper);
@@ -620,10 +975,30 @@ pub fn delete_payload(auth: crate::validate::DeletionAuthorization) -> Result<()
     // no "unlink this inode" call, and that remainder is out of model (see
     // ARCHITECTURE's threat model). It is microseconds rather than the whole
     // approval-to-deletion span, and no parent swap can redirect it.
+    //
+    // F1, applied here too: the payload is stamped around the re-verify and
+    // only the stamped entries are removed, so bytes that arrive after the
+    // check stay (and the deletion reports that it stopped).
+    let (parent, name) = fsident::open_parent(&payload)
+        .map_err(|e| Error::io(format!("opening the parent of {}", payload.display()), e))?;
+    let stamp = || {
+        crate::platform::stamp_tree_at(&parent, &name)
+            .map_err(|e| Error::io(format!("examining {}", payload.display()), e))
+    };
+    let before = stamp()?;
     let actual = hash::describe_payload_dir(&payload)?;
     verify_entries(auth.entries(), &actual, laws::PAYLOAD_INTEGRITY)?;
+    let after = stamp()?;
+    if before != after {
+        return Err(Error::Integrity {
+            law: laws::PAYLOAD_INTEGRITY,
+            subject: payload.display().to_string(),
+            expected: "the payload as verified".to_string(),
+            actual: "it changed while it was being verified — nothing was deleted".to_string(),
+        });
+    }
 
-    remove_path_fd(&payload)
+    crate::platform::remove_verified_at(&parent, &name, &after)
         .map_err(|e| Error::io(format!("deleting the payload at {}", payload.display()), e))
 }
 
@@ -670,11 +1045,13 @@ mod tests {
         // behaviour under test is that a same-filesystem move is a *rename*;
         // the method is asserted per platform so a Linux box losing the kernel
         // primitive is still caught.
-        #[cfg(target_os = "linux")]
+        // macOS joined Linux in 0.5.1: `renameatx_np(RENAME_EXCL)` is its
+        // kernel no-replace rename (U6), so APFS reports `Kernel` too.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert_eq!(kind, MoveKind::Rename(NoReplaceMethod::Kernel));
         #[cfg(windows)]
-        assert_eq!(kind, MoveKind::Rename(NoReplaceMethod::WindowsClaim));
-        #[cfg(not(any(target_os = "linux", windows)))]
+        assert_eq!(kind, MoveKind::Rename(NoReplaceMethod::FilesystemNoReplace));
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         assert_eq!(kind, MoveKind::Rename(NoReplaceMethod::ClaimAndVerify));
 
         assert!(!src.exists());
@@ -699,7 +1076,10 @@ mod tests {
         let kind = move_path(
             auth(&src, &expected),
             &dest,
-            MoveOptions { force_exdev: true },
+            MoveOptions {
+                force_exdev: true,
+                into_vault: false,
+            },
         )
         .unwrap();
 
@@ -969,6 +1349,206 @@ mod tests {
                 "directory modes survive the deep copy"
             );
         }
+    }
+
+    /// F1: one test per moment a writer can strike on the copy path, for a
+    /// write into an existing file and for a newly created file. Each must
+    /// end either refused (nothing published) or published-but-not-removed —
+    /// and in every case the written bytes must still exist.
+    fn f1_case(label: &str, stage: CopyStage, new_file: bool) {
+        let dir = scratch(&format!("f1-{label}"));
+        let src = dir.join("tree");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("a.txt"), b"aaa").unwrap();
+        fs::write(src.join("sub/b.txt"), b"bbb").unwrap();
+        let expected = hash::describe(&src).unwrap();
+        let dest = dir.join("copy");
+        let (target, bytes): (PathBuf, &[u8]) = if new_file {
+            (src.join("sub/late.txt"), b"created late")
+        } else {
+            (src.join("a.txt"), b"aaa plus an append")
+        };
+        let mut observe = |at: CopyStage| {
+            if at == stage {
+                fs::write(&target, bytes).unwrap();
+            }
+        };
+        let outcome =
+            copy_verify_remove_observed(&src, &dest, &expected, ident(&src), &mut observe);
+        assert_eq!(
+            fs::read(&target).ok().as_deref(),
+            Some(bytes),
+            "{label}: the bytes written at {stage:?} were destroyed (outcome {outcome:?})"
+        );
+        let err = outcome.expect_err("a changed source must not end in a clean success");
+        match stage {
+            CopyStage::AfterPublish => assert!(
+                matches!(err, Error::Published { .. }),
+                "{label}: after publication the answer is 'copy published, source not removed', got {err}"
+            ),
+            _ => {
+                assert_eq!(
+                    err.law().map(|l| l.id),
+                    Some(laws::SOURCE_CHANGED.id),
+                    "{label}: {err}"
+                );
+                assert!(
+                    !dest.exists(),
+                    "{label}: nothing is published when the re-check fails"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn f1_a_write_before_the_rehash_is_refused() {
+        f1_case("write-before", CopyStage::BeforeRehash, false);
+        f1_case("create-before", CopyStage::BeforeRehash, true);
+    }
+
+    #[test]
+    fn f1_a_write_during_the_recheck_is_never_destroyed() {
+        f1_case("write-during", CopyStage::AfterRehash, false);
+        f1_case("create-during", CopyStage::AfterRehash, true);
+    }
+
+    #[test]
+    fn f1_a_write_after_the_recheck_is_never_destroyed() {
+        f1_case("write-after", CopyStage::AfterPublish, false);
+        f1_case("create-after", CopyStage::AfterPublish, true);
+    }
+
+    #[test]
+    fn f1_a_single_file_appended_after_publication_is_kept() {
+        let dir = scratch("f1-single");
+        let src = dir.join("log.txt");
+        fs::write(&src, b"line 1\n").unwrap();
+        let expected = hash::describe(&src).unwrap();
+        let mut observe = |at: CopyStage| {
+            if at == CopyStage::AfterPublish {
+                use std::io::Write;
+                let mut f = fs::OpenOptions::new().append(true).open(&src).unwrap();
+                f.write_all(b"line 2\n").unwrap();
+            }
+        };
+        let err = copy_verify_remove_observed(
+            &src,
+            &dir.join("copy.txt"),
+            &expected,
+            ident(&src),
+            &mut observe,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Published { .. }), "{err}");
+        assert_eq!(fs::read(&src).unwrap(), b"line 1\nline 2\n");
+        assert_eq!(fs::read(dir.join("copy.txt")).unwrap(), b"line 1\n");
+    }
+
+    /// U3: the staging wrapper is owner-only and files are created 0600, so
+    /// a secret copied across filesystems beside a user's destination is
+    /// never readable by others mid-copy. Observed at the first moment a
+    /// test can see the staging tree (the re-hash stage).
+    #[cfg(unix)]
+    #[test]
+    fn u3_the_staging_tree_is_owner_only_while_the_copy_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("u3-staging");
+        let src = dir.join("secret.env");
+        fs::write(&src, b"TOKEN=x").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o600)).unwrap();
+        let expected = hash::describe(&src).unwrap();
+        let mut seen = None;
+        let mut observe = |at: CopyStage| {
+            if at == CopyStage::BeforeRehash {
+                let wrapper = fs::read_dir(&dir)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .find(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with(".qshelf-staging-")
+                    })
+                    .unwrap()
+                    .path();
+                seen = Some(fs::metadata(&wrapper).unwrap().permissions().mode() & 0o777);
+            }
+        };
+        copy_verify_remove_observed(
+            &src,
+            &dir.join("out.env"),
+            &expected,
+            ident(&src),
+            &mut observe,
+        )
+        .unwrap();
+        assert_eq!(seen, Some(0o700), "the staging wrapper must be owner-only");
+        assert_eq!(
+            fs::metadata(dir.join("out.env"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    /// U12: a read-only directory moves to a new parent on both paths, and
+    /// keeps its mode.
+    #[cfg(unix)]
+    #[test]
+    fn u12_a_read_only_directory_moves_on_both_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        for force_exdev in [false, true] {
+            let dir = scratch(&format!("u12-{force_exdev}"));
+            let src = dir.join("ro");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("f"), b"x").unwrap();
+            fs::set_permissions(&src, fs::Permissions::from_mode(0o555)).unwrap();
+            let expected = hash::describe(&src).unwrap();
+            fs::create_dir_all(dir.join("elsewhere")).unwrap();
+            let dest = dir.join("elsewhere/ro");
+            let result = move_path(
+                auth(&src, &expected),
+                &dest,
+                MoveOptions {
+                    force_exdev,
+                    into_vault: false,
+                },
+            );
+            let leftovers: Vec<_> = fs::read_dir(dir.join("elsewhere"))
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name())
+                .filter(|n| n != "ro")
+                .collect();
+            // Tidy before asserting so a failure does not strand 0555 dirs.
+            let _ = fs::set_permissions(&src, fs::Permissions::from_mode(0o755));
+            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
+            result.unwrap_or_else(|e| panic!("force_exdev={force_exdev}: {e}"));
+            assert!(leftovers.is_empty(), "staging residue: {leftovers:?}");
+            assert!(!src.exists());
+            assert_eq!(fs::read(dest.join("f")).unwrap(), b"x");
+        }
+    }
+
+    /// F3: mode is metadata, not integrity.
+    #[test]
+    fn a_mode_difference_is_drift_not_an_integrity_failure() {
+        let want = vec![PayloadEntry {
+            rel: "p/a".into(),
+            kind: EntryKind::File,
+            size: 1,
+            sha256: Some("c".repeat(64)),
+            mode: Some(0o600),
+        }];
+        let got = vec![PayloadEntry {
+            mode: Some(0o400),
+            ..want[0].clone()
+        }];
+        assert!(verify_entries(&want, &got, laws::PAYLOAD_INTEGRITY).is_ok());
+        // 0600 → 0400 is a drift on Windows too: it flips the readonly bit.
+        let drift = mode_drift(&want, &got);
+        assert_eq!(drift.len(), 1, "{drift:?}");
     }
 
     #[test]

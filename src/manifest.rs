@@ -41,7 +41,28 @@ pub struct Manifest {
     pub notes: Vec<String>,
     pub approved: Option<String>,
     pub entries: Vec<PayloadEntry>,
+    /// Per-entry metadata a move may not carry by itself: the platform's
+    /// opaque security record (hook 2; Windows SDDL) and the presence of
+    /// xattrs, an ACL, extra hard links or sparseness (U11). Rendered as its
+    /// own table, only when non-empty, so manifests without any keep their
+    /// exact old shape and old manifests load with this empty.
+    pub entry_meta: Vec<EntryMeta>,
 }
+
+/// One row of the manifest's entry-metadata table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryMeta {
+    /// Same `rel` as the payload entry it describes.
+    pub rel: String,
+    pub security: Option<String>,
+    pub extras: crate::platform::EntryExtras,
+}
+
+/// The heading of the entry-metadata table. A section of its own, after the
+/// payload table, with three columns — so a reader that predates it (which
+/// requires four or five cells per payload row) skips its rows.
+const ENTRY_META_HEADING: &str =
+    "## Entry metadata (restored where the platform can — never authorization)";
 
 impl Manifest {
     pub fn render(&self) -> String {
@@ -138,7 +159,35 @@ impl Manifest {
                 ));
             }
         }
+        if !self.entry_meta.is_empty() {
+            out.push_str(&format!("\n{ENTRY_META_HEADING}\n\n"));
+            out.push_str("| rel | security | extras |\n|---|---|---|\n");
+            for meta in &self.entry_meta {
+                let extras = meta.extras.render();
+                out.push_str(&format!(
+                    "| {} | {} | {} |\n",
+                    encode_field(&meta.rel),
+                    meta.security
+                        .as_deref()
+                        .map(encode_field)
+                        .unwrap_or_else(|| "—".to_string()),
+                    if extras.is_empty() {
+                        "—".to_string()
+                    } else {
+                        encode_field(&extras)
+                    }
+                ));
+            }
+        }
         out
+    }
+
+    /// The security record captured for `rel`, if any.
+    pub fn security_for(&self, rel: &str) -> Option<&str> {
+        self.entry_meta
+            .iter()
+            .find(|m| m.rel == rel)
+            .and_then(|m| m.security.as_deref())
     }
 
     pub fn write_to(&self, path: &Path) -> Result<()> {
@@ -170,6 +219,7 @@ impl Manifest {
             notes: Vec::new(),
             approved: None,
             entries: Vec::new(),
+            entry_meta: Vec::new(),
         };
 
         // R5: a duplicate of EVERY canonical field is refused, not just
@@ -192,10 +242,18 @@ impl Manifest {
         // not silently lose mode verification). A legacy four-column
         // header keeps the old skip-the-check behaviour.
         let mut header_has_mode = false;
+        let mut in_entry_meta = false;
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with("## ") {
                 in_approval_block = line.starts_with("## Approval");
+                in_entry_meta = line == ENTRY_META_HEADING;
+            }
+            if in_entry_meta {
+                if let Some(meta) = parse_meta_row(line) {
+                    manifest.entry_meta.push(meta);
+                }
+                continue;
             }
             if let Some(rest) = field(line, "when") {
                 once("when", &mut duplicate);
@@ -345,6 +403,26 @@ fn parse_hash_line(rest: &str, manifest: &mut Manifest) {
             manifest.mtime = mtime.trim().to_string();
         }
     }
+}
+
+/// One row of the entry-metadata table; `None` for the header, the
+/// separator, or anything that is not a three-cell row.
+fn parse_meta_row(line: &str) -> Option<EntryMeta> {
+    if !line.starts_with('|') {
+        return None;
+    }
+    let cells = table_cells(line);
+    if cells.len() != 3 || is_separator_row(&cells) || cells == ["rel", "security", "extras"] {
+        return None;
+    }
+    let cell = |c: &str| (!matches!(c, "—" | "")).then(|| decode_field(c));
+    Some(EntryMeta {
+        rel: decode_field(cells[0]),
+        security: cell(cells[1]),
+        extras: cell(cells[2])
+            .map(|c| crate::platform::EntryExtras::parse(&c))
+            .unwrap_or_default(),
+    })
 }
 
 /// Split a table line into trimmed cells.
@@ -638,7 +716,40 @@ mod tests {
                 sha256: Some("a".repeat(64)),
                 mode: Some(0o600),
             }],
+            entry_meta: Vec::new(),
         }
+    }
+
+    /// Hook 2 / U11: the entry-metadata table round-trips, a manifest
+    /// without it renders exactly as before, and its rows never leak into
+    /// the payload entries.
+    #[test]
+    fn entry_metadata_round_trips_and_stays_out_of_the_payload_table() {
+        let plain = sample();
+        assert!(!plain.render().contains("Entry metadata"));
+        let mut m = sample();
+        m.entry_meta = vec![EntryMeta {
+            rel: ".env".into(),
+            security: Some("O:BAG:BAD:P(A;;FA;;;OW)".into()),
+            extras: crate::platform::EntryExtras {
+                xattrs: vec!["user.a".into()],
+                acl: true,
+                hard_links: Some(2),
+                sparse: false,
+            },
+        }];
+        let dir = std::env::temp_dir().join(format!("qshelf-meta-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("MANIFEST.md");
+        m.write_to(&path).unwrap();
+        let back = Manifest::load(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            back.entries, m.entries,
+            "metadata rows are not payload entries"
+        );
+        assert_eq!(back.entry_meta, m.entry_meta);
+        assert_eq!(back.security_for(".env"), Some("O:BAG:BAD:P(A;;FA;;;OW)"));
     }
 
     #[test]

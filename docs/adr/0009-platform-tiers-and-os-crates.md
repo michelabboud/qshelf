@@ -1,6 +1,8 @@
 # 0009 — Platform tiers: Linux, macOS and Windows, each in its own crate
 
-- **Status:** Accepted
+- **Status:** Accepted; its Windows tier table, long-path bullet and
+  "no handle-relative rename or unlink" premise are superseded by
+  [0013](0013-windows-acts-through-held-handles.md)
 - **Date:** 2026-12-09
 - **Supersedes:** [0007](0007-windows-is-out-of-scope-and-ci-proves-it.md) (the
   Windows refusal). **Amends:** [0008](0008-dirfd-relative-destructive-steps.md)

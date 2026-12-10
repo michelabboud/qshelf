@@ -5,6 +5,167 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## 0.5.1 — 2026-12-10
+
+Review release: a four-reviewer deep review of 0.5.0 (core, Unix,
+Windows, commands) found one Windows blocker and several data-safety
+issues on cross-filesystem moves; all findings are fixed below, each with
+a test, and the full suite runs green on Linux, macOS and Windows.
+
+### Fixed (Windows lane, review of 0.5.0)
+
+- **Payloads inherit the vault's owner-only protection.** Every entry
+  moved into the vault (rename and copy paths) gets the owner-only DACL,
+  protected, so access it carried from its old folder no longer follows it
+  in. Its original DACL is recorded in the manifest and put back on
+  restore; a record that cannot be applied leaves the file with its
+  destination's inherited access and a warning. (ADR 0013)
+- **Tree deletion acts through held handles.** Every entry is held with
+  DELETE access and identity-checked before the first deletion, and each is
+  deleted through its own handle; an entry another process holds stops the
+  deletion before anything is removed. (ADR 0013)
+- **The FAT law and doctor see the Windows filesystem.** The volume root is
+  found first, so an exFAT vault is refused and doctor names NTFS.
+- **Copied files keep their timestamps** (they were dated around the year
+  7300), **alternate data streams and attributes** (`CopyFileExW`, never
+  overwriting).
+- **Paths beyond 260 characters work** without the `LongPathsEnabled`
+  policy: every Win32 call gets the `\\?\` spelling. A path with an
+  embedded NUL is refused.
+- Vault folders and owner-only files are created with their DACL, never
+  loose first; directory flushes open the directory for writing so they
+  actually flush; identity uses the 128-bit file id; a mapped network drive
+  is refused as a vault root like a UNC path; the owner-only check counts
+  conditional allow entries.
+- The no-replace move renames through an exclusively held source handle
+  without replace, reported as such; the placeholder claim before it is
+  gone. Two lanes racing one item still get exactly one winner.
+- `install.ps1`: the user PATH keeps its `%VARIABLES%` and its
+  `REG_EXPAND_SZ` type, TLS 1.2 is enabled on Windows PowerShell 5.1, the
+  previous binary is kept as `qshelf.bak-<version>.exe`, a downgrade needs
+  `-Force`, and the help says what the checksum does and does not prove.
+- winget: the manifest is in the multi-file format winget-pkgs requires;
+  filling its placeholders is documented as a release step.
+
+### Fixed (core lane, review of 0.5.0)
+
+- **Cross-filesystem moves never remove what they did not verify.** The
+  source is stamped (identity, size, mtime, ctime per entry) around its
+  re-hash, and after publication only the stamped entries are removed, each
+  re-checked just before its unlink; directories go by plain `rmdir`. A
+  write or a new file arriving at any point now ends as a refusal or as
+  "copy published, source not removed" — never as silent loss. The
+  identity check, the rename and the removal share one held parent
+  descriptor. Payload deletion uses the same bounded removal. (ADR 0010)
+- **The source is removed only after the copy's directories are flushed.**
+- **Restore staging is owner-only** (wrapper `0700`, files `0600` until the
+  recorded mode is applied).
+- **A read-only directory moves to a new parent** on both paths; staging
+  residue is made writable before it is discarded.
+- **A changed mode is no longer an integrity failure.** Restore names the
+  drift and re-applies the recorded mode. (ADR 0012)
+- **The vault filesystem law binds creation.** A FAT-family or RAM-backed
+  (`tmpfs`, `ramfs`) root is refused when the vault would be created; an
+  existing vault there warns loudly and every verb keeps working, restore
+  included. Creating a vault on a network or passthrough mount names it;
+  WSL Windows drives report as `drvfs`; FUSE subtypes naming FAT count as
+  FAT. (ADR 0011)
+- **A manifest-less directory at a state-change destination** is refused by
+  name instead of being reported as a completed move.
+- **INDEX.md and README.md are created with `O_EXCL`**, so racing first runs
+  never truncate each other.
+- **Location deny checks fold case on every OS** (case-insensitive Linux
+  mounts exist).
+- **`reindex`** replaces only a ledger SQLite calls not-a-database or
+  corrupt; permission, I/O and full-disk errors are reported, never a
+  reason to delete. The busy check now guards `--drop` too, and the
+  journal/WAL go with the database. Incremental reindex no longer forgets
+  the row of an item moved between scans.
+- **Unix platform:** macOS uses `renameatx_np(RENAME_EXCL)`; the BSDs
+  compile (errno named per libc; NetBSD stat fields); the claim fallback
+  never leaves its placeholder behind and maps `ENOTEMPTY` to occupied;
+  `open_parent` accepts a bare file name; the identity pin cannot block on
+  a FIFO and needs no read permission on Linux.
+
+### Added
+
+- **Per-entry metadata in the manifest**: an optional table recording the
+  platform's security record and the presence of xattrs, an ACL, extra hard
+  links or sparseness. Cross-filesystem copies carry xattrs (and Linux POSIX
+  ACLs) where the platform can, and warn by name about anything they drop.
+- **Platform hooks** for the Windows lane: `secure_payload`,
+  `capture_security`/`restore_security`, `copy_file`, `is_ram_backed`,
+  `is_network_or_virtual`, plus `stamp_tree_at`/`remove_verified_at`.
+- **`QSHELF_TEST_FILESYSTEM`** (tests only; can only make qshelf more
+  careful).
+
+### Changed
+
+- The integration harness keeps vaults in the user cache directory
+  (`QSHELF_IT_BASE` overrides); `/dev/shm` holds only the source side of
+  cross-device tests.
+- Test fixtures under `crates/qshelf-os-unix/target/` are no longer tracked.
+
+### Fixed (commands lane, review of 0.5.0)
+
+- **`qshelf db` copies are visible** to `list --db`, `status` and `report`
+  (they are plain files, which the item-directory listing never returned,
+  so `status` could say "nothing is set aside" over a `db/` full of copies).
+  `list --db` shows each copy's source and reason from its `INDEX.md` row.
+- **`qshelf db` encodes its `INDEX.md` row** — source path and reason — as
+  `put` does, so a newline in a file name or a reason cannot forge a row.
+- **SQLite copies verify against a live writer**: the source row counts
+  and the Online Backup now come from one read snapshot on one connection;
+  counting first and copying afterwards failed verification whenever the
+  database was being written.
+- **The SQLite file copied is the one validated** (no second resolution of
+  the operator's path), opened read-only and no-follow.
+- **A virtual table whose module this build lacks** (FTS, a custom
+  extension) no longer blocks a SQLite copy: it is copied, named in a
+  warning, and left out of the row-count verification.
+- **`qshelf db --pg`**: the dump keeps ownership and GRANTs (no more
+  `--no-owner`/`--no-privileges`); `--no-password` makes a missing
+  credential fail at once instead of waiting on a prompt; `--host` accepts
+  IPv6 addresses and absolute Unix-socket directories; the `INDEX.md` row
+  records the host and port the dump came from.
+- **An interrupted `qshelf db`** no longer leaves a permanent `INDEX.md`
+  drift alarm: its hidden staging file is excluded from copies and drift,
+  and `status`/`doctor` name it for removal by hand. A failed publish now
+  removes its staging file.
+- **`doctor` and `status` never advise `reindex --drop` for a busy
+  ledger** — busy is reported as "busy, retry"; damaged or wrong-schema
+  ledgers point at plain `qshelf reindex`, which repairs both.
+- **`doctor` fails a vault on a RAM-backed filesystem** (`tmpfs`, `ramfs`)
+  and warns on network or virtual ones (NFS, SMB/CIFS, 9p, WSL `drvfs`,
+  FUSE).
+- **`doctor` probe cleanup is honest**: the temp probe directory is removed
+  on every path (a failed probe used to leak it), and "cleaned up" is said
+  only after the cleanup succeeded.
+- **`status`, `list` and `query` open the derived ledger read-only**, after
+  a read-only schema probe; they no longer create a schema in, or
+  re-permission, a ledger file.
+- **`review` exits 1 when an action failed** during the walk, and its
+  "stopped early" line names the state being walked (`held` included).
+- **Unreadable manifests no longer claim "the payload is still here"**
+  without checking: `list` and `report` say whether the payload directory
+  still holds anything.
+- **`qshelf man` never leaves a partial set**: pages are staged and
+  published together, an existing page refuses the run before anything is
+  written, and `--force` regenerates the set (replacing a symlinked page,
+  never following it).
+- **Sizes in `status`, `list` and `review`** count each hard-linked file
+  once and name unreadable entries instead of silently omitting them.
+- **`install.sh`** removes its staged candidate on every exit path, keeps
+  the replaced binary as `qshelf.bak-<version>`, refuses a downgrade
+  unless `--force`, and states that the checksum proves integrity, not the
+  publisher.
+
+### Documentation
+
+- The Homebrew formula's digests are now a documented release step
+  (`packaging/homebrew/RELEASING.md`).
+- The usage guide no longer says no verb writes into `db/`.
+
 ## [0.5.0] — 2026-12-09
 
 ### Added

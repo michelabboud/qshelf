@@ -31,6 +31,10 @@ struct ReportItem {
     reason: Option<String>,
     outcome: Option<String>,
     manifest_error: Option<String>,
+    /// Checked contents of the payload, for an unreadable manifest (M9).
+    payload_state: Option<crate::cmd::list::PayloadState>,
+    /// A `qshelf db` copy (a file in db/), not a quarantine item (I1).
+    db_copy: bool,
 }
 
 impl ReportItem {
@@ -85,6 +89,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                         outcome: (!manifest.outcome.trim().is_empty())
                             .then(|| manifest.outcome.clone()),
                         manifest_error: None,
+                        payload_state: None,
+                        db_copy: false,
                     });
                 }
                 Err(e) => {
@@ -98,10 +104,42 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                         reason: None,
                         outcome: None,
                         manifest_error: Some(e.to_string()),
+                        payload_state: Some(crate::cmd::list::PayloadState::of(&item)),
+                        db_copy: false,
                     });
                 }
             }
         }
+    }
+    // Database copies are files in db/ with their provenance in INDEX.md
+    // (I1). Their date is the row's, falling back to the name's
+    // `YYYY-MM-DD_` prefix for a copy whose row is missing.
+    // INDEX.md is the secondary record: unreadable, it costs the copies
+    // their provenance, not their visibility.
+    let index_rows = crate::index::rows(&ctx.vault).unwrap_or_else(|e| {
+        eprintln!("warning: {e} — db copies are shown without their source and reason");
+        Vec::new()
+    });
+    for copy in crate::cmd::db::list_copies(&ctx.vault)?.copies {
+        let provenance = crate::cmd::db::provenance_of(&index_rows, &copy.name);
+        let when = provenance
+            .as_ref()
+            .map(|p| p.date.clone())
+            .or_else(|| copy.name.get(..10).map(str::to_string));
+        if !when.as_deref().is_some_and(&in_window) {
+            continue;
+        }
+        items.push(ReportItem {
+            name: copy.name,
+            state: State::Db,
+            when,
+            from: provenance.as_ref().map(|p| p.source.clone()),
+            reason: provenance.as_ref().map(|p| p.reason.clone()),
+            outcome: None,
+            manifest_error: None,
+            payload_state: None,
+            db_copy: true,
+        });
     }
     items.sort_by(|a, b| {
         (a.when.is_none(), a.when.as_deref(), a.name.as_str()).cmp(&(
@@ -166,10 +204,27 @@ fn print_human(args: &Args, items: &[ReportItem]) {
     for item in items {
         match &item.manifest_error {
             Some(e) => {
+                let payload = item
+                    .payload_state
+                    .as_ref()
+                    .map(crate::cmd::list::PayloadState::describe)
+                    .unwrap_or_default();
                 println!(
-                    "- `{}` — manifest unreadable ({e}); the payload is still in {}",
+                    "- `{}` — in {}, manifest unreadable ({e}); {payload}",
                     item.name,
                     item.state.dir_name()
+                );
+            }
+            None if item.db_copy => {
+                println!(
+                    "- `{}` — database copy of {} — {} — in db/",
+                    item.name,
+                    item.from
+                        .as_deref()
+                        .unwrap_or("(no INDEX row: source unknown)"),
+                    item.reason
+                        .as_deref()
+                        .unwrap_or("(no INDEX row: reason unknown)"),
                 );
             }
             None => {
@@ -214,18 +269,19 @@ fn print_json(args: &Args, items: &[ReportItem]) -> Result<()> {
             out.push(',');
         }
         out.push_str(&format!(
-            "{{\"item\":{},\"state\":{},\"when\":{},\"from\":{},\"reason\":{},\"outcome\":{},\"restore_command\":{},\"manifest\":{},\"error\":{}}}",
+            "{{\"item\":{},\"kind\":{},\"state\":{},\"when\":{},\"from\":{},\"reason\":{},\"outcome\":{},\"restore_command\":{},\"manifest\":{},\"error\":{}}}",
             json_string(&item.name),
+            json_string(if item.db_copy { "db-copy" } else { "item" }),
             json_string(item.state.dir_name()),
             opt_str(&item.when),
             opt_str(&item.from),
             opt_str(&item.reason),
             opt_str(&item.outcome),
             opt_str(&item.restore_command()),
-            json_string(if item.manifest_error.is_none() {
-                "ok"
-            } else {
-                "unreadable"
+            json_string(match (item.db_copy, &item.manifest_error) {
+                (true, _) => "none",
+                (false, None) => "ok",
+                (false, Some(_)) => "unreadable",
             }),
             opt_str(&item.manifest_error),
         ));
@@ -349,6 +405,8 @@ mod tests {
             reason: None,
             when: Some(when.to_string()),
             outcome: None,
+            payload_state: None,
+            db_copy: false,
         }
     }
 

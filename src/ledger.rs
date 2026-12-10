@@ -180,6 +180,10 @@ pub enum SchemaState {
     /// Another process holds the database: replacing it would unlink a
     /// live ledger under its writer. Report and retry, never replace.
     Busy(String),
+    /// It could not be read for a reason that is not the file's content —
+    /// permission denied, an I/O error, a full disk. Never a reason to
+    /// replace it (F9): report it and let the operator fix the cause.
+    Unreadable(String),
 }
 
 fn classify_schema_error(e: rusqlite::Error) -> SchemaState {
@@ -188,8 +192,28 @@ fn classify_schema_error(e: rusqlite::Error) -> SchemaState {
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
             SchemaState::Busy(e.to_string())
         }
-        _ => SchemaState::Damaged(e.to_string()),
+        // F9: only "this is not SQLite" and "this SQLite is corrupt" mean
+        // the file itself is the problem. Permission, I/O, a full disk or a
+        // file that cannot be opened say nothing about the file's bytes, and
+        // deleting a ledger because the disk is full is not a repair.
+        Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt) => {
+            SchemaState::Damaged(e.to_string())
+        }
+        _ => SchemaState::Unreadable(e.to_string()),
     }
+}
+
+/// The files SQLite keeps beside a database: its rollback journal and, in
+/// WAL mode, the write-ahead log and shared-memory index. Derived like the
+/// ledger itself; they go when it goes, or a stale journal would be
+/// replayed into the rebuilt database.
+pub fn sidecar_paths(db: &Path) -> [PathBuf; 3] {
+    let with = |suffix: &str| {
+        let mut name = db.as_os_str().to_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    [with("-journal"), with("-wal"), with("-shm")]
 }
 
 /// Filters for [`Ledger::search`]. Every field optional; set fields AND
@@ -609,6 +633,16 @@ pub struct RebuildStats {
 /// to solve — and their stale rows are forgotten, as the old clear-and-
 /// rewrite rebuild left them out.
 pub fn rebuild(vault: &Vault, ledger: &Ledger) -> Result<RebuildStats> {
+    rebuild_observed(vault, ledger, &mut |_| {})
+}
+
+/// [`rebuild`] with a hook called after each state directory is scanned,
+/// so a test can move an item between scans the way a concurrent lane can.
+fn rebuild_observed(
+    vault: &Vault,
+    ledger: &Ledger,
+    after_scan: &mut dyn FnMut(State),
+) -> Result<RebuildStats> {
     use std::collections::{HashMap, HashSet};
 
     let existing: HashMap<String, Row> = ledger
@@ -653,6 +687,15 @@ pub fn rebuild(vault: &Vault, ledger: &Ledger) -> Result<RebuildStats> {
                     stats.refreshed += 1;
                 }
                 Err(e) => {
+                    // F10: an item a concurrent lane moved mid-read fails
+                    // to load from where we found it; it is not unreadable,
+                    // it is elsewhere. Only forget what is really gone.
+                    if vault
+                        .find_item(&item.name)
+                        .is_ok_and(|now| now.state != state)
+                    {
+                        continue;
+                    }
                     if existing.contains_key(&item.name) {
                         ledger.forget(&item.name)?;
                     }
@@ -660,9 +703,13 @@ pub fn rebuild(vault: &Vault, ledger: &Ledger) -> Result<RebuildStats> {
                 }
             }
         }
+        after_scan(state);
     }
     for name in existing.keys() {
-        if !seen.contains(name) {
+        // F10: an item moved from a not-yet-scanned state into an
+        // already-scanned one was seen nowhere, yet still exists. Look
+        // again before forgetting its row; the next reindex refreshes it.
+        if !seen.contains(name) && vault.find_item(name).is_err() {
             ledger.forget(name)?;
             stats.removed += 1;
         }
@@ -743,6 +790,65 @@ mod tests {
         assert_eq!(
             SCHEMA_VERSION, 3,
             "the fingerprint above was re-pinned for the schema-3 fingerprint columns"
+        );
+    }
+
+    /// F10: an item a concurrent lane moves from a not-yet-scanned state
+    /// into an already-scanned one is seen nowhere by the scan, but it still
+    /// exists, and its row must not be forgotten.
+    #[test]
+    fn an_item_moved_between_scans_keeps_its_row() {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join("target/ledger-unit-tests")
+            .join(format!("f10-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for state in State::ALL {
+            std::fs::create_dir_all(root.join(state.dir_name())).unwrap();
+        }
+        let name = "2026-12-10_x_t_01";
+        let held = root.join("held").join(name);
+        std::fs::create_dir_all(&held).unwrap();
+        std::fs::write(held.join("MANIFEST.md"), "- original path: /x\n").unwrap();
+        let vault = Vault::at_root(root.clone());
+        let ledger = Ledger::in_memory().unwrap();
+        ledger.upsert(&row(name, "held")).unwrap();
+
+        let inbox = root.join("inbox").join(name);
+        let stats = rebuild_observed(&vault, &ledger, &mut |scanned| {
+            if scanned == State::Inbox {
+                std::fs::rename(&held, &inbox).unwrap();
+            }
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(stats.removed, 0, "a moving item is not a vanished one");
+        assert!(
+            ledger.all().unwrap().iter().any(|r| r.item == name),
+            "its row survives until the next reindex refreshes it"
+        );
+    }
+
+    /// F9: a ledger that cannot be opened for a reason other than its
+    /// content is not "damaged" and must never be offered for replacement.
+    #[cfg(unix)]
+    #[test]
+    fn an_unopenable_ledger_is_not_damaged() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target/ledger-unit-tests")
+            .join(format!("f9-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A directory where the file should be cannot be opened as a
+        // database, and says nothing about any database's bytes.
+        let not_a_file = dir.join("ledger-dir.db");
+        std::fs::create_dir_all(&not_a_file).unwrap();
+        let state = Ledger::schema_state(&not_a_file);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !matches!(state, SchemaState::Damaged(_)),
+            "an open failure must not read as damage"
         );
     }
 

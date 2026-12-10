@@ -7,7 +7,8 @@
 //! probes write outside the vault: each creates its own exclusively-owned
 //! directory under the system temp directory (unpredictable name, never
 //! following anything pre-planted there), probes inside it, and removes
-//! exactly that directory. Both say so in their detail lines.
+//! exactly what it created, on every path. Both say so in their detail
+//! lines — and say plainly when the cleanup did not succeed.
 //!
 //! Exit status follows the findings: failing checks exit nonzero (through
 //! the usual error path) so a script can gate on them; warnings do not.
@@ -97,20 +98,33 @@ fn check_root(root: &std::path::Path, checks: &mut Vec<Check>) {
     // so a symlinked parent cannot make this preview disagree with it.
     let fs_path = canonical_existing_prefix(root);
     match crate::platform::filesystem_name(&fs_path) {
-        Some(name) => {
-            if crate::platform::is_fat_family(&name) {
-                push(
-                    checks,
-                    "filesystem",
-                    Level::Fail,
-                    format!(
-                        "{name} — no ACLs and no stable file identity; move the vault to NTFS, ext4 or APFS"
-                    ),
-                );
-            } else {
-                push(checks, "filesystem", Level::Pass, name);
-            }
-        }
+        Some(name) => match classify_filesystem(&name) {
+            FsClass::Fat => push(
+                checks,
+                "filesystem",
+                Level::Fail,
+                format!(
+                    "{name} — no ACLs and no stable file identity; move the vault to NTFS, ext4 or APFS"
+                ),
+            ),
+            FsClass::RamBacked => push(
+                checks,
+                "filesystem",
+                Level::Fail,
+                format!(
+                    "{name} — RAM-backed: everything set aside here is lost at the next reboot, and it is held in memory meanwhile; move the vault to a disk filesystem"
+                ),
+            ),
+            FsClass::NetworkOrVirtual => push(
+                checks,
+                "filesystem",
+                Level::Warn,
+                format!(
+                    "{name} — a network or virtual filesystem: no-replace renames, owner-only modes and file identity may not hold as on a local disk; prefer a local filesystem"
+                ),
+            ),
+            FsClass::Local => push(checks, "filesystem", Level::Pass, name),
+        },
         None => push(
             checks,
             "filesystem",
@@ -156,15 +170,16 @@ fn check_root(root: &std::path::Path, checks: &mut Vec<Check>) {
         // INDEX.md rows vs manifests on disk, by name — count equality
         // alone hides a missing row traded for a duplicate. Only
         // manifest-bearing dirs count (a stray dir can never gain a row);
-        // db backups count too (their INDEX rows carry the provenance).
-        // A failed state scan is reported as an incomplete check, never
-        // silently treated as an empty vault.
-        let mut disk_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // published db copies count too (their INDEX rows carry the
+        // provenance), and staging leftovers of an interrupted `qshelf db`
+        // do not (they never get a row — M5). A failed scan is reported as
+        // an incomplete check, never silently treated as an empty vault.
+        let mut expected: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut scan_error: Option<String> = None;
         for state in State::ALL {
             match vault.items_in(state) {
                 Ok(items) => {
-                    disk_names.extend(
+                    expected.extend(
                         items
                             .into_iter()
                             .filter(|item| item.manifest_path().exists())
@@ -177,7 +192,24 @@ fn check_root(root: &std::path::Path, checks: &mut Vec<Check>) {
                 }
             }
         }
-        let expected = crate::index::expected_index_names(&vault, &disk_names);
+        match crate::cmd::db::list_copies(&vault) {
+            Ok(listing) => {
+                expected.extend(listing.copies.into_iter().map(|c| c.name));
+                if !listing.staging_leftovers.is_empty() {
+                    push(
+                        checks,
+                        "db staging",
+                        Level::Warn,
+                        format!(
+                            "{} abandoned staging file(s) from an interrupted `qshelf db` in db/ ({}) — never published, not a copy; check and remove by hand",
+                            listing.staging_leftovers.len(),
+                            listing.staging_leftovers.join(", ")
+                        ),
+                    );
+                }
+            }
+            Err(e) => scan_error = scan_error.or(Some(e.to_string())),
+        }
         let total_items = expected.len();
         match &scan_error {
             Some(e) => push(
@@ -198,7 +230,7 @@ fn check_root(root: &std::path::Path, checks: &mut Vec<Check>) {
                     "INDEX.md drift",
                     Level::Warn,
                     format!(
-                        "{} rows for {total_items} indexed things on disk (manifests + db backups) — INDEX.md and the manifests disagree",
+                        "{} rows for {total_items} indexed things on disk (manifests + db copies) — INDEX.md and the manifests disagree",
                         rows.len()
                     ),
                 ),
@@ -206,55 +238,7 @@ fn check_root(root: &std::path::Path, checks: &mut Vec<Check>) {
             },
         }
 
-        let db_path = root.join(crate::ledger::FILE_NAME);
-        match crate::ledger::Ledger::schema_version_of(&db_path) {
-            Some(v) if v == crate::ledger::SCHEMA_VERSION => {
-                // Rows agreeing with the manifests, not merely countable:
-                // a current-schema ledger full of stale rows is a Fail,
-                // not a Pass with a row count.
-                let ledger = crate::ledger::Ledger::open_readonly(root);
-                match ledger.and_then(|l| {
-                    let matches = l.matches_disk(&vault)?;
-                    let n = l.count()?;
-                    Ok((matches, n))
-                }) {
-                    Ok((true, n)) => push(
-                        checks,
-                        "derived ledger",
-                        Level::Pass,
-                        format!("schema v{v}, {n} rows · in step with the manifests"),
-                    ),
-                    Ok((false, _)) => push(
-                        checks,
-                        "derived ledger",
-                        Level::Fail,
-                        format!(
-                            "schema v{v} but rows disagree with the manifests (names, states or fingerprints) — run `qshelf reindex`"
-                        ),
-                    ),
-                    Err(e) => push(checks, "derived ledger", Level::Warn, e.to_string()),
-                }
-            }
-            Some(v) => push(
-                checks,
-                "derived ledger",
-                Level::Fail,
-                format!(
-                    "schema version {v}, this qshelf speaks {} — run `qshelf reindex --drop`",
-                    crate::ledger::SCHEMA_VERSION
-                ),
-            ),
-            None if db_path.exists() => push(
-                checks,
-                "derived ledger",
-                Level::Fail,
-                format!(
-                    "{} is not readable as the ledger — run `qshelf reindex --drop`",
-                    db_path.display()
-                ),
-            ),
-            None => push(checks, "derived ledger", Level::Skip, "no ledger yet"),
-        }
+        check_ledger(root, &vault, checks);
     } else {
         push(
             checks,
@@ -262,6 +246,110 @@ fn check_root(root: &std::path::Path, checks: &mut Vec<Check>) {
             Level::Warn,
             "the vault does not exist yet — the first verb creates it",
         );
+    }
+}
+
+/// The derived ledger, classified read-only with `schema_state` (I3). A
+/// BUSY ledger is another process at work — "retry", never a
+/// recommendation to `--drop`, which would unlink a live database under
+/// its writer. A damaged or wrong-schema one is repaired by plain
+/// `qshelf reindex` (it replaces both), so that is the advice.
+fn check_ledger(root: &std::path::Path, vault: &Vault, checks: &mut Vec<Check>) {
+    use crate::ledger::{Ledger, SCHEMA_VERSION, SchemaState};
+    let db_path = root.join(crate::ledger::FILE_NAME);
+    let busy = |e: &str| {
+        format!("busy ({e}) — another qshelf process holds the ledger; retry when it finishes")
+    };
+    match Ledger::schema_state(&db_path) {
+        SchemaState::Missing => push(checks, "derived ledger", Level::Skip, "no ledger yet"),
+        SchemaState::Busy(e) => push(checks, "derived ledger", Level::Warn, busy(&e)),
+        SchemaState::Unreadable(e) => push(
+            checks,
+            "derived ledger",
+            Level::Fail,
+            format!(
+                "{} cannot be read ({e}) — check its permissions and the disk; reindex will not replace it",
+                db_path.display()
+            ),
+        ),
+        SchemaState::Damaged(e) => push(
+            checks,
+            "derived ledger",
+            Level::Fail,
+            format!(
+                "{} is not readable as the ledger ({e}) — run `qshelf reindex`",
+                db_path.display()
+            ),
+        ),
+        SchemaState::Version(v) if v != SCHEMA_VERSION => push(
+            checks,
+            "derived ledger",
+            Level::Fail,
+            format!(
+                "schema version {v}, this qshelf speaks {SCHEMA_VERSION} — run `qshelf reindex`"
+            ),
+        ),
+        SchemaState::Version(v) => {
+            // Rows agreeing with the manifests, not merely countable: a
+            // current-schema ledger full of stale rows is a Fail, not a
+            // Pass with a row count.
+            let compared = Ledger::open_readonly(root).and_then(|l| {
+                let matches = l.matches_disk(vault)?;
+                let n = l.count()?;
+                Ok((matches, n))
+            });
+            match compared {
+                Ok((true, n)) => push(
+                    checks,
+                    "derived ledger",
+                    Level::Pass,
+                    format!("schema v{v}, {n} rows · in step with the manifests"),
+                ),
+                Ok((false, _)) => push(
+                    checks,
+                    "derived ledger",
+                    Level::Fail,
+                    format!(
+                        "schema v{v} but rows disagree with the manifests (names, states or fingerprints) — run `qshelf reindex`"
+                    ),
+                ),
+                // A writer can take the ledger between the probe and the
+                // read: re-probe so busy is never reported as anything else.
+                Err(e) => match Ledger::schema_state(&db_path) {
+                    SchemaState::Busy(b) => push(checks, "derived ledger", Level::Warn, busy(&b)),
+                    _ => push(checks, "derived ledger", Level::Warn, e.to_string()),
+                },
+            }
+        }
+    }
+}
+
+/// What kind of filesystem holds the vault, as far as the guarantees go.
+#[derive(Debug, PartialEq, Eq)]
+enum FsClass {
+    /// FAT/exFAT: no ACLs, no stable identity.
+    Fat,
+    /// tmpfs/ramfs: the vault would vanish at reboot (I4).
+    RamBacked,
+    /// Network or virtual (NFS, SMB, 9p, WSL drvfs, FUSE): the kernel
+    /// semantics the moves rely on may not hold (I4).
+    NetworkOrVirtual,
+    Local,
+}
+
+/// Classify a filesystem name as `platform::filesystem_name` reports it.
+///
+/// Uses the same platform helpers as the vault filesystem law, so this
+/// preview and the law cannot disagree about a filesystem.
+fn classify_filesystem(name: &str) -> FsClass {
+    if crate::platform::is_fat_family(name) {
+        FsClass::Fat
+    } else if crate::platform::is_ram_backed(name) {
+        FsClass::RamBacked
+    } else if crate::platform::is_network_or_virtual(name) {
+        FsClass::NetworkOrVirtual
+    } else {
+        FsClass::Local
     }
 }
 
@@ -352,21 +440,67 @@ fn check_temp_probe(checks: &mut Vec<Check>) {
         .open(&probe)
         .map(|_| ());
     // Remove only what we made, then the (now empty) directory itself —
-    // never recursively: anything else in there is not ours to delete.
-    let _cleanup = std::fs::remove_file(&probe).and_then(|()| std::fs::remove_dir(&dir));
-    match outcome {
-        Ok(_) => push(
-            checks,
-            "temp directory",
+    // never recursively. Runs on every path, the failed-create one
+    // included (M8): the directory was ours either way.
+    let cleanup = remove_probe(&dir, &[&probe]);
+    let (level, detail) = match (&outcome, &cleanup) {
+        (Ok(()), Ok(())) => (
             Level::Pass,
             format!("writable ({}), probed and cleaned up", base.display()),
         ),
-        Err(e) => push(
-            checks,
-            "temp directory",
+        (Ok(()), Err(left)) => (
             Level::Warn,
-            format!("{} did not accept a probe file: {e}", base.display()),
+            format!(
+                "writable ({}), probed — but cleanup failed, so the probe may remain: {left}",
+                base.display()
+            ),
         ),
+        (Err(e), Ok(())) => (
+            Level::Warn,
+            format!(
+                "{} did not accept a probe file: {e} (probe directory removed)",
+                base.display()
+            ),
+        ),
+        (Err(e), Err(left)) => (
+            Level::Warn,
+            format!(
+                "{} did not accept a probe file: {e}; cleanup failed too, so the probe may remain: {left}",
+                base.display()
+            ),
+        ),
+    };
+    push(checks, "temp directory", level, detail);
+}
+
+/// Remove exactly what a probe created — each listed entry, if it exists —
+/// then the probe directory itself. Never recursive: anything else in
+/// there is not ours to delete, and makes the final `remove_dir` fail,
+/// which is reported. `Err` names everything that could not be removed.
+fn remove_probe(
+    dir: &std::path::Path,
+    created: &[&std::path::Path],
+) -> std::result::Result<(), String> {
+    let mut left: Vec<String> = Vec::new();
+    for entry in created {
+        match std::fs::symlink_metadata(entry) {
+            Ok(_) => {
+                if let Err(e) = std::fs::remove_file(entry) {
+                    left.push(format!("{} ({e})", entry.display()));
+                }
+            }
+            // Never created (the probe failed first): nothing to remove.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => left.push(format!("{} ({e})", entry.display())),
+        }
+    }
+    if let Err(e) = std::fs::remove_dir(dir) {
+        left.push(format!("{} ({e})", dir.display()));
+    }
+    if left.is_empty() {
+        Ok(())
+    } else {
+        Err(left.join("; "))
     }
 }
 
@@ -395,23 +529,20 @@ fn check_symlink_probe(checks: &mut Vec<Check>) {
         Err(_) => Level::Warn,
     };
     let detail = match &probed {
-        Ok(()) => "symlink creation works (directory, target and link probed in temp, cleaned up)"
-            .to_string(),
+        Ok(()) => "symlink creation works (directory, target and link probed in temp)".to_string(),
         Err(e) => format!(
             "symlink creation denied ({e}) — cross-device copies of symlinks will fail until this is fixed (developer mode or privilege on Windows)"
         ),
     };
-    // Only our own two entries, then the empty directory. A leftover
-    // (someone else's entry appeared despite the owner-only directory)
-    // is reported in the detail instead of silently recursed into.
-    let cleanup = std::fs::remove_file(&link)
-        .and_then(|()| std::fs::remove_file(&target))
-        .and_then(|()| std::fs::remove_dir(&dir));
-    let detail = match cleanup {
-        Ok(()) => detail,
-        Err(e) => format!(
-            "{detail} (probe directory {} may remain: {e})",
-            dir.display()
+    // Only our own two entries (whichever were created), then the empty
+    // directory. A leftover — someone else's entry appeared despite the
+    // owner-only directory — is reported, never silently recursed into.
+    // "cleaned up" is claimed only once the cleanup actually succeeded.
+    let (outcome, detail) = match remove_probe(&dir, &[&link, &target]) {
+        Ok(()) => (outcome, format!("{detail}, cleaned up")),
+        Err(left) => (
+            Level::Warn,
+            format!("{detail} — but cleanup failed, so the probe may remain: {left}"),
         ),
     };
     push(checks, "symlink creation", outcome, detail);
@@ -492,4 +623,76 @@ fn print_json(root: &str, checks: &[Check], failures: usize) {
     }
     out.push_str("]}");
     println!("{out}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filesystems_are_classified_for_the_vault_guarantees() {
+        assert_eq!(classify_filesystem("tmpfs"), FsClass::RamBacked);
+        assert_eq!(classify_filesystem("ramfs"), FsClass::RamBacked);
+        for net in [
+            "nfs",
+            "nfs4",
+            "cifs",
+            "smb3",
+            "9p",
+            "drvfs",
+            "fuseblk",
+            "fuse.sshfs",
+        ] {
+            assert_eq!(classify_filesystem(net), FsClass::NetworkOrVirtual, "{net}");
+        }
+        assert_eq!(classify_filesystem("vfat"), FsClass::Fat);
+        for local in ["ext4", "xfs", "btrfs", "zfs", "apfs", "NTFS", "ReFS"] {
+            assert_eq!(classify_filesystem(local), FsClass::Local, "{local}");
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!("doctor-tests-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_probe_that_never_created_its_file_still_removes_its_directory() {
+        // The failed-create path used to chain remove_file → remove_dir,
+        // so the missing file aborted the chain and the directory leaked.
+        let base = scratch("probe-missing");
+        let dir = base.join("probe");
+        std::fs::create_dir(&dir).unwrap();
+        let never_made = dir.join("probe.txt");
+        assert_eq!(remove_probe(&dir, &[&never_made]), Ok(()));
+        assert!(!dir.exists(), "the probe directory must be gone");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_foreign_entry_is_never_deleted_and_the_failure_is_reported() {
+        let base = scratch("probe-foreign");
+        let dir = base.join("probe");
+        std::fs::create_dir(&dir).unwrap();
+        let ours = dir.join("probe.txt");
+        std::fs::write(&ours, b"x").unwrap();
+        let foreign = dir.join("someone-elses");
+        std::fs::write(&foreign, b"keep").unwrap();
+        let result = remove_probe(&dir, &[&ours]);
+        assert!(
+            result.is_err(),
+            "a non-empty probe dir cannot be claimed clean"
+        );
+        assert!(!ours.exists(), "our own entry is removed");
+        assert!(
+            foreign.exists(),
+            "an entry we did not create is never deleted"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

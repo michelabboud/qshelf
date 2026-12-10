@@ -77,6 +77,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     // move that did not happen is removed below, and even if that removal
     // fails it is a visible, empty, explicable item.
     let restore = manifest::restore_command(&destination, &validation.target);
+    let entry_meta = capture_entry_meta(ctx, &validation.target, &validation.entries);
     let mut manifest = Manifest {
         when: timefmt::fmt_datetime_utc(now),
         by: ctx.identity.clone(),
@@ -97,6 +98,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         notes: validation.notes.clone(),
         approved: None,
         entries: validation.entries.clone(),
+        entry_meta,
     };
     manifest.write_to(&item.manifest_path())?;
 
@@ -104,7 +106,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let move_kind = match movefs::move_path(
         validation.authorize_move(),
         &destination,
-        MoveOptions::from_env(),
+        MoveOptions::into_vault(),
     ) {
         Ok(kind) => kind,
         Err(e) => {
@@ -265,6 +267,49 @@ fn default_system(target: &Path) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "root".to_string())
+}
+
+/// Record, per entry, what a move may not carry by itself: the platform's
+/// security record (hook 2) and the presence of xattrs, an ACL, extra hard
+/// links or sparseness (U11). Read-only. A failure to read either is a
+/// warning, never a refusal: the bytes are the payload, and the manifest
+/// says when this record is missing.
+fn capture_entry_meta(
+    ctx: &Ctx,
+    target: &Path,
+    entries: &[crate::hash::PayloadEntry],
+) -> Vec<manifest::EntryMeta> {
+    let mut out = Vec::new();
+    for entry in entries {
+        let path = match entry.rel.split_once('/') {
+            Some((_, rest)) => target.join(rest),
+            None => target.to_path_buf(),
+        };
+        let security = crate::platform::capture_security(&path).unwrap_or_else(|e| {
+            eprintln!(
+                "{} the security record of {} could not be read ({e}); restore will not put it back",
+                ctx.style.yellow("warning:"),
+                path.display()
+            );
+            None
+        });
+        let extras = crate::platform::extras_of(&path).unwrap_or_else(|e| {
+            eprintln!(
+                "{} the extended metadata of {} could not be read ({e}); it is not recorded",
+                ctx.style.yellow("warning:"),
+                path.display()
+            );
+            Default::default()
+        });
+        if security.is_some() || !extras.is_empty() {
+            out.push(manifest::EntryMeta {
+                rel: entry.rel.clone(),
+                security,
+                extras,
+            });
+        }
+    }
+    out
 }
 
 #[cfg(test)]

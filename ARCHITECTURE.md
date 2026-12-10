@@ -73,10 +73,17 @@ Three consequences worth stating plainly, because they are real and permanent:
    syscall can still win that much — which is out of model above. Tree
    removal replays the descent from the held ancestor per visit instead of
    holding a descriptor per level, so depth costs time, not descriptors
-   (the 1200-deep test runs on a 256 KiB stack). On Windows there is no
-   handle-relative rename or unlink, so the held directory handle pins and
-   proves the parent is not a reparse point while names resolve under its
-   path — a wider terminal window, stated in ADR 0009 rather than hidden.
+   (the 1200-deep test runs on a 256 KiB stack). On Windows a tree
+   removal holds every entry open with DELETE access before it deletes
+   anything — directories without share-delete, so none can be renamed or
+   replaced underneath — checks each one's identity through its own
+   handle, and deletes each through that handle (`FileDispositionInfoEx`);
+   a junction-redirected name fails its identity check and an entry held
+   by someone else fails its open, both before the first deletion
+   (ADR 0013). The no-replace move holds its source exclusively (DELETE
+   access, no share-delete) and renames through that handle without
+   replacing, so two lanes cannot both move one item; the destination name
+   still resolves under a held directory handle.
 2. **The `--approved` gate is friction plus an audit record, not
    authentication.** Any caller can write a string containing "Michel".
 3. **`flock` is advisory**, so a process that never takes the lock can still
@@ -105,7 +112,7 @@ src/
 ├── fsident.rs     compatibility names over crate::platform
 ├── crates/qshelf-os-api/     FileId, RenameOutcome, PortableMode (no OS deps)
 ├── crates/qshelf-os-unix/    renameat2/openat/fd-relative ops + modes (libc)
-└── crates/qshelf-os-windows/ handles, MoveFileEx claims, DACLs (windows-sys)
+└── crates/qshelf-os-windows/ handles, by-handle rename and deletion, DACLs (windows-sys)
 ├── movefs.rs      PHASE 2 — the no-replace move, and the EXDEV staging path
 ├── manifest.rs    MANIFEST.md, in QUARANTINE.md's own field order
 ├── index.rs       INDEX.md, under an advisory flock
@@ -155,8 +162,14 @@ allocation safe.
    ([ADR 0002](docs/adr/0002-validation-before-mutation-is-a-type.md))
 2. **The destructive step is alone.** Each phase-2 cell above is one call.
 3. **Move, never copy-then-delete.** The `EXDEV` fallback is the sole
-   exception: it stages, verifies, re-checks the source, publishes with a
-   no-replace rename, and only then removes the original.
+   exception: it stages (in an owner-only wrapper, files created `0600`),
+   verifies, stamps the source, re-hashes it, stamps it again, publishes with
+   a no-replace rename once every copied directory is flushed, and only then
+   removes **exactly the stamped entries** — each re-checked (identity, size,
+   mtime, ctime) immediately before its unlink, directories by plain `rmdir`.
+   Anything written or created in the source after the check stays, and the
+   command ends "copy published, source not removed" instead of exit 0.
+   ([ADR 0010](docs/adr/0010-bounded-removal-on-the-copy-path.md))
    **The honest limit, corrected in v0.2.1:** failure leaves "nothing
    happened" in every case EXCEPT one — a *tree* whose source removal fails
    partway, which is measurably half-removed. Nothing is lost (the published
@@ -176,13 +189,27 @@ allocation safe.
    the documented migration path (README and CHANGELOG say the same).
 4a. **The validated file is the file that moves.** The target is held open from
    validation onward, so its inode cannot be recycled, and identity is
-   re-checked immediately before the move and before any `EXDEV` removal. Note
+   re-checked immediately before the move and before any `EXDEV` removal —
+   through the one parent descriptor the move itself then uses. Note
    the reason for the open handle rather than a remembered file identity: a
    delete-then-create in the same directory very often reuses the freed inode,
    so remembered numbers alone would call an impostor the same file.
 5. **Contents are never printed.** Name, path, size, hash — everywhere,
    including manifests (Rule 29). The vault is `0700`; a looser one is
    tightened, with a warning.
+5a. **Integrity is content, kind and size — not mode.** The mode recorded at
+   `put` is metadata: a changed one is named as drift and re-applied on
+   restore, never a reason to refuse. Per-entry metadata a move may not carry
+   (the platform security record; xattrs, ACLs, extra hard links,
+   sparseness) is recorded in the manifest's optional entry-metadata table.
+   ([ADR 0012](docs/adr/0012-mode-is-metadata-not-integrity.md))
+5b. **The vault filesystem law binds creation.** A vault is never created on
+   a FAT-family or RAM-backed filesystem; an existing one there gets a loud
+   warning and keeps working, restore included. Network and passthrough
+   mounts (WSL `drvfs`, `9p`, `fuseblk`, `nfs`, `cifs`) cannot be classified
+   and are named when a vault is created on one. Known misses: the type of a
+   Windows volume behind `drvfs`, and FAT behind a bare `fuseblk`.
+   ([ADR 0011](docs/adr/0011-vault-filesystem-law-binds-creation.md))
 6. **The directory is the state.** No cached or duplicated item state exists.
    ([ADR 0001](docs/adr/0001-vault-layout-as-lifecycle.md))
 7. **The manifest is the truth; the ledger is the map.** A ledger row that does
@@ -240,19 +267,22 @@ means nothing between threads of one process.
 | Any refusal | Nothing touched. Exit 2. |
 | Crash between the move and the manifest write | An item directory with a payload and no manifest. `list` shows it loudly; the payload is restorable by hand. |
 | `EXDEV` copy that does not verify | Original untouched, partial copy removed, exit 3. |
-| Source changed during an `EXDEV` copy | Detected before removal (`source-changed`); original untouched, copy removed, exit 3. |
+| Source changed during an `EXDEV` copy | Detected before publication (`source-changed`); original untouched, copy removed, exit 3. |
+| Source changed after the re-check of an `EXDEV` copy | Only the verified entries are removed; the changed or new ones stay, and the error says the copy was published and the source not (fully) removed. Nothing is lost. |
 | Removal fails after a verified `EXDEV` copy | An explicit message naming both paths, rather than a bare I/O error that reads as "nothing happened". |
 | Partial copy that cannot be removed | Original untouched; a warning names the partial copy for manual removal. |
 | Ledger row missing on a status update | Reported in the verb's output; the manifest already carries the outcome. |
 | Crash after an approved deletion but before the item reaches `closed/` | The manifest already records the outcome and the verbatim approval; the item sits in `inbox/` with an empty payload. `close <item>` finishes the move. Nothing is lost, because the payload was the thing being deliberately destroyed. |
 | A deletion refused by the pre-deletion re-check | The payload survives, and the manifest says `deletion approved …, pending` — never `deleted`. The approval is durable; the claim of destruction is not made until it is true. |
+| Payload mode changed in the vault | A warning names the drift; `restore` re-applies the recorded mode. |
+| Vault on a FAT-family or RAM-backed filesystem | Creation refused (`vault-filesystem-unsupported`); an existing vault warns loudly on every open and every verb works. |
 | Payload edited or corrupted in the vault | `restore` refuses with exit 3 rather than putting unverified bytes back. **`close --outcome deleted` also refuses** — approval attaches to the bytes the manifest describes, so changed bytes are bytes nobody approved destroying. |
 | The source is swapped between validation and the move | Refused (`source-swapped`); nothing is moved or removed. |
 | A destination appears during an `EXDEV` copy | The staged copy is discarded and the original is untouched — publication uses the same no-replace rename. |
 | `config.toml` will not parse | A loud, line-numbered warning; the warning channel degrades to stderr and **every verb still works**. |
 | A warning backend hangs | Killed after `timeout_secs`; the operation is unaffected and the exit code unchanged. |
 | The derived index cannot be written | Reported on stderr; the operation succeeds and the exit code is unchanged. `status` then shows the index as stale. |
-| The derived index is corrupt, damaged, or from a newer qshelf | Plain `reindex` replaces an unreadable file and upgrades a mismatched schema (said out loud); `--drop` forces it. A ledger another process holds (busy/locked) is refused and never unlinked. No byte of payload is involved. |
+| The derived index is corrupt, damaged, or from a newer qshelf | Plain `reindex` replaces a file SQLite calls not-a-database or corrupt and upgrades a mismatched schema (said out loud); `--drop` forces it. A ledger another process holds (busy/locked), or one that cannot be read for another reason (permission, I/O, full disk), is refused and never unlinked — `--drop` included. Its journal and WAL go with it. No byte of payload is involved. |
 | The warning channel fails | A loud line saying THE QUARANTINE ITSELF SUCCEEDED. Exit code unchanged, vault unchanged. |
 | Two lanes act on one item | One wins. The losers are told what happened and where the item went, rather than handed an ENOENT. Nothing is merged, nothing is lost. |
 
@@ -289,8 +319,10 @@ means nothing between threads of one process.
   abort.
 - **Integration tests** drive the real binary through a harness
   (`tests/common/mod.rs`) that owns a uniquely named base directory and never
-  touches anything outside it. Bases live on tmpfs (`/dev/shm`) where one
-  exists — which also provides a genuine cross-device `EXDEV` test — else in
-  a `.qshelf-it-bases` sibling of the checkout. Never under temp or inside
-  the repository: both are refused by law.
+  touches anything outside it. Vault bases live in the user cache directory
+  (`qshelf-it-bases`; `QSHELF_IT_BASE` overrides) — never on tmpfs, under
+  temp or inside a repository, all refused by law. Cross-device tests put the
+  source workspace on `/dev/shm` where it exists, which provides a genuine
+  `EXDEV`. `QSHELF_TEST_FILESYSTEM` exercises the filesystem law; it is
+  honoured only for types the law refuses or warns about.
 - **Concurrency tests** spawn real processes.

@@ -22,6 +22,47 @@ pub const ROOT_ENV: &str = "QSHELF_ROOT";
 /// it can never switch a built-in law off.
 pub const DENY_ENV: &str = "QSHELF_DENY_PREFIXES";
 
+/// Test/diagnostic hook: report this filesystem type for the vault root
+/// instead of asking the OS, so the filesystem law can be exercised end to
+/// end without a FAT stick or a tmpfs. **It can only make qshelf more
+/// careful:** it is honoured only when it names a filesystem the law
+/// refuses or warns about (FAT family, RAM-backed, network or passthrough),
+/// so no value of it can talk qshelf into trusting a filesystem.
+pub const TEST_FILESYSTEM_ENV: &str = "QSHELF_TEST_FILESYSTEM";
+
+/// How long a losing lane waits for a racing rename to finish before it
+/// believes what it sees: `SETTLE_POLLS` checks `SETTLE_INTERVAL` apart.
+/// A cross-directory Windows rename unlinks before it links, and the macOS
+/// and Windows claim dance briefly leaves an empty placeholder, so for a
+/// moment both sides of a won race can look intact.
+const SETTLE_POLLS: u32 = 20;
+const SETTLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Poll `done` through the settle window; whether it became true.
+fn settle(mut done: impl FnMut() -> bool) -> bool {
+    for _ in 0..SETTLE_POLLS {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(SETTLE_INTERVAL);
+    }
+    done()
+}
+
+/// The filesystem type the vault law judges `path` by.
+fn vault_filesystem(path: &Path) -> Option<String> {
+    if let Some(forced) = std::env::var_os(TEST_FILESYSTEM_ENV) {
+        let forced = forced.to_string_lossy().into_owned();
+        if crate::platform::is_fat_family(&forced)
+            || crate::platform::is_ram_backed(&forced)
+            || crate::platform::is_network_or_virtual(&forced)
+        {
+            return Some(forced);
+        }
+    }
+    crate::platform::filesystem_name(path)
+}
+
 /// The strong, versioned sentinel that marks a directory as a qshelf vault.
 ///
 /// Adoption of a NON-EMPTY directory requires this file and nothing else.
@@ -167,6 +208,60 @@ impl Vault {
     /// safe, is not a home directory, and is either absent, empty, or already
     /// recognisably a vault.
     pub(crate) fn check_root_is_adoptable(&self) -> Result<()> {
+        self.adoptability().map(|_| ())
+    }
+
+    /// Where a vault may live, and what it may not be created on.
+    ///
+    /// F2: the filesystem law (FAT family; RAM-backed) is ENFORCED only when
+    /// this command would create the vault — root absent or empty. v0.5.0
+    /// enforced it on every open, so a vault a 0.4.x qshelf had already
+    /// filled on an exFAT stick could no longer even be restored from. An
+    /// existing vault on such a filesystem gets a loud warning instead, and
+    /// every verb keeps working: refusing to hand back what is already
+    /// shelved protects nothing.
+    fn filesystem_law(&self, canonical: &Path, creating: bool) -> Result<Vec<String>> {
+        let mut warnings = Vec::new();
+        let Some(fs_name) = vault_filesystem(canonical) else {
+            return Ok(warnings);
+        };
+        let hazard = if crate::platform::is_fat_family(&fs_name) {
+            Some(format!(
+                "a filesystem of type {fs_name}, which has no access control lists and no \
+                 stable file identity — use NTFS, ext4, APFS or another ACL-capable filesystem"
+            ))
+        } else if crate::platform::is_ram_backed(&fs_name) {
+            Some(format!(
+                "a filesystem of type {fs_name}, which is held in memory and emptied at the \
+                 next reboot — a vault there is a deletion with extra steps"
+            ))
+        } else {
+            None
+        };
+        match hazard {
+            Some(why) if creating => {
+                return Err(Error::refused(laws::VAULT_FILESYSTEM, &self.root)
+                    .with_detail(format!("the vault would live on {why}")));
+            }
+            Some(why) => warnings.push(format!(
+                "THIS VAULT LIVES ON {why}. qshelf no longer creates vaults there; this one \
+                 already exists, so every verb still works — restore or move its items to a \
+                 vault on a suitable filesystem"
+            )),
+            None if creating && crate::platform::is_network_or_virtual(&fs_name) => {
+                warnings.push(format!(
+                    "creating the vault on a mount of type {fs_name}: the type name does not say what \
+                     really stores the bytes (a Windows-drive or FUSE mount may be FAT/exFAT \
+                     underneath, which qshelf cannot see from here). Check it is an \
+                     ACL-capable filesystem; `qshelf doctor` reports it too"
+                ));
+            }
+            None => {}
+        }
+        Ok(warnings)
+    }
+
+    fn adoptability(&self) -> Result<Vec<String>> {
         // Structural refusals first — these hold no matter what the directory
         // contains, because they are about WHERE a vault may live at all.
         if self.root.parent().is_none() {
@@ -222,20 +317,6 @@ impl Vault {
                 .with_detail(format!("it is inside the repository at {}", repo.display())));
         }
 
-        // FAT-family filesystems (the USB-stick default) have neither ACLs
-        // nor stable file indexes: the two guarantees the vault rests on
-        // cannot be kept there (ADR 0009). Asked on the canonical path so
-        // a not-yet-created root resolves to the volume it would land on.
-        if let Some(fs_name) = crate::platform::filesystem_name(&canonical)
-            && crate::platform::is_fat_family(&fs_name)
-        {
-            return Err(Error::refused(laws::VAULT_FILESYSTEM, &self.root).with_detail(
-                format!(
-                    "the vault would live on a {fs_name} filesystem — use NTFS, ext4, APFS or another ACL-capable filesystem"
-                ),
-            ));
-        }
-
         // A dangling parent symlink reaches `create_dir_all` and surfaces a raw
         // `File exists (os error 17)`. Safe, but off-contract: this codebase's
         // rule is that a refusal cites the law it enforces.
@@ -252,21 +333,24 @@ impl Vault {
             );
         }
 
-        let entries = match fs::read_dir(&self.root) {
-            // Absent: we are about to create it, which is fine.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(Error::io(format!("reading {}", self.root.display()), e)),
-            Ok(entries) => entries,
-        };
-
         let mut names = Vec::new();
-        for entry in entries {
-            let entry = entry.ctx(format!("reading an entry of {}", self.root.display()))?;
-            names.push(entry.file_name().to_string_lossy().into_owned());
+        match fs::read_dir(&self.root) {
+            // Absent: we are about to create it.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::io(format!("reading {}", self.root.display()), e)),
+            Ok(entries) => {
+                for entry in entries {
+                    let entry =
+                        entry.ctx(format!("reading an entry of {}", self.root.display()))?;
+                    names.push(entry.file_name().to_string_lossy().into_owned());
+                }
+            }
         }
-        if names.is_empty() {
-            // Empty: ours to make into a vault.
-            return Ok(());
+        // Absent or empty: this command would CREATE the vault.
+        let creating = names.is_empty();
+        let warnings = self.filesystem_law(&canonical, creating)?;
+        if creating {
+            return Ok(warnings);
         }
 
         // A NON-EMPTY directory is adopted only on strong evidence.
@@ -277,7 +361,7 @@ impl Vault {
         // it to 0700, create five entries in it, and add qshelf's DDL to an
         // unrelated SQLite file. One familiar name is not proof.
         if names.iter().any(|n| n == SENTINEL_FILE) {
-            return self.check_sentinel(&canonical);
+            return self.check_sentinel(&canonical).map(|()| warnings);
         }
 
         // Vaults created before v0.2.1 have no sentinel, and refusing them all
@@ -302,7 +386,7 @@ impl Vault {
                 .is_ok_and(|m| m.is_dir())
         });
         if index_is_a_file && states_are_directories {
-            return Ok(());
+            return Ok(warnings);
         }
 
         Err(
@@ -373,7 +457,8 @@ impl Vault {
     }
 
     fn ensure_layout(&mut self) -> Result<()> {
-        self.check_root_is_adoptable()?;
+        let warnings = self.adoptability()?;
+        self.warnings.extend(warnings);
         self.ensure_dir(&self.root.clone())?;
         for state in State::ALL {
             self.ensure_dir(&self.root.join(state.dir_name()))?;
@@ -412,16 +497,15 @@ impl Vault {
 
         // README.md and INDEX.md are never rewritten if present — they may
         // carry an operator's own notes and a ledger we must not touch.
+        //
+        // F5: created with O_EXCL. The old `if !exists { fs::write }` let two
+        // first runs race: the second's truncating write could wipe a row the
+        // first had already appended. The loser now finds the file and leaves
+        // it alone.
         let index = self.index_path();
-        if !index.exists() {
-            fs::write(&index, DEFAULT_INDEX).ctx(format!("creating {}", index.display()))?;
-            self.restrict_file(&index)?;
-        }
+        self.create_if_absent(&index, DEFAULT_INDEX)?;
         let readme = self.root.join("README.md");
-        if !readme.exists() {
-            fs::write(&readme, DEFAULT_README).ctx(format!("creating {}", readme.display()))?;
-            self.restrict_file(&readme)?;
-        }
+        self.create_if_absent(&readme, DEFAULT_README)?;
 
         if in_git_repo(&self.root) {
             self.warnings.push(format!(
@@ -430,6 +514,19 @@ impl Vault {
             ));
         }
         Ok(())
+    }
+
+    /// Write `contents` to a NEW owner-only file at `path`; an existing file
+    /// (or anything else at the name) is left exactly as it is.
+    fn create_if_absent(&self, path: &Path, contents: &str) -> Result<()> {
+        use std::io::Write as _;
+        match crate::platform::create_file_excl_owner_only(path) {
+            Ok(mut file) => file
+                .write_all(contents.as_bytes())
+                .ctx(format!("writing {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(Error::io(format!("creating {}", path.display()), e)),
+        }
     }
 
     /// Create the directory 0700 if missing; tighten it if it exists with bits
@@ -463,11 +560,6 @@ impl Vault {
             }
             Err(e) => Err(Error::io(format!("stat {}", path.display()), e)),
         }
-    }
-
-    fn restrict_file(&self, path: &Path) -> Result<()> {
-        crate::platform::set_owner_only(path, false)
-            .ctx(format!("restricting {} to 0600", path.display()))
     }
 
     pub fn root(&self) -> &Path {
@@ -618,22 +710,7 @@ impl Vault {
     pub fn move_to(&self, item: &Item, state: State) -> Result<Item> {
         let dest = self.state_dir(state).join(&item.name);
         if dest.exists() {
-            // Two readings of the same fact. If the source is gone, another
-            // lane simply got here first. If BOTH exist as real items (both
-            // carry manifests), two different items share a name, which is
-            // a real hazard and keeps the blunter message. A destination
-            // with no manifest is a racing lane's claim placeholder, not a
-            // second item — explain the race instead (measured on macOS
-            // and Windows, where the placeholder made losers report a
-            // merge that never existed).
-            let dest_is_real_item = dest.join("MANIFEST.md").exists();
-            if item.dir.exists() && dest_is_real_item {
-                return Err(Error::env(format!(
-                    "{} already exists — refusing to merge two items",
-                    dest.display()
-                )));
-            }
-            return Err(Error::env(self.explain_vanished(item, state)));
+            return Err(Error::env(self.explain_occupied(item, state, &dest)));
         }
         // Q4: fd-relative (Unix) between the two held state directories,
         // so a swapped state-dir component cannot redirect the move; and
@@ -653,14 +730,7 @@ impl Vault {
                 dir: dest,
             }),
             Ok((crate::platform::RenameOutcome::Occupied, _)) => {
-                if item.dir.exists() && dest.join("MANIFEST.md").exists() {
-                    Err(Error::env(format!(
-                        "{} already exists — refusing to merge two items",
-                        dest.display()
-                    )))
-                } else {
-                    Err(Error::env(self.explain_vanished(item, state)))
-                }
+                Err(Error::env(self.explain_occupied(item, state, &dest)))
             }
             Ok((crate::platform::RenameOutcome::CrossDevice, _)) => Err(Error::env(format!(
                 "{} and {} are on different filesystems — state directories share one by construction, so one of them was replaced",
@@ -679,15 +749,7 @@ impl Vault {
                 // momentarily intact — so give the winner a brief settle
                 // window before reporting the raw error. Only a failure
                 // that stays unexplained through the window is ours.
-                let mut settled = false;
-                for _ in 0..20 {
-                    if !item.dir.exists() || dest.join("MANIFEST.md").exists() {
-                        settled = true;
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                if settled {
+                if settle(|| !item.dir.exists() || dest.join("MANIFEST.md").exists()) {
                     Err(Error::env(self.explain_vanished(item, state)))
                 } else {
                     Err(Error::io(
@@ -697,6 +759,45 @@ impl Vault {
                 }
             }
         }
+    }
+
+    /// Why the destination of a state change is occupied, read-only.
+    ///
+    /// Three readings. Both sides real items (both carry a manifest): two
+    /// different items share a name — refuse to merge. The source gone:
+    /// another lane got there first — explain the race. A destination with
+    /// no manifest while the source is still here: during a racing lane's
+    /// rename that is its claim placeholder (macOS and Windows build one),
+    /// so the race is given the settle window to resolve; F4: if the source
+    /// is STILL here afterwards, the directory is not a race at all, and
+    /// the move is refused naming it. v0.5.0 reported that case as "already
+    /// moved", telling the operator a move had happened that had not.
+    fn explain_occupied(&self, item: &Item, intended: State, dest: &Path) -> String {
+        let merge = || {
+            format!(
+                "{} already exists — refusing to merge two items",
+                dest.display()
+            )
+        };
+        if item.dir.exists() && dest.join("MANIFEST.md").exists() {
+            return merge();
+        }
+        settle(|| !item.dir.exists() || dest.join("MANIFEST.md").exists());
+        if !item.dir.exists() {
+            return self.explain_vanished(item, intended);
+        }
+        if dest.join("MANIFEST.md").exists() {
+            return merge();
+        }
+        format!(
+            "{} is occupied by a directory with no MANIFEST.md, and {} is still in {}/ — \
+             refusing to move it there. Nothing was changed. Inspect {} by hand: qshelf did \
+             not make it and will not move anything onto it",
+            dest.display(),
+            item.name,
+            item.state.dir_name(),
+            dest.display()
+        )
     }
 
     /// If `e` was caused by the item's directory disappearing mid-operation,
@@ -874,6 +975,83 @@ qshelf never rewrites it.*
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch_vault(name: &str) -> (Vault, PathBuf) {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join("target/vault-unit-tests")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for state in State::ALL {
+            fs::create_dir_all(root.join(state.dir_name())).unwrap();
+        }
+        (Vault::at_root(root.clone()), root)
+    }
+
+    /// F4: a manifest-less directory at the destination while the item is
+    /// still in place is NOT a won race. After the settle window it is
+    /// refused by name, and nothing moves.
+    #[test]
+    fn an_occupant_without_a_manifest_is_refused_after_the_settle_window() {
+        let (vault, root) = scratch_vault("f4-occupant");
+        let item = Item {
+            name: "2026-12-10_x_t_01".into(),
+            state: State::Inbox,
+            dir: root.join("inbox/2026-12-10_x_t_01"),
+        };
+        fs::create_dir_all(item.dir.join("payload")).unwrap();
+        fs::write(item.manifest_path(), "- original path: /x\n").unwrap();
+        fs::create_dir_all(root.join("held/2026-12-10_x_t_01")).unwrap();
+        let started = std::time::Instant::now();
+        let err = vault.move_to(&item, State::Held).unwrap_err().to_string();
+        let waited = started.elapsed();
+        assert!(err.contains("no MANIFEST.md"), "{err}");
+        assert!(!err.contains("already in"), "{err}");
+        assert!(item.dir.exists(), "nothing moved");
+        assert!(
+            waited >= SETTLE_INTERVAL * SETTLE_POLLS,
+            "the settle window ran in full ({waited:?})"
+        );
+    }
+
+    /// The other half of the window: a racing lane that finishes inside it
+    /// is reported as the race it was.
+    #[test]
+    fn a_race_that_resolves_inside_the_settle_window_is_explained() {
+        let (vault, root) = scratch_vault("f4-race");
+        let item = Item {
+            name: "2026-12-10_x_t_02".into(),
+            state: State::Inbox,
+            dir: root.join("inbox/2026-12-10_x_t_02"),
+        };
+        fs::create_dir_all(&item.dir).unwrap();
+        let placeholder = root.join("held/2026-12-10_x_t_02");
+        fs::create_dir_all(&placeholder).unwrap();
+        // The "winner" completes its move 50 ms in: well inside 200 ms.
+        let (src, dst) = (item.dir.clone(), placeholder.clone());
+        let winner = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            fs::remove_dir(&dst).unwrap();
+            fs::rename(&src, &dst).unwrap();
+            fs::write(dst.join("MANIFEST.md"), "- original path: /x\n").unwrap();
+        });
+        let err = vault.move_to(&item, State::Held).unwrap_err().to_string();
+        winner.join().unwrap();
+        assert!(err.contains("already in held/"), "{err}");
+    }
+
+    /// F5: a second first-run never truncates an INDEX.md the first wrote.
+    #[test]
+    fn creating_the_index_never_overwrites_one_that_appeared() {
+        let (vault, root) = scratch_vault("f5-index");
+        let index = root.join("INDEX.md");
+        fs::write(&index, "| row the other lane wrote |\n").unwrap();
+        vault.create_if_absent(&index, DEFAULT_INDEX).unwrap();
+        assert_eq!(
+            fs::read_to_string(&index).unwrap(),
+            "| row the other lane wrote |\n"
+        );
+    }
 
     #[test]
     fn slugs_are_path_safe_and_bounded() {

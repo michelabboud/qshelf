@@ -1,53 +1,27 @@
-# winget manifest for qshelf — TEMPLATE (singleton manifest).
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.1.9.0.schema.json
 #
-# Publication needs a PR to microsoft/winget-pkgs by the package owner;
-# this file is kept in-repo so a release only has to fill the three
-# placeholders below:
+# winget manifest for qshelf — TEMPLATE, multi-file format: this version
+# manifest, the installer manifest (michelabboud.qshelf.installer.yaml) and
+# the default-locale manifest (michelabboud.qshelf.locale.en-US.yaml).
+# winget-pkgs no longer accepts the single-file "singleton" format.
 #
-#   1. `PackageVersion` — the release version, without the `v`.
-#   2. `InstallerUrl` — follows PackageVersion; keep them in step.
-#   3. `InstallerSha256` — the qshelf-<version>-x86_64-windows.zip line
-#      of that release's SHA256SUMS, quoted. The all-zero digest fails
-#      closed: winget refuses the download until a real value replaces it.
+# RELEASE STEP — publication is a PR to microsoft/winget-pkgs by the package
+# owner, adding these three files under
+# manifests/m/michelabboud/qshelf/<version>/. Before submitting, fill every
+# line marked PLACEHOLDER, in all three files, for the release:
 #
-# The release zip nests its payload under a
-# `qshelf-<version>-x86_64-windows\` folder (exactly like the tarballs
-# nest theirs), so the installer is declared as a zip with a NESTED
-# portable installer naming that exact exe path — submitting the zip
-# itself as the portable executable installs nothing runnable.
-# If winget-pkgs now requires the multi-file split
-# (version/installer/locale) rather than this singleton, split these
-# keys accordingly at submission time; the placeholders stay the same.
-# Vaults Windows-side belong on NTFS (or ReFS) — see README.
+#   1. `PackageVersion` (all three files) — the release version, no `v`.
+#   2. `InstallerUrl` and `RelativeFilePath` (installer manifest) — they
+#      carry the version too; keep them in step with PackageVersion.
+#   3. `InstallerSha256` (installer manifest) — the
+#      qshelf-<version>-x86_64-windows.zip line of that release's
+#      SHA256SUMS. The all-zero digest is deliberate and fails closed:
+#      winget refuses the download until a real value replaces it.
+#
+# Validate the filled set with `winget validate --manifest <dir>` (and
+# `winget install --manifest <dir>` in a sandbox) before opening the PR.
 PackageIdentifier: michelabboud.qshelf
 PackageVersion: 0.5.0 # PLACEHOLDER — bump with each release
-PackageName: qshelf
-Publisher: Michel Abboud
-Author: Michel Abboud
-License: MIT
-LicenseUrl: https://github.com/michelabboud/qshelf/blob/main/LICENSE
-ShortDescription: Quarantine files instead of deleting them
-Description: >-
-  qshelf sets files aside in a quarantine vault instead of deleting them:
-  validated first, moved atomically where the platform allows, recorded
-  in a signed-off manifest, and restorable by construction. Deletion is
-  a separate verb that refuses without a written attestation.
-Homepage: https://github.com/michelabboud/qshelf
-ReleaseNotesUrl: https://github.com/michelabboud/qshelf/blob/main/CHANGELOG.md
-Tags:
-  - quarantine
-  - safety
-  - cli
 DefaultLocale: en-US
-ManifestType: singleton
+ManifestType: version
 ManifestVersion: 1.9.0
-Installers:
-  - Architecture: x64
-    InstallerType: zip
-    NestedInstallerType: portable
-    Scope: user
-    InstallerUrl: https://github.com/michelabboud/qshelf/releases/download/v0.5.0/qshelf-0.5.0-x86_64-windows.zip # PLACEHOLDER — keep the version in step with PackageVersion
-    InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000" # PLACEHOLDER
-    NestedInstallerFiles:
-      - RelativeFilePath: qshelf-0.5.0-x86_64-windows\qshelf.exe # PLACEHOLDER — keep the version in step
-        PortableCommandAlias: qshelf.exe

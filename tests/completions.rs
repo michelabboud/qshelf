@@ -94,7 +94,76 @@ fn man_refuses_to_overwrite_an_existing_page() {
     let out = vault.run(["man", dir.to_str().unwrap()]);
     assert_eq!(out.code, 1, "stderr:\n{}", out.stderr);
     assert!(out.stderr.contains("qshelf.1"), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("--force"),
+        "the refusal names the way out:\n{}",
+        out.stderr
+    );
     assert_eq!(std::fs::read(&page).unwrap(), before);
+}
+
+fn dir_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn man_refuses_before_writing_anything_when_one_page_exists() {
+    let vault = TestVault::new("man-partial");
+    let dir = vault.work.join("man1");
+    std::fs::create_dir_all(&dir).unwrap();
+    // One page from somewhere else, late in the set.
+    std::fs::write(dir.join("qshelf-reindex.1"), "not ours").unwrap();
+    let out = vault.run(["man", dir.to_str().unwrap()]);
+    assert_eq!(out.code, 1, "stderr:\n{}", out.stderr);
+    assert_eq!(
+        dir_names(&dir),
+        vec!["qshelf-reindex.1".to_string()],
+        "a refused run must not leave a partial set (or a staging directory) behind"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("qshelf-reindex.1")).unwrap(),
+        "not ours"
+    );
+}
+
+#[test]
+fn man_force_regenerates_the_whole_set_without_leftovers() {
+    let vault = TestVault::new("man-force");
+    let dir = vault.work.join("man1");
+    vault.run(["man", dir.to_str().unwrap()]).assert_ok();
+    let pages = dir_names(&dir);
+    let fresh = std::fs::read(dir.join("qshelf.1")).unwrap();
+    std::fs::write(dir.join("qshelf.1"), "stale page from an old release").unwrap();
+
+    let out = vault.run(["man", "--force", dir.to_str().unwrap()]);
+    out.assert_ok();
+    assert_eq!(std::fs::read(dir.join("qshelf.1")).unwrap(), fresh);
+    assert_eq!(
+        dir_names(&dir),
+        pages,
+        "the same set, and no staging directory left"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn man_force_replaces_a_symlinked_page_without_following_it() {
+    let vault = TestVault::new("man-force-link");
+    let dir = vault.work.join("man1");
+    std::fs::create_dir_all(&dir).unwrap();
+    let victim = vault.write("victim.txt", "must survive");
+    common::make_symlink(&victim, dir.join("qshelf.1"));
+    vault
+        .run(["man", "--force", dir.to_str().unwrap()])
+        .assert_ok();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "must survive");
+    let meta = std::fs::symlink_metadata(dir.join("qshelf.1")).unwrap();
+    assert!(meta.is_file(), "the page replaced the link itself");
 }
 
 #[test]

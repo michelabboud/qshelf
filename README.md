@@ -105,15 +105,19 @@ filesystem primitives, and they differ per OS ([ADR 0009](docs/adr/0009-platform
 superseding the Windows refusal in ADR 0007). Linux gets the kernel-atomic
 `renameat2(RENAME_NOREPLACE)` move. macOS and other Unixes take the
 claim-and-verify fallback (an `O_EXCL` claim held open and re-verified,
-not atomic). Windows takes a `CREATE_NEW` claim moved into place with
-`MoveFileEx` — fail-safe rather than atomic — with identity from volume
-serial + file index, owner-only access from an inheritance-blocked DACL
-instead of `0700`/`0600`, and a wider parent-swap window because Win32 has
-no handle-relative rename. Every move reports which tier it used. CI runs
+not atomic). Windows renames through an exclusively held handle without
+replace, which the filesystem refuses atomically when the name is taken,
+with identity from
+volume serial + 128-bit file id, owner-only access from an
+inheritance-blocked DACL instead of `0700`/`0600` (on the vault and on
+every payload in it), and deletion through held, identity-checked handles
+([ADR 0013](docs/adr/0013-windows-acts-through-held-handles.md)). Every
+move reports which tier it used. CI runs
 the full suite on all three OSes (debug and release), and the release
 publishes Linux x86_64, macOS arm64 + x86_64, and Windows x86_64 artifacts.
-On any OS, a vault root on a FAT-family filesystem is refused before
-anything is created (law `vault-filesystem-unsupported`): FAT/exFAT has
+On any OS, a new vault on a FAT-family or RAM-backed filesystem is
+refused before anything is created (law `vault-filesystem-unsupported`;
+an existing vault there warns and keeps working): FAT/exFAT has
 neither the file indexes nor the ACLs the guarantees rest on, and the
 probe asks about the deepest existing ancestor, so a not-yet-created
 root is judged by the volume it would land on. On Windows the vault
