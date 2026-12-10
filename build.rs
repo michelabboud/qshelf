@@ -4,8 +4,9 @@
 //! registry policy happens to be on. With it, this process opts in
 //! regardless of the policy (`qshelf doctor` reports the policy as a
 //! warning for other tools). MSVC only: the GNU linker has no
-//! `/MANIFESTINPUT`. Test binaries are intentionally not given the
-//! argument — only the shipped binary opts in.
+//! `/MANIFESTINPUT`. `rustc-link-arg-bins` also reaches the
+//! `bin "qshelf" test` harness; that is harmless (the longPathAware
+//! setting only widens what paths the test process may open).
 
 use std::path::Path;
 
@@ -32,6 +33,12 @@ fn main() {
     std::fs::write(&manifest_path, MANIFEST).expect("writing the long-path manifest");
 
     // Quoted: an OUT_DIR under a profile path with spaces must survive.
+    // /MANIFEST:EMBED rides along: rustc passes it for the shipped
+    // binary (whose generated manifest then merges with ours), but NOT
+    // for the `bin "qshelf" test` harness — and the linker rejects
+    // /MANIFESTINPUT without it (LNK1220, seen on windows-latest CI).
+    // Repeating /MANIFEST:EMBED on the shipped binary is harmless.
+    println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
     println!(
         "cargo:rustc-link-arg-bins=/MANIFESTINPUT:\"{}\"",
         manifest_path.display()
