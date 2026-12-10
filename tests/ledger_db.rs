@@ -366,3 +366,90 @@ fn stable(output: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+/// F9: `--drop` used to skip the busy check and unlink a ledger another
+/// process held. It must refuse and leave the file alone.
+#[test]
+fn reindex_drop_never_deletes_a_busy_ledger() {
+    let vault = TestVault::new("ledger-drop-busy");
+    populate(&vault);
+    vault.run(["reindex"]).assert_ok();
+    let holder = rusqlite::Connection::open(db_path(&vault)).unwrap();
+    holder.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+    let out = vault.run(["reindex", "--drop"]);
+    assert_ne!(out.code, 0, "a busy ledger is not dropped: {}", out.stdout);
+    assert!(out.stderr.contains("busy"), "{}", out.stderr);
+    assert!(db_path(&vault).exists(), "the held ledger is still there");
+
+    holder.execute_batch("ROLLBACK;").unwrap();
+    drop(holder);
+    vault.run(["reindex", "--drop"]).assert_ok();
+}
+
+/// F9: the rollback journal goes with the database, or a stale one is a
+/// hot journal beside the rebuilt file.
+#[test]
+fn reindex_drop_removes_the_journal_with_the_database() {
+    let vault = TestVault::new("ledger-drop-journal");
+    populate(&vault);
+    vault.run(["reindex"]).assert_ok();
+    let journal = vault.root.join("ledger.db-journal");
+    std::fs::write(&journal, b"").unwrap();
+    vault.run(["reindex", "--drop"]).assert_ok();
+    assert!(!journal.exists(), "the journal was left behind");
+}
+
+/// Review test gap: incremental reindex must refresh a row whose manifest
+/// changed without changing size or mtime (a same-size edit with the mtime
+/// put back), and one whose item changed state.
+#[test]
+fn incremental_reindex_refreshes_a_same_size_edit_and_a_state_change() {
+    let vault = TestVault::new("ledger-incremental");
+    vault.write("a.txt", "a");
+    vault.write("b.txt", "b");
+    vault.run(["put", "a.txt", "--reason", "first"]).assert_ok();
+    vault
+        .run(["put", "b.txt", "--reason", "second"])
+        .assert_ok();
+    vault.run(["reindex"]).assert_ok();
+    let items = vault.items("inbox");
+    let (edited, moved) = (items[0].clone(), items[1].clone());
+
+    // Same-size edit, mtime restored: "first" becomes "FIRST".
+    let manifest = vault.item_dir("inbox", &edited).join("MANIFEST.md");
+    let mtime = std::fs::metadata(&manifest).unwrap().modified().unwrap();
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let changed = text.replace("- reason: first", "- reason: FIRST");
+    assert_eq!(changed.len(), text.len());
+    std::fs::write(&manifest, changed).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&manifest)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    // Moved by hand, as a crash between the move and the ledger write
+    // leaves it: `hold` would update the row itself and prove nothing.
+    std::fs::rename(
+        vault.item_dir("inbox", &moved),
+        vault.item_dir("held", &moved),
+    )
+    .unwrap();
+
+    let out = vault.run(["reindex"]);
+    out.assert_ok();
+    let db = rusqlite::Connection::open(db_path(&vault)).unwrap();
+    let reason: String = db
+        .query_row("SELECT reason FROM items WHERE item = ?1", [&edited], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(reason, "FIRST", "the same-size edit was refreshed");
+    let state: String = db
+        .query_row("SELECT state FROM items WHERE item = ?1", [&moved], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(state, "held", "the state change was refreshed");
+}

@@ -21,33 +21,41 @@ pub fn run(ctx: &Ctx, drop_file: bool) -> Result<()> {
     detail(style, "source", "the manifests on disk (the truth)");
     detail(style, "target", &path.display().to_string());
 
+    // F9: whatever else happens, a ledger another process holds is never
+    // deleted — `--drop` included — and one that cannot be read for a
+    // reason other than its content (permission, I/O, a full disk) is
+    // reported, not replaced.
+    match ledger::Ledger::schema_state(&path) {
+        ledger::SchemaState::Busy(msg) => {
+            // Unlinking it here would strand that writer on an unlinked
+            // inode while a second database appears at the path.
+            return Err(Error::env(format!(
+                "the ledger is busy ({msg}) — another qshelf process holds it; nothing was deleted, retry when it finishes"
+            )));
+        }
+        ledger::SchemaState::Unreadable(msg) => {
+            return Err(Error::env(format!(
+                "the ledger at {} cannot be read ({msg}) — that is not damage to the file, so \
+                 nothing was deleted; fix the cause (permissions, disk space, I/O) and run \
+                 `qshelf reindex` again",
+                path.display()
+            )));
+        }
+        _ => {}
+    }
+
     if drop_file && path.exists() {
         // Removing a derived artifact this tool created, by an explicit
         // literal path, as the sole destructive step — and one that costs
         // nothing, since the next lines rebuild it.
-        std::fs::remove_file(&path)
-            .map_err(|e| Error::io(format!("removing {}", path.display()), e))?;
+        remove_ledger(&path)?;
         detail(style, "dropped", "the existing file was deleted first");
-    } else if matches!(
-        ledger::Ledger::schema_state(&path),
-        ledger::SchemaState::Busy(_)
-    ) {
-        // Another process holds the ledger. Unlinking it here would
-        // strand that writer on an unlinked inode while a second
-        // database appears at the path — refuse and let it finish.
-        let ledger::SchemaState::Busy(msg) = ledger::Ledger::schema_state(&path) else {
-            unreachable!("just matched Busy")
-        };
-        return Err(Error::env(format!(
-            "the ledger is busy ({msg}) — another qshelf process holds it; nothing was deleted, retry when it finishes"
-        )));
     } else if let ledger::SchemaState::Damaged(why) = ledger::Ledger::schema_state(&path) {
         // Present but not readable as SQLite at all (truncated/corrupt):
         // this verb's header promises repair without --drop, and the
         // ledger is derived, so replace it here rather than failing at
         // Ledger::open below with instructions to run this same verb.
-        std::fs::remove_file(&path)
-            .map_err(|e| Error::io(format!("removing {}", path.display()), e))?;
+        remove_ledger(&path)?;
         detail(
             style,
             "damaged",
@@ -59,8 +67,7 @@ pub fn run(ctx: &Ctx, drop_file: bool) -> Result<()> {
         // The ledger is derived (ADR 0004): a schema upgrade drops and
         // rebuilds it rather than sending the operator to do by hand what
         // this verb exists to do.
-        std::fs::remove_file(&path)
-            .map_err(|e| Error::io(format!("removing {}", path.display()), e))?;
+        remove_ledger(&path)?;
         detail(
             style,
             "schema",
@@ -111,5 +118,22 @@ pub fn run(ctx: &Ctx, drop_file: bool) -> Result<()> {
             path.display()
         ))
     );
+    Ok(())
+}
+
+/// Remove the derived ledger and its SQLite sidecars (rollback journal,
+/// WAL, shared-memory index). F9: v0.5.0 removed only the database, and a
+/// leftover `-journal` beside the rebuilt file is a hot journal SQLite
+/// would try to replay into it. Each is an explicit literal path this tool
+/// created; an absent sidecar is not an error.
+fn remove_ledger(path: &std::path::Path) -> Result<()> {
+    std::fs::remove_file(path).map_err(|e| Error::io(format!("removing {}", path.display()), e))?;
+    for sidecar in ledger::sidecar_paths(path) {
+        match std::fs::remove_file(&sidecar) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::io(format!("removing {}", sidecar.display()), e)),
+        }
+    }
     Ok(())
 }
