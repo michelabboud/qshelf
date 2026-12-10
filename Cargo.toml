@@ -57,6 +57,17 @@ qshelf-os-windows = { path = "crates/qshelf-os-windows" }
 [dev-dependencies]
 rusqlite = { version = "0.43.0", features = ["bundled", "backup"] }
 
+# Windows tests hold files open with explicit share modes to force the
+# same failures a DACL deny was meant to force (deny ACEs proved
+# unreliable fixtures on admin-token runners). Same already-vetted
+# crate and version as qshelf-os-windows (report 0008) — no new crate
+# enters the tree.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }
+
 [profile.release]
 # A safety tool must not silently wrap an integer or skip a bounds check just
 # because it was built for speed.

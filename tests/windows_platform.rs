@@ -176,33 +176,66 @@ fn a_windows_legal_hostile_name_round_trips_and_quotes_in_powershell() {
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "x");
 }
 
-fn icacls(path: &std::path::Path, args: &[&str]) {
-    let status = std::process::Command::new("icacls")
-        .arg(path)
-        .args(args)
-        .status()
-        .expect("running icacls (test-only DACL tool)");
+/// A file held open by the test process with an exact share mode, so
+/// other opens fail with ERROR_SHARING_VIOLATION. This replaces DACL-deny
+/// fixtures: on CI's admin-token runners a deny ACE proved unreliable
+/// (the run could read through it), and a file-level `(D)` deny blocked
+/// the copy's own open instead of the later removal. Share-mode holds
+/// fail at exactly the operation under test, on any token.
+struct HeldFile(windows_sys::Win32::Foundation::HANDLE);
+
+impl Drop for HeldFile {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from CreateFileW in `hold_file` and is
+        // closed exactly once, here.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+fn hold_file(path: &std::path::Path, share_mode: u32) -> HeldFile {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` outlives the call; no security attributes or template.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            share_mode,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
     assert!(
-        status.success(),
-        "icacls {args:?} failed on {}",
-        path.display()
+        handle != INVALID_HANDLE_VALUE,
+        "holding {} failed: {}",
+        path.display(),
+        std::io::Error::last_os_error()
     );
+    HeldFile(handle)
 }
 
 /// Windows equivalent of q2 (`q2_an_unreadable_payload_also_refuses_the_deletion`):
-/// a payload the owner cannot read cannot be shown to be what was approved,
-/// so deletion is refused entirely. Deny Everyone read+traverse on the
-/// payload directory; WRITE_DAC stays with the owner so the fixture can be
-/// restored before asserting on the payload.
+/// a payload that cannot be read cannot be shown to be what was approved,
+/// so deletion is refused entirely. The payload file is held open with
+/// share mode 0, so qshelf's verify open fails with a sharing violation
+/// no matter what token it runs under.
 #[test]
-fn a_dacl_denied_payload_refuses_deletion_entirely() {
-    let vault = TestVault::new("win-q2-denied");
+fn a_held_payload_refuses_deletion_entirely() {
+    let vault = TestVault::new("win-q2-held");
     vault.write("a.txt", "the approved bytes");
     vault.run(["put", "a.txt", "--reason", "x"]).assert_ok();
     let item = vault.only_item("inbox");
 
     let payload = vault.item_dir("inbox", &item).join("payload");
-    icacls(&payload, &["/deny", "*S-1-1-0:(RX)"]);
+    let _hold = hold_file(&payload.join("a.txt"), 0);
 
     let out = vault.run([
         "close",
@@ -212,7 +245,7 @@ fn a_dacl_denied_payload_refuses_deletion_entirely() {
         "--approved",
         "Michel approved this on 2026-08-15",
     ]);
-    icacls(&payload, &["/remove:d", "*S-1-1-0"]);
+    drop(_hold);
 
     assert_ne!(
         out.code, 0,
@@ -228,20 +261,21 @@ fn a_dacl_denied_payload_refuses_deletion_entirely() {
 }
 
 /// Windows equivalent of r3: the forced cross-volume copy verifies and
-/// publishes, then removing the source fails. Both halves of the delete
-/// check are denied: DELETE on the source file AND FILE_DELETE_CHILD on
-/// its parent — either alone can be bypassed by the other, because
-/// DeleteFileW by path is authorized by file DELETE *or* parent
-/// FILE_DELETE_CHILD. MANIFEST.md must survive alongside the published
-/// payload — provenance never dies before its payload.
+/// publishes, then removing the source fails. The test holds the source
+/// open with share-read only: qshelf can still read and copy it, but
+/// DeleteFileW by path fails with a sharing violation. MANIFEST.md must
+/// survive alongside the published payload — provenance never dies
+/// before its payload.
 #[test]
 fn a_denied_source_removal_never_loses_the_manifest() {
     let vault = TestVault::new("win-r3-denied");
 
     let source = vault.work.join("precious.txt");
     std::fs::write(&source, "precious and published").unwrap();
-    icacls(&source, &["/deny", "*S-1-1-0:(D)"]);
-    icacls(&vault.work, &["/deny", "*S-1-1-0:(DC)"]);
+    let _hold = hold_file(
+        &source,
+        windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ,
+    );
 
     let out = vault
         .qshelf()
@@ -254,8 +288,7 @@ fn a_denied_source_removal_never_loses_the_manifest() {
         ])
         .output()
         .unwrap();
-    icacls(&vault.work, &["/remove:d", "*S-1-1-0"]);
-    icacls(&source, &["/remove:d", "*S-1-1-0"]);
+    drop(_hold);
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_ne!(
