@@ -424,14 +424,21 @@ fn doctor_names_the_ci_volume_ntfs() {
     let vault = TestVault::new("win-w2");
     vault.run(["status"]).assert_ok();
     let out = vault.run(["doctor"]);
+    // doctor's text renderer prints `  <label:<14> <check> — <detail>`,
+    // and a passing check's label is `ok` (src/cmd/doctor.rs).
     let line = out
         .stdout
         .lines()
-        .find(|l| l.contains("filesystem"))
+        .find(|l| l.contains("filesystem — "))
         .unwrap_or_else(|| panic!("no filesystem line:\n{}", out.stdout));
+    assert_eq!(
+        line.split_whitespace().next(),
+        Some("ok"),
+        "doctor must pass the vault's filesystem: {line}"
+    );
     assert!(
-        line.contains("pass") && line.contains("NTFS"),
-        "doctor must pass the vault's NTFS volume: {line}"
+        line.trim_end().ends_with("filesystem — NTFS"),
+        "doctor must name the vault's volume NTFS: {line}"
     );
 }
 
