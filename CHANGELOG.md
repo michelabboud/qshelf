@@ -32,8 +32,9 @@ of truth and the git tag derived from it.
   actually flush; identity uses the 128-bit file id; a mapped network drive
   is refused as a vault root like a UNC path; the owner-only check counts
   conditional allow entries.
-- The no-replace move is `MoveFileEx` without replace, reported as such;
-  the placeholder claim before it is gone.
+- The no-replace move renames through an exclusively held source handle
+  without replace, reported as such; the placeholder claim before it is
+  gone. Two lanes racing one item still get exactly one winner.
 - `install.ps1`: the user PATH keeps its `%VARIABLES%` and its
   `REG_EXPAND_SZ` type, TLS 1.2 is enabled on Windows PowerShell 5.1, the
   previous binary is kept as `qshelf.bak-<version>.exe`, a downgrade needs

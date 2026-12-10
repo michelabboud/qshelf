@@ -39,7 +39,7 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, OWNER_SECURITY_INFORMATION,
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-    UNPROTECTED_DACL_SECURITY_INFORMATION,
+    SetKernelObjectSecurity, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, COPY_FILE_COPY_SYMLINK, COPY_FILE_FAIL_IF_EXISTS, CREATE_NEW,
@@ -52,8 +52,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo,
     FileStandardInfo, FlushFileBuffers, GetDriveTypeW, GetFileAttributesW,
     GetFileInformationByHandle, GetFileInformationByHandleEx, GetFullPathNameW, GetVolumePathNameW,
-    MoveFileExW, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, SetFileAttributesW,
-    SetFileInformationByHandle, SetFileTime,
+    OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, SetFileAttributesW, SetFileInformationByHandle,
+    SetFileTime,
 };
 use windows_sys::Win32::System::WindowsProgramming::{DRIVE_REMOTE, GetComputerNameW};
 use windows_sys::core::PWSTR;
@@ -478,13 +478,78 @@ pub fn identity_at(parent: &DirHandle, name: &OsStr) -> io::Result<FileId> {
     identity_of_path(&parent.path.join(name))
 }
 
-fn move_ex(src: &Path, dst: &Path) -> io::Result<RenameOutcome> {
-    let (s, d) = (wide(src)?, wide(dst)?);
-    // SAFETY: both wide strings are NUL-terminated and outlive the call.
-    // No MOVEFILE_REPLACE_EXISTING: an occupied destination fails instead
-    // of being clobbered. No MOVEFILE_COPY_ALLOWED: a cross-volume move
-    // fails with ERROR_NOT_SAME_DEVICE instead of silently copying.
-    let ok = unsafe { MoveFileExW(s.as_ptr(), d.as_ptr(), 0) };
+/// Move `src` to `dst` refusing to replace anything at `dst`.
+pub fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<(RenameOutcome, NoReplaceMethod)> {
+    let (src_parent, src_name) = open_parent(src)?;
+    let (dst_parent, dst_name) = open_parent(dst)?;
+    rename_noreplace_at(&src_parent, &src_name, &dst_parent, &dst_name)
+}
+
+/// [`rename_noreplace`] with held parents.
+///
+/// The source is opened with DELETE access and WITHOUT `FILE_SHARE_DELETE`,
+/// so while this lane holds it no other lane can open it to rename it, and
+/// a lane that already holds it makes this open fail. The rename then goes
+/// through that handle (`FileRenameInfo`, `ReplaceIfExists = FALSE`): the
+/// filesystem checks that the destination name is free and renames under
+/// its own directory lock, so an occupied name is refused atomically
+/// ([`NoReplaceMethod::FilesystemNoReplace`]).
+///
+/// Holding the source is not optional. `MoveFileEx` opens its source
+/// sharing delete: two lanes can each open the same item, the first
+/// renames it into place, and the second then "renames" the same object
+/// onto the name it already has — which Windows reports as success, so
+/// both lanes win (measured on windows-latest, the racing-lanes test).
+pub fn rename_noreplace_at(
+    src_parent: &DirHandle,
+    src_name: &OsStr,
+    dst_parent: &DirHandle,
+    dst_name: &OsStr,
+) -> io::Result<(RenameOutcome, NoReplaceMethod)> {
+    let src = open_raw(
+        &src_parent.path.join(src_name),
+        DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+    )?;
+    let outcome = rename_by_handle(&src, &dst_parent.path.join(dst_name))?;
+    Ok((outcome, NoReplaceMethod::FilesystemNoReplace))
+}
+
+/// Rename the object `file` holds (opened with DELETE) to `dst`, never
+/// replacing anything there.
+fn rename_by_handle(file: &std::fs::File, dst: &Path) -> io::Result<RenameOutcome> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_RENAME_INFO, FileRenameInfo};
+    let mut name = wide(dst)?;
+    name.pop(); // FileNameLength counts the name without its NUL.
+    let name_bytes = name.len() * std::mem::size_of::<u16>();
+    let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    // The struct is variable-length: header, then the name and a NUL.
+    let size = offset + name_bytes + std::mem::size_of::<u16>();
+    let size_u32 = u32::try_from(size)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "the path is too long"))?;
+    let name_len = u32::try_from(name_bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "the path is too long"))?;
+    // u64 storage gives the 8-byte alignment the HANDLE field needs.
+    let mut buf = vec![0u64; size.div_ceil(std::mem::size_of::<u64>())];
+    let info = buf.as_mut_ptr() as *mut FILE_RENAME_INFO;
+    // SAFETY: `buf` is zeroed, suitably aligned and at least `size` bytes,
+    // which covers the header and `name.len() + 1` UTF-16 units starting
+    // at `FileName`; it outlives the call. RootDirectory stays null, so
+    // FileName is a full (verbatim) path, as std's own rename passes it.
+    let ok = unsafe {
+        (*info).Anonymous.ReplaceIfExists = 0;
+        (*info).FileNameLength = name_len;
+        let dst_units = std::ptr::addr_of_mut!((*info).FileName) as *mut u16;
+        std::ptr::copy_nonoverlapping(name.as_ptr(), dst_units, name.len());
+        SetFileInformationByHandle(
+            file.as_raw_handle() as HANDLE,
+            FileRenameInfo,
+            info as *const std::ffi::c_void,
+            size_u32,
+        )
+    };
     if ok != 0 {
         return Ok(RenameOutcome::Renamed);
     }
@@ -503,47 +568,29 @@ fn move_ex(src: &Path, dst: &Path) -> io::Result<RenameOutcome> {
     }
 }
 
-/// Move `src` to `dst` refusing to replace anything at `dst`.
-pub fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<(RenameOutcome, NoReplaceMethod)> {
-    let (src_parent, src_name) = open_parent(src)?;
-    let (dst_parent, dst_name) = open_parent(dst)?;
-    rename_noreplace_at(&src_parent, &src_name, &dst_parent, &dst_name)
-}
-
-/// [`rename_noreplace`] with held parents. `MoveFileEx` without
-/// `MOVEFILE_REPLACE_EXISTING` is a rename whose "is the name free?" check
-/// the filesystem makes under its own directory lock, so an occupied
-/// destination — taken a moment ago or now — is refused atomically and
-/// nothing is replaced ([`NoReplaceMethod::FilesystemNoReplace`]). The
-/// earlier `CREATE_NEW` placeholder dance proved nothing that call does
-/// not, and could leak its placeholder on an error path (review W9).
-pub fn rename_noreplace_at(
-    src_parent: &DirHandle,
-    src_name: &OsStr,
-    dst_parent: &DirHandle,
-    dst_name: &OsStr,
-) -> io::Result<(RenameOutcome, NoReplaceMethod)> {
-    let outcome = move_ex(
-        &src_parent.path.join(src_name),
-        &dst_parent.path.join(dst_name),
-    )?;
-    Ok((outcome, NoReplaceMethod::FilesystemNoReplace))
-}
-
 /// Plain rename under held parents, for state changes where the caller
-/// has already checked the destination is free.
+/// has already checked the destination is free. It goes through the same
+/// exclusively held source handle as [`rename_noreplace_at`] (a racing
+/// lane cannot rename the same object onto itself and report success),
+/// never replaces, and never copies across volumes.
 pub fn rename_at(
     src_parent: &DirHandle,
     src_name: &OsStr,
     dst_parent: &DirHandle,
     dst_name: &OsStr,
 ) -> io::Result<()> {
-    let src = src_parent.path.join(src_name);
     let dst = dst_parent.path.join(dst_name);
-    let (s, d) = (wide(&src)?, wide(&dst)?);
-    // SAFETY: wide strings outlive the call. No REPLACE_EXISTING and no
-    // COPY_ALLOWED: cross-volume state moves must fail, not silently copy.
-    check_bool(unsafe { MoveFileExW(s.as_ptr(), d.as_ptr(), 0) })
+    match rename_noreplace_at(src_parent, src_name, dst_parent, dst_name)?.0 {
+        RenameOutcome::Renamed => Ok(()),
+        RenameOutcome::Occupied => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", dst.display()),
+        )),
+        RenameOutcome::CrossDevice => Err(io::Error::new(
+            io::ErrorKind::CrossesDevices,
+            format!("{} is on another volume", dst.display()),
+        )),
+    }
 }
 
 /// Remove `name` inside `parent` — a file, a link, or a whole tree —
@@ -865,6 +912,11 @@ pub fn capture_security(path: &Path) -> io::Result<Option<String>> {
         OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
     )?;
+    dacl_sddl_of(&file).map(Some)
+}
+
+/// The DACL (with its control flags) of the object `file` holds, as SDDL.
+fn dacl_sddl_of(file: &std::fs::File) -> io::Result<String> {
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
     // SAFETY: out-pointers are valid; `sd` is LocalFree'd below.
     let rc = unsafe {
@@ -903,7 +955,39 @@ pub fn capture_security(path: &Path) -> io::Result<Option<String>> {
     }
     // SAFETY: the conversion succeeded, so `text` is a LocalAlloc'd
     // NUL-terminated string owned by us.
-    Ok(Some(unsafe { take_local_wide(text) }))
+    Ok(unsafe { take_local_wide(text) })
+}
+
+/// Mark an unprotected DACL as auto-inherited (`AI`, the control flag a
+/// file created in its folder carries). `SetSecurityInfo` merges the
+/// parent's inheritable entries but takes an ACL, not control bits
+/// (measured on windows-latest: the merged DACL came back without `AI`),
+/// so the merged DACL is written back with the flag through
+/// `SetKernelObjectSecurity`, which writes exactly the descriptor given
+/// and walks nothing. The flag is what lets a later change to the folder's
+/// DACL flow down to this entry as it does to its siblings.
+fn mark_auto_inherited(file: &std::fs::File) -> io::Result<()> {
+    let current = dacl_sddl_of(file)?;
+    let body = current
+        .strip_prefix("D:")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the entry has no DACL"))?;
+    let (flags, aces) = match body.find('(') {
+        Some(i) => body.split_at(i),
+        None => (body, ""),
+    };
+    if flags.contains('P') || flags.contains("AI") {
+        return Ok(());
+    }
+    let sd = LocalSd::from_sddl(&format!("D:AI{aces}"))?;
+    // SAFETY: `sd` is a valid descriptor that outlives the call; the
+    // handle (MAXIMUM_ALLOWED, so WRITE_DAC for the owner) is held.
+    check_bool(unsafe {
+        SetKernelObjectSecurity(
+            file.as_raw_handle() as HANDLE,
+            DACL_SECURITY_INFORMATION,
+            sd.0,
+        )
+    })
 }
 
 /// Hook 2b: put a [`capture_security`] record back on a restored entry.
@@ -925,28 +1009,45 @@ pub fn restore_security(path: &Path, record: &str) -> io::Result<()> {
         let (sddl, protected) = dacl_for_restore(record)?;
         let sd = LocalSd::from_sddl(&sddl)?;
         let file = open_for_dacl(path)?;
-        set_dacl_by_handle(&file, sd.dacl()?, protected)
+        set_dacl_by_handle(&file, sd.dacl()?, protected)?;
+        Ok::<_, io::Error>((file, protected))
     })();
-    let Err(e) = applied else {
-        return Ok(());
-    };
+    match applied {
+        Ok((_, true)) => Ok(()),
+        // The access is already right; only the flag is missing, so this
+        // is reported, never "fixed" by the reset below.
+        Ok((file, false)) => mark_auto_inherited(&file).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("its access was restored, but it could not be marked auto-inherited: {e}"),
+            )
+        }),
+        Err(e) => Err(reset_to_inherit(path, e)),
+    }
+}
+
+/// The fallback of [`restore_security`]: an empty, unprotected explicit
+/// DACL, so the entry inherits exactly what its destination passes down.
+/// Returns the error to report, naming what the entry was left with.
+fn reset_to_inherit(path: &Path, cause: io::Error) -> io::Error {
     let reset = (|| {
         let sd = LocalSd::from_sddl("D:")?;
         let file = open_for_dacl(path)?;
-        set_dacl_by_handle(&file, sd.dacl()?, false)
+        set_dacl_by_handle(&file, sd.dacl()?, false)?;
+        mark_auto_inherited(&file)
     })();
-    Err(match reset {
+    match reset {
         Ok(()) => io::Error::new(
-            e.kind(),
-            format!("{e}; it inherits its destination's access instead"),
+            cause.kind(),
+            format!("{cause}; it inherits its destination's access instead"),
         ),
         Err(reset) => io::Error::new(
-            e.kind(),
+            cause.kind(),
             format!(
-                "{e}; resetting it to inherit its destination's access failed too ({reset}), so it is still owner-only"
+                "{cause}; resetting it to inherit its destination's access failed too ({reset}), so it may still be owner-only"
             ),
         ),
-    })
+    }
 }
 
 /// What [`restore_security`] applies for a record: the DACL as SDDL and
@@ -1870,11 +1971,48 @@ mod tests {
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::current_dir()
             .unwrap()
-            .join("target/win-tests")
+            .join("target")
+            .join("win-tests")
             .join(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A directory junction at `link` pointing at `target`, through
+    /// `mklink /J` (a cmd builtin; junctions need no privilege). Paths are
+    /// passed with backslashes only: `mklink` reads a `/` as a switch. On
+    /// failure cmd's own output is in the panic message.
+    fn make_junction(link: &Path, target: &Path) {
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "mklink /J {} {} failed ({}):\nstdout: {}\nstderr: {}",
+            link.display(),
+            target.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// What a DACL means for access: whether it is protected, and its
+    /// entries in order. The auto-inherited control flag (`AI`) is
+    /// asserted separately where it matters; it decides how a later
+    /// change to the folder flows down, not who may open the file.
+    fn dacl_meaning(sddl: &str) -> (bool, Vec<String>) {
+        let body = sddl.strip_prefix("D:").unwrap();
+        let i = body.find('(').unwrap_or(body.len());
+        let aces = split_aces(&body[i..]).unwrap();
+        (
+            body[..i].contains('P'),
+            aces.into_iter().map(str::to_string).collect(),
+        )
     }
 
     #[test]
@@ -2033,15 +2171,11 @@ mod tests {
         let tree = dir.join("tree");
         std::fs::create_dir_all(&tree).unwrap();
         std::fs::write(tree.join("a.txt"), b"payload").unwrap();
-        let status = std::process::Command::new("cmd")
-            .arg("/C")
-            .arg("mklink")
-            .arg("/J")
-            .arg(tree.join("door"))
-            .arg(&outside)
-            .status()
-            .unwrap();
-        assert!(status.success(), "mklink /J failed");
+        make_junction(&tree.join("door"), &outside);
+        assert!(
+            attributes_of(&tree.join("door")).unwrap() & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+            "the fixture must be a reparse point"
+        );
         let (parent, name) = open_parent(&tree).unwrap();
         remove_at(&parent, &name).unwrap();
         assert!(!tree.exists());
@@ -2119,7 +2253,16 @@ mod tests {
         assert!(owner_only_ok(&file).unwrap());
         assert!(!capture_security(&file).unwrap().unwrap().contains("ID"));
         restore_security(&file, &before).unwrap();
-        assert_eq!(capture_security(&file).unwrap().unwrap(), before);
+        let after = capture_security(&file).unwrap().unwrap();
+        assert_eq!(
+            dacl_meaning(&after),
+            dacl_meaning(&before),
+            "{after} vs {before}"
+        );
+        assert!(
+            after.starts_with("D:AI"),
+            "an inheriting entry is marked AI: {after}"
+        );
     }
 
     #[test]
@@ -2134,7 +2277,16 @@ mod tests {
             err.to_string().contains("inherits its destination"),
             "{err}"
         );
-        assert_eq!(capture_security(&file).unwrap().unwrap(), inherited);
+        let after = capture_security(&file).unwrap().unwrap();
+        assert_eq!(
+            dacl_meaning(&after),
+            dacl_meaning(&inherited),
+            "{after} vs {inherited}"
+        );
+        assert!(
+            after.starts_with("D:AI"),
+            "an inheriting entry is marked AI: {after}"
+        );
     }
 
     #[test]
@@ -2195,6 +2347,41 @@ mod tests {
         let dir = scratch("sync");
         sync_dir(&dir).unwrap();
         sync_dir_required(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_source_held_for_renaming_cannot_be_renamed_by_another_lane() {
+        // The racing-lanes regression (tests/debts.rs): MoveFileEx shares
+        // delete, so a second lane could open the item, let the first
+        // rename it, then rename it onto its own new name and "succeed".
+        // A lane renaming now holds the source without share-delete.
+        let dir = scratch("exclusive");
+        let src = dir.join("item");
+        std::fs::create_dir_all(src.join("payload")).unwrap();
+        let first_lane = open_raw(
+            &src,
+            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+        .unwrap();
+        let dst = dir.join("held-item");
+        assert!(
+            rename_noreplace(&src, &dst).is_err(),
+            "a second lane must not rename a source another lane holds"
+        );
+        assert!(src.join("payload").exists() && !dst.exists());
+
+        // The first lane completes through its handle; a late lane finds
+        // nothing to move instead of winning too.
+        assert_eq!(
+            rename_by_handle(&first_lane, &dst).unwrap(),
+            RenameOutcome::Renamed
+        );
+        drop(first_lane);
+        assert!(dst.join("payload").exists());
+        assert!(rename_noreplace(&src, &dst).is_err());
     }
 
     #[test]

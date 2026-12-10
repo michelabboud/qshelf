@@ -105,8 +105,9 @@ filesystem primitives, and they differ per OS ([ADR 0009](docs/adr/0009-platform
 superseding the Windows refusal in ADR 0007). Linux gets the kernel-atomic
 `renameat2(RENAME_NOREPLACE)` move. macOS and other Unixes take the
 claim-and-verify fallback (an `O_EXCL` claim held open and re-verified,
-not atomic). Windows moves with `MoveFileEx` without replace, which the
-filesystem refuses atomically when the name is taken, with identity from
+not atomic). Windows renames through an exclusively held handle without
+replace, which the filesystem refuses atomically when the name is taken,
+with identity from
 volume serial + 128-bit file id, owner-only access from an
 inheritance-blocked DACL instead of `0700`/`0600` (on the vault and on
 every payload in it), and deletion through held, identity-checked handles

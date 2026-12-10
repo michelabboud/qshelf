@@ -59,9 +59,17 @@ Building on the wrong premise left four real gaps:
    the entry inheriting from its destination, with a loud warning. The
    owner is not recorded: a move keeps it, and setting another owner needs
    a privilege.
-3. **The no-replace move is `MoveFileEx` without `REPLACE_EXISTING`**,
-   reported as `FilesystemNoReplace`. The filesystem checks the name and
-   renames under its own directory lock, which is atomic on NTFS.
+3. **The no-replace move renames through an exclusively held source
+   handle**, reported as `FilesystemNoReplace`. The source is opened with
+   DELETE access and without `FILE_SHARE_DELETE`, then renamed through that
+   handle (`FileRenameInfo`, `ReplaceIfExists = FALSE`); the filesystem
+   checks the name and renames under its own directory lock. Holding the
+   source is the part that matters: plain `MoveFileEx` opens its source
+   sharing delete, so two lanes can each open one item, the first rename
+   it into place, and the second rename the same object onto the name it
+   already has — which Windows reports as success. Both lanes "won"
+   (measured on windows-latest; this paragraph was corrected the same day,
+   before the branch merged, when CI showed it).
 4. **Every Win32 path is absolute and `\\?\`-prefixed** (`\\?\UNC\` for a
    share) after `GetFullPathNameW`, as std does. Paths beyond 260
    characters work whether or not the policy is on. An embedded NUL is
@@ -83,12 +91,10 @@ Building on the wrong premise left four real gaps:
   but it resolves the path (following a final link) and propagates into
   existing children. `SetSecurityInfo` on a no-follow `MAXIMUM_ALLOWED`
   handle merges the parent's entries without either.
-- **Renaming the move itself through `FileRenameInfo`.** It would remove
-  the last path-resolved step of the move. `MoveFileEx` is kept for now
-  because its refusal semantics (occupied, cross-volume) are the ones the
-  suite already proves on Windows CI, and the destination's identity is
-  re-checked by the callers. Moving to `FileRenameInfo` relative to the
-  held destination handle is the next step, not a correctness gap.
+- **`MoveFileEx` without `REPLACE_EXISTING`.** Atomic against an occupied
+  name, but not against a second lane renaming the same source onto itself
+  (above). The `CREATE_NEW` placeholder of 0.5.0 hid that by accident; an
+  exclusively held source handle prevents it by construction.
 - **Refusing sources with alternate data streams on the copy path**
   instead of copying them. `CopyFileExW` (with `COPY_FILE_FAIL_IF_EXISTS`
   and `COPY_FILE_COPY_SYMLINK`) carries streams, attributes and times and
@@ -105,6 +111,7 @@ Building on the wrong premise left four real gaps:
 - The Windows ledger fingerprint uses the wider identity, so after an
   upgrade each manifest is re-read once. The ledger is derived, so nothing
   is lost.
-- What stays path-resolved: the `MoveFileEx` move (above), and
-  `set_owner_only` for the vault's own folders, which `SetNamedSecurityInfoW`
-  sets by path. Both act on paths qshelf created and pins.
+- What stays path-resolved: the rename's destination name (a full path in
+  `FileRenameInfo`, under a held destination folder), and `set_owner_only`
+  for the vault's own folders, which `SetNamedSecurityInfoW` sets by path.
+  Both act on paths qshelf created and pins.
