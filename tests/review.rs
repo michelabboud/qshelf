@@ -116,7 +116,16 @@ fn review_counts_a_refusal_and_keeps_walking() {
     .unwrap();
 
     let out = vault.run_with_input(["review"], "r\nl\n");
-    out.assert_ok();
+    assert_eq!(
+        out.code, 1,
+        "a walk with a failed action must not exit 0:\nstdout:\n{}\nstderr:\n{}",
+        out.stdout, out.stderr
+    );
+    assert!(
+        out.stderr.contains("1 action failed"),
+        "the failure count is in the error:\n{}",
+        out.stderr
+    );
     assert!(
         out.stderr.contains("restore failed"),
         "the refusal is reported, not hidden:\n{}",
@@ -152,4 +161,21 @@ fn review_on_an_empty_inbox_says_so() {
     let out = vault.run_with_input(["review"], "");
     out.assert_ok();
     assert!(out.stdout.contains("nothing to review"), "{}", out.stdout);
+}
+
+#[test]
+fn review_held_walk_stopped_early_names_held_not_the_inbox() {
+    let vault = TestVault::new("review-held-quit");
+    let items = seed(&vault, &["aaa", "bbb"]);
+    for item in &items {
+        vault.run(["hold", item]).assert_ok();
+    }
+    let out = vault.run_with_input(["review", "--state", "held"], "q\n");
+    out.assert_ok();
+    assert!(
+        out.stdout.contains("the rest of held was not reviewed"),
+        "{}",
+        out.stdout
+    );
+    assert!(!out.stdout.contains("inbox"), "{}", out.stdout);
 }

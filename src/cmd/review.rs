@@ -15,9 +15,9 @@
 
 use std::io::{BufRead, Write};
 
+use crate::cmd::size;
 use crate::cmd::{Ctx, detail};
 use crate::error::{Error, Result};
-use crate::hash;
 use crate::manifest::Manifest;
 use crate::timefmt;
 use crate::vault::State;
@@ -60,7 +60,12 @@ pub fn run(ctx: &Ctx, state: State) -> Result<()> {
             .and_then(|m| m.modified())
             .map(|t| timefmt::fmt_age(now - timefmt::to_unix(t)))
             .unwrap_or_else(|_| "?".to_string());
-        let size = timefmt::fmt_size(hash::disk_size(&item.payload_dir()));
+        let usage = size::usage(&item.payload_dir());
+        let size = format!(
+            "{}{}",
+            timefmt::fmt_size(usage.bytes),
+            size::unreadable_note(&usage)
+        );
         let manifest = Manifest::load(&item.manifest_path());
 
         println!("\n{}", style.cyan(&item.name));
@@ -108,7 +113,7 @@ pub fn run(ctx: &Ctx, state: State) -> Result<()> {
                 .map_err(|e| Error::io("reading your review answer", e))?;
             if read == 0 {
                 // EOF: a piped script ran out, or a terminal closed. Stop
-                // walking; everything not yet shown stays in the inbox.
+                // walking; everything not yet shown stays where it is.
                 break Answer::Quit;
             }
             match parse_answer(line.trim(), readable, can_hold) {
@@ -173,8 +178,21 @@ pub fn run(ctx: &Ctx, state: State) -> Result<()> {
     if tally.stopped_early {
         println!(
             "  {}",
-            style.dim("stopped early — the rest of the inbox was not reviewed")
+            style.dim(&format!(
+                "stopped early — the rest of {} was not reviewed",
+                state.dir_name()
+            ))
         );
+    }
+    // A walk in which an action failed did not do what was asked: say so
+    // in the exit status too, so a piped answer script cannot read a
+    // refused restore as success (M7). Every other item was still walked.
+    if tally.failed > 0 {
+        return Err(Error::env(format!(
+            "review finished, but {} action{} failed — see the errors above; those items were not moved",
+            tally.failed,
+            if tally.failed == 1 { "" } else { "s" }
+        )));
     }
     Ok(())
 }
