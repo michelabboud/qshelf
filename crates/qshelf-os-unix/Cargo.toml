@@ -1,6 +1,6 @@
 [package]
 name = "qshelf-os-unix"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 rust-version = "1.89"
 description = "Unix (Linux/macOS) filesystem primitives for qshelf"

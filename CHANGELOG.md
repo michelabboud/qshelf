@@ -5,6 +5,18 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## [0.5.3] — 2026-12-10
+
+### Fixed
+
+- **`--help` is a compact reference page now.** The block-art banner
+  stays on the bare front door only. `--help` opens with a two-line
+  header that names the version and points agents at
+  `qshelf --llm-guide`, keeps all text within 80 columns, aligns the
+  Examples, shortens every verb row (the detail moved to each verb's
+  own help page), and ends with the exit codes. `-h` stays the short
+  form of the same page.
+
 ## [0.5.2] — 2026-12-10
 
 ### Fixed
@@ -1137,6 +1149,7 @@ has no `--force` escape, which is deliberate.
   `INDEX.md`. The vault is local by law, which keeps us clear of NFS `flock`
   unreliability.
 
+[0.5.3]: https://github.com/michelabboud/qshelf/releases/tag/v0.5.3
 [0.5.2]: https://github.com/michelabboud/qshelf/releases/tag/v0.5.2
 [0.5.1]: https://github.com/michelabboud/qshelf/releases/tag/v0.5.1
 [0.5.0]: https://github.com/michelabboud/qshelf/releases/tag/v0.5.0

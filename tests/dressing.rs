@@ -2,8 +2,9 @@
 //!
 //! These run the built executable rather than calling `help::` directly,
 //! because the thing being tested is what an operator actually sees: the
-//! banner is attached to clap's command in `main`, so a unit test of the
-//! `help` module cannot prove it reaches `--help` at all.
+//! compact header is attached to clap's command in `main`, so a unit test
+//! of the `help` module cannot prove it reaches `--help` at all. The
+//! block-art banner belongs to the bare front door, not to help.
 
 use std::process::Command;
 
@@ -29,21 +30,27 @@ fn stdout_of(cmd: &mut Command) -> String {
 }
 
 #[test]
-fn help_carries_the_banner() {
+fn help_opens_with_a_compact_header_not_the_banner() {
     let out = stdout_of(qshelf().arg("--help"));
     assert!(
-        out.contains('█'),
-        "--help lost its banner; it is where most people meet the tool"
+        !out.contains('█'),
+        "--help must not carry the block-art banner; it belongs to the front door"
     );
-    assert!(out.contains(env!("CARGO_PKG_VERSION")));
+    assert!(
+        out.starts_with(&format!("qshelf v{}", env!("CARGO_PKG_VERSION"))),
+        "--help must open with the tool and its version:\n{out}"
+    );
+    assert!(out.contains("qshelf --llm-guide"));
     // And it is still a help screen, not just decoration.
     assert!(out.contains("Commands:"));
     assert!(out.contains("--no-color"));
 }
 
 #[test]
-fn qshelf_ascii_removes_the_art_but_not_the_identity() {
-    let out = stdout_of(qshelf().arg("--help").env("QSHELF_ASCII", "1"));
+fn the_front_door_carries_the_banner_and_ascii_drops_the_art() {
+    let out = stdout_of(&mut qshelf());
+    assert!(out.contains('█'), "the front door lost its banner");
+    let out = stdout_of(qshelf().env("QSHELF_ASCII", "1"));
     assert!(!out.contains('█'), "QSHELF_ASCII must drop the block art");
     assert!(out.contains("Q S H E L F"), "the wordmark must survive");
     assert!(out.contains(env!("CARGO_PKG_VERSION")));

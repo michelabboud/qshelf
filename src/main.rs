@@ -39,20 +39,26 @@ const HELP_STYLES: Styles = Styles::styled()
     name = "qshelf",
     version,
     styles = HELP_STYLES,
-    about = "Quarantine files instead of deleting them — the mechanics of the set-aside procedure (QUARANTINE.md)",
-    long_about = "AGENTS (LLMs): start with `qshelf --llm-guide` — the embedded guide (verbs, exit codes, laws, gotchas). Add `--json` to wrap it in one object. It needs no vault.\n\n\
-        qshelf sets files aside in ~/.quarantine instead of deleting them.\n\n\
-        Validation always runs first and alone; the move is always the sole mutating\n\
-        operation of its phase; the only verb that deletes anything refuses without a\n\
-        written attestation naming Michel.\n\n\
-        That attestation is FRICTION plus an audit record, not authentication: any\n\
-        caller can write one, and what it buys is that the words are preserved in the\n\
-        manifest for Michel to read afterwards. Treat it as a signature line, not a lock.\n\n\
-        Judgment stays with you (WHETHER, and --reason); the mechanics live here.\n\n\
-        Vault root: $QSHELF_ROOT, else ~/.quarantine.\n\nExamples:\n  qshelf put /abs/path --reason \"why\" --task t1\n  qshelf restore <ITEM>                  (never overwrites)\n  qshelf report --since 2026-12-01       (the close-out section)\n  qshelf doctor                          (can this platform keep the guarantees?)\n  qshelf laws                            (every refusal, and why)"
+    max_term_width = 80,
+    about = "Quarantine files instead of deleting them — mechanics in QUARANTINE.md",
+    long_about = "AGENTS (LLMs): run `qshelf --llm-guide` first. It prints the embedded\n\
+        agent guide — verbs, exit codes, laws, gotchas. Add `--json` for one\n\
+        JSON object. It needs no vault.\n\n\
+        qshelf sets files aside in ~/.quarantine instead of deleting them.\n\
+        Validation always runs first and alone. The move is the sole mutating\n\
+        step of its phase. Only `close --outcome deleted` destroys anything,\n\
+        and it refuses without a written attestation naming Michel.\n\n\
+        That attestation is friction plus an audit record, not authentication.\n\
+        Anyone can write one. What it buys is that the words are preserved in\n\
+        the manifest for Michel to read afterwards: a signature line, not a\n\
+        lock.\n\n\
+        Judgment stays with you — WHETHER, and --reason. The mechanics are\n\
+        here. Per verb: `qshelf help <verb>`.\n\n\
+        Vault root: $QSHELF_ROOT, else ~/.quarantine.\n\nExamples:\n  qshelf put /abs/path --reason \"why\" --task t1\n  qshelf restore <ITEM>                     never overwrites\n  qshelf report --since 2026-12-01          the close-out section\n  qshelf doctor                               prove the platform guarantees\n  qshelf laws                                 every refusal, and why\n  qshelf skill <DIR>                          agent skill adapters",
+    after_help = "Exit codes:\n  0  done\n  1  I/O or environment failure\n  2  refused — the tool working; read the law it cites\n  3  integrity failure — stop and report\n\nFull agent guide: qshelf --llm-guide"
 )]
 struct Cli {
-    /// Print without colour (also honoured: NO_COLOR, and a non-TTY stdout).
+    /// Print without colour (also: NO_COLOR, non-TTY stdout).
     #[arg(long, global = true)]
     no_color: bool,
 
@@ -64,7 +70,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Set one path aside: validate it, move it into the vault, record it.
+    /// Set one path aside: validate, move, record.
     Put(PutArgs),
     /// List what is set aside.
     List(ListArgs),
@@ -72,30 +78,46 @@ enum Command {
     Restore(RestoreArgs),
     /// Keep an item quarantined deliberately, still recoverable.
     Hold(ItemArgs),
-    /// Finish an item. With --outcome deleted, the only verb that destroys.
+    /// Finish an item; the only verb that destroys.
+    ///
+    /// With --outcome deleted it destroys the payload. It refuses without a
+    /// written attestation naming Michel: friction plus an audit record,
+    /// not authentication.
     Close(CloseArgs),
     /// One-screen summary of the vault.
     Status(StatusArgs),
     /// Walk shelved items one at a time: restore, hold, or leave.
     Review(ReviewArgs),
-    /// Ask the derived index: filter items by system, task, state, outcome.
+    /// Filter items in the derived index.
+    ///
+    /// Ask the index by system, task, state, outcome, or date.
     Query(QueryArgs),
     /// Emit the close-out "Quarantined" section for a date window.
     Report(ReportArgs),
-    /// Print shell completions for this CLI to stdout.
+    /// Print shell completions to stdout.
     Completions(CompletionsArgs),
-    /// Write man pages (qshelf.1 and one per verb) into a directory.
+    /// Write man pages into a directory.
+    ///
+    /// qshelf.1 plus one page per verb. Refuses to overwrite without --force.
     Man(ManArgs),
-    /// Write harness skill adapters (generic + Claude/Codex/Muse) into a directory.
+    /// Write agent skill adapters into a directory.
+    ///
+    /// Generic SKILL.md, Claude/Codex/Muse variants, and an AGENTS.md
+    /// snippet, generated from the binary. Refuses to overwrite without
+    /// --force.
     Skill(SkillArgs),
-    /// Check that this platform can keep the vault's guarantees:
-    /// filesystem, owner-only access, drift, temp and symlink probes.
-    /// Read-only about the vault; exit nonzero on any failing check.
+    /// Check this platform can keep the vault's guarantees.
+    ///
+    /// Filesystem and the FAT law, owner-only access, INDEX.md drift,
+    /// ledger agreement, temp writability, and symlink probes. Read-only
+    /// about the vault; exits nonzero on any failing check.
     Doctor(DoctorArgs),
-    /// Copy a database into db/ (SQLite file, or --pg with pg_dump). The
-    /// source is never moved or written.
+    /// Copy a database into db/; source untouched.
+    ///
+    /// A SQLite file copy, or --pg with pg_dump. The source is never moved
+    /// or written.
     Db(DbArgs),
-    /// Rebuild the derived SQLite ledger from the manifests on disk.
+    /// Rebuild the derived ledger from the manifests.
     Reindex(ReindexArgs),
     /// Print every law this tool enforces.
     Laws,
@@ -376,18 +398,31 @@ fn main() -> ExitCode {
         clap::ColorChoice::Auto
     };
 
-    // The banner rides on `--help` too, not only on the bare front door: the
-    // help screen is where most people meet the tool, and a CLI that only
-    // announces itself when you give it no arguments is half-dressed.
+    // `--help` opens with a compact two-line header, not the block-art
+    // banner: the banner belongs to the bare front door, where it is the
+    // greeting. Help is a reference people read in terminals, logs, and
+    // pipes, so the first lines name the tool and point agents at their
+    // guide, then get out of the way. Hexe and troll do the same.
     //
-    // It has to be attached here rather than in the `#[command(...)]` attribute
-    // because whether to draw it in colour, and whether to draw block art at
-    // all, are runtime facts (TTY, NO_COLOR, --no-color, QSHELF_ASCII) and the
-    // attribute is a compile-time constant.
+    // It has to be attached here rather than in the `#[command(...)]`
+    // attribute because colour is a runtime fact (TTY, NO_COLOR,
+    // --no-color) and the attribute is a compile-time constant. The
+    // version is this binary's, read at compile time.
     let help_style = Style::detect(no_color);
+    let agents_line = format!(
+        "{} {}",
+        help_style.green("qshelf --llm-guide"),
+        help_style.dim("— agent guide; no vault needed (add --json)")
+    );
+    let header = format!(
+        "{} {}\n{}",
+        help_style.bold("qshelf"),
+        help_style.dim(&format!("v{}", env!("CARGO_PKG_VERSION"))),
+        agents_line
+    );
     let matches = <Cli as clap::CommandFactory>::command()
         .color(color)
-        .before_help(help::banner(&help_style, help::unicode_art()))
+        .before_help(header)
         .get_matches_from(argv);
     let cli = match <Cli as clap::FromArgMatches>::from_arg_matches(&matches) {
         Ok(cli) => cli,
