@@ -19,6 +19,9 @@ a new one, and the old record stays as history.
 | [0007](0007-windows-is-out-of-scope-and-ci-proves-it.md) | Windows is out of scope, and CI measures the claim | Accepted | 2026-08-18 |
 | [0008](0008-dirfd-relative-destructive-steps.md) | Destructive steps are fd-relative (Q4 implemented) | Accepted | 2026-12-09 |
 | [0009](0009-platform-tiers-and-os-crates.md) | Platform tiers: Linux, macOS and Windows, each in its own crate | Accepted | 2026-12-09 |
+| [0010](0010-bounded-removal-on-the-copy-path.md) | The copy path removes only what it verified, through one held parent | Accepted | 2026-12-10 |
+| [0011](0011-vault-filesystem-law-binds-creation.md) | The vault filesystem law binds creation, not every open | Accepted | 2026-12-10 |
+| [0012](0012-mode-is-metadata-not-integrity.md) | A file's mode is metadata to restore, not part of the integrity gate | Accepted | 2026-12-10 |
 
 ## Format
 

@@ -5,6 +5,67 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## Unreleased
+
+### Fixed (core lane, review of 0.5.0)
+
+- **Cross-filesystem moves never remove what they did not verify.** The
+  source is stamped (identity, size, mtime, ctime per entry) around its
+  re-hash, and after publication only the stamped entries are removed, each
+  re-checked just before its unlink; directories go by plain `rmdir`. A
+  write or a new file arriving at any point now ends as a refusal or as
+  "copy published, source not removed" — never as silent loss. The
+  identity check, the rename and the removal share one held parent
+  descriptor. Payload deletion uses the same bounded removal. (ADR 0010)
+- **The source is removed only after the copy's directories are flushed.**
+- **Restore staging is owner-only** (wrapper `0700`, files `0600` until the
+  recorded mode is applied).
+- **A read-only directory moves to a new parent** on both paths; staging
+  residue is made writable before it is discarded.
+- **A changed mode is no longer an integrity failure.** Restore names the
+  drift and re-applies the recorded mode. (ADR 0012)
+- **The vault filesystem law binds creation.** A FAT-family or RAM-backed
+  (`tmpfs`, `ramfs`) root is refused when the vault would be created; an
+  existing vault there warns loudly and every verb keeps working, restore
+  included. Creating a vault on a network or passthrough mount names it;
+  WSL Windows drives report as `drvfs`; FUSE subtypes naming FAT count as
+  FAT. (ADR 0011)
+- **A manifest-less directory at a state-change destination** is refused by
+  name instead of being reported as a completed move.
+- **INDEX.md and README.md are created with `O_EXCL`**, so racing first runs
+  never truncate each other.
+- **Location deny checks fold case on every OS** (case-insensitive Linux
+  mounts exist).
+- **`reindex`** replaces only a ledger SQLite calls not-a-database or
+  corrupt; permission, I/O and full-disk errors are reported, never a
+  reason to delete. The busy check now guards `--drop` too, and the
+  journal/WAL go with the database. Incremental reindex no longer forgets
+  the row of an item moved between scans.
+- **Unix platform:** macOS uses `renameatx_np(RENAME_EXCL)`; the BSDs
+  compile (errno named per libc; NetBSD stat fields); the claim fallback
+  never leaves its placeholder behind and maps `ENOTEMPTY` to occupied;
+  `open_parent` accepts a bare file name; the identity pin cannot block on
+  a FIFO and needs no read permission on Linux.
+
+### Added
+
+- **Per-entry metadata in the manifest**: an optional table recording the
+  platform's security record and the presence of xattrs, an ACL, extra hard
+  links or sparseness. Cross-filesystem copies carry xattrs (and Linux POSIX
+  ACLs) where the platform can, and warn by name about anything they drop.
+- **Platform hooks** for the Windows lane: `secure_payload`,
+  `capture_security`/`restore_security`, `copy_file`, `is_ram_backed`,
+  `is_network_or_virtual`, plus `stamp_tree_at`/`remove_verified_at`.
+- **`QSHELF_TEST_FILESYSTEM`** (tests only; can only make qshelf more
+  careful).
+
+### Changed
+
+- The integration harness keeps vaults in the user cache directory
+  (`QSHELF_IT_BASE` overrides); `/dev/shm` holds only the source side of
+  cross-device tests.
+- Test fixtures under `crates/qshelf-os-unix/target/` are no longer tracked.
+
 ## [0.5.0] — 2026-12-09
 
 ### Added
