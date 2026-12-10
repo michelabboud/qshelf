@@ -1780,6 +1780,43 @@ mod tests {
         assert_eq!(extras_of(&a).unwrap().hard_links, Some(2));
     }
 
+    /// U8: the claim-and-verify fallback (the whole implementation off
+    /// Linux) exercised directly, so Linux CI covers it too: a free
+    /// destination is renamed into, an occupied one is refused, and neither
+    /// path leaves a placeholder behind.
+    #[test]
+    fn the_claim_fallback_renames_refuses_and_leaves_no_placeholder() {
+        let dir = scratch("claim-fallback");
+        let (parent, _) = open_parent(&dir.join("x")).unwrap();
+        std::fs::write(dir.join("file"), b"f").unwrap();
+        std::fs::create_dir_all(dir.join("tree/sub")).unwrap();
+        let name = |s: &str| std::ffi::OsString::from(s);
+
+        let got = claim_and_rename_at(&parent, &name("file"), &parent, &name("file2")).unwrap();
+        assert_eq!(got, RenameOutcome::Renamed);
+        assert_eq!(std::fs::read(dir.join("file2")).unwrap(), b"f");
+
+        std::fs::write(dir.join("taken"), b"keep").unwrap();
+        let got = claim_and_rename_at(&parent, &name("file2"), &parent, &name("taken")).unwrap();
+        assert_eq!(got, RenameOutcome::Occupied);
+        assert_eq!(std::fs::read(dir.join("taken")).unwrap(), b"keep");
+        assert!(dir.join("file2").exists());
+
+        let got = claim_and_rename_at(&parent, &name("tree"), &parent, &name("tree2")).unwrap();
+        assert_eq!(got, RenameOutcome::Renamed);
+        assert!(dir.join("tree2/sub").is_dir());
+
+        // A missing source fails before any claim is made, so nothing is
+        // created at the destination. (A failure AFTER the claim cannot be
+        // injected from a test; that path is covered by reading.)
+        let err = claim_and_rename_at(&parent, &name("gone"), &parent, &name("never"));
+        assert!(err.is_err());
+        assert!(
+            std::fs::symlink_metadata(dir.join("never")).is_err(),
+            "no placeholder is left behind"
+        );
+    }
+
     /// Q4: fd-relative tree removal never follows a symlink out of the tree.
     /// The victim outside must survive byte-for-byte, and a symlink AS the
     /// removal root is unlinked, not chased.
