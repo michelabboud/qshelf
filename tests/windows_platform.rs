@@ -349,3 +349,235 @@ fn a_denied_source_removal_never_loses_the_manifest() {
         "the failure must say the record survives:\n{stderr}"
     );
 }
+
+/// Grant the built-in Users group (`BU`, S-1-5-32-545) inheritable read on
+/// `dir`, the shape `C:\` hands every folder beneath it. icacls is a
+/// test-only tool here, as in the tightening test above.
+fn grant_users_inheritable_read(dir: &std::path::Path) {
+    let status = std::process::Command::new("icacls")
+        .arg(dir)
+        .args(["/grant", "*S-1-5-32-545:(OI)(CI)R"])
+        .status()
+        .expect("running icacls");
+    assert!(status.success(), "icacls failed to grant the fixture");
+}
+
+/// W1: a payload moved into the vault must not keep the DACL of the folder
+/// it came from (a rename keeps it, stale inherited entries included, and
+/// every user may traverse to a path they cannot list). Red before the
+/// fix: the payload still carried the inherited `BU` grant. Restore puts
+/// the original access back.
+#[test]
+fn a_payload_is_owner_only_in_the_vault_and_gets_its_access_back_on_restore() {
+    for (label, force_exdev) in [("rename", false), ("copy", true)] {
+        let vault = TestVault::new(&format!("win-w1-{label}"));
+        let shared = vault.work.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        grant_users_inheritable_read(&shared);
+        let target = vault.write("shared/secret.txt", "only mine");
+        let before = qshelf::platform::capture_security(&target)
+            .unwrap()
+            .unwrap();
+        assert!(
+            before.contains(";;;BU)") && !qshelf::platform::owner_only_ok(&target).unwrap(),
+            "the fixture must start readable by Users: {before}"
+        );
+
+        let force = if force_exdev { "1" } else { "0" };
+        vault
+            .run_env(
+                &[("QSHELF_FORCE_EXDEV", force)],
+                ["put", "shared/secret.txt", "--reason", "w1"],
+            )
+            .assert_ok();
+        let item = vault.only_item("inbox");
+        let payload = vault.payload_path("inbox", &item, "secret.txt");
+        assert!(
+            qshelf::platform::owner_only_ok(&payload).unwrap(),
+            "{label}: the payload must be owner-only in the vault: {:?}",
+            qshelf::platform::capture_security(&payload)
+        );
+        assert!(
+            vault.manifest("inbox", &item).contains(";;;BU)"),
+            "{label}: the manifest must record the original DACL"
+        );
+
+        vault
+            .run_env(&[("QSHELF_FORCE_EXDEV", force)], ["restore", &item])
+            .assert_ok();
+        let after = qshelf::platform::capture_security(&target)
+            .unwrap()
+            .unwrap();
+        assert!(
+            after.contains(";;;BU)") && !qshelf::platform::owner_only_ok(&target).unwrap(),
+            "{label}: restore must put the original access back: {after}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "only mine");
+    }
+}
+
+/// W2: the FAT law and doctor need the filesystem's name. Red before the
+/// fix: `GetVolumeInformationW` was asked on a directory instead of the
+/// volume root, failed, and doctor said "skip".
+#[test]
+fn doctor_names_the_ci_volume_ntfs() {
+    let vault = TestVault::new("win-w2");
+    vault.run(["status"]).assert_ok();
+    let out = vault.run(["doctor"]);
+    let line = out
+        .stdout
+        .lines()
+        .find(|l| l.contains("filesystem"))
+        .unwrap_or_else(|| panic!("no filesystem line:\n{}", out.stdout));
+    assert!(
+        line.contains("pass") && line.contains("NTFS"),
+        "doctor must pass the vault's NTFS volume: {line}"
+    );
+}
+
+/// W4: the copy path sets the copy's times from the source. Red before
+/// the fix: the FILETIME offset was in microseconds and nanoseconds were
+/// not divided to ticks, so the copy was dated around the year 7300.
+#[test]
+fn mtime_survives_the_copy_path_both_ways() {
+    let vault = TestVault::new("win-w4");
+    let target = vault.write("dated.txt", "old bytes");
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&target)
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
+    let exdev = [("QSHELF_FORCE_EXDEV", "1")];
+    vault
+        .run_env(&exdev, ["put", "dated.txt", "--reason", "w4"])
+        .assert_ok();
+    let item = vault.only_item("inbox");
+    let payload = vault.payload_path("inbox", &item, "dated.txt");
+    assert_eq!(
+        std::fs::metadata(&payload).unwrap().modified().unwrap(),
+        when
+    );
+    vault.run_env(&exdev, ["restore", &item]).assert_ok();
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().modified().unwrap(),
+        when
+    );
+}
+
+/// W5: paths beyond 260 characters work through put, restore and close,
+/// whatever the LongPathsEnabled policy says, because every Win32 call
+/// gets the `\\?\` spelling. Red before the fix wherever the policy is
+/// off (the manifest alone does not lift the limit).
+#[test]
+fn a_path_over_300_characters_goes_through_put_restore_and_close() {
+    let vault = TestVault::new("win-w5");
+    let deep = format!(
+        "long/{}/{}/{}.txt",
+        "a".repeat(100),
+        "b".repeat(100),
+        "c".repeat(100)
+    );
+    let target = vault.write(&deep, "far away");
+    assert!(target.as_os_str().len() > 300, "{}", target.display());
+
+    vault
+        .run(["put", "long", "--reason", "w5", "--dir"])
+        .assert_ok();
+    let item = vault.only_item("inbox");
+    vault.run(["restore", &item]).assert_ok();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "far away");
+
+    vault
+        .run(["put", "long", "--reason", "w5 again", "--dir"])
+        .assert_ok();
+    let item = vault.only_item("inbox");
+    vault
+        .run([
+            "close",
+            &item,
+            "--outcome",
+            "deleted",
+            "--approved",
+            "Michel approved deletion on 2026-08-15 in the war room",
+        ])
+        .assert_ok();
+    assert!(
+        !vault.item_dir("inbox", &item).exists(),
+        "the item must be closed"
+    );
+}
+
+/// W6: the cross-volume copy keeps alternate data streams (the
+/// `Zone.Identifier` mark of a download) and the hidden attribute. Red
+/// before the fix: a byte copy dropped both.
+#[test]
+fn the_copy_path_keeps_streams_and_attributes() {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    let vault = TestVault::new("win-w6");
+    let target = vault.write("download.exe", "MZ");
+    let mut stream = target.clone().into_os_string();
+    stream.push(":Zone.Identifier");
+    std::fs::write(&stream, "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+    let status = std::process::Command::new("attrib")
+        .arg("+h")
+        .arg(&target)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let exdev = [("QSHELF_FORCE_EXDEV", "1")];
+    vault
+        .run_env(&exdev, ["put", "download.exe", "--reason", "w6"])
+        .assert_ok();
+    let item = vault.only_item("inbox");
+    vault.run_env(&exdev, ["restore", &item]).assert_ok();
+
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "MZ");
+    assert_eq!(
+        std::fs::read_to_string(&stream).unwrap(),
+        "[ZoneTransfer]\r\nZoneId=3\r\n"
+    );
+    let attrs = std::fs::metadata(&target).unwrap().file_attributes();
+    assert!(attrs & FILE_ATTRIBUTE_HIDDEN != 0, "hidden must survive");
+}
+
+/// W7: a payload entry another process holds without FILE_SHARE_DELETE
+/// stops the deletion before anything is removed. Red before the fix:
+/// entries were deleted one by one, so the ones visited before the held
+/// file were already gone when it failed.
+#[test]
+fn a_held_entry_stops_close_before_anything_is_deleted() {
+    let vault = TestVault::new("win-w7");
+    vault.write("tree/a.txt", "a");
+    vault.write("tree/m/held.txt", "h");
+    vault.write("tree/z.txt", "z");
+    vault
+        .run(["put", "tree", "--reason", "w7", "--dir"])
+        .assert_ok();
+    let item = vault.only_item("inbox");
+    let payload = vault.item_dir("inbox", &item).join("payload").join("tree");
+    let _hold = hold_file(
+        &payload.join("m").join("held.txt"),
+        windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ,
+    );
+    let out = vault.run([
+        "close",
+        &item,
+        "--outcome",
+        "deleted",
+        "--approved",
+        "Michel approved deletion on 2026-08-15 in the war room",
+    ]);
+    drop(_hold);
+    assert_ne!(out.code, 0, "the held entry must stop the close");
+    for f in ["a.txt", "m/held.txt", "z.txt"] {
+        assert!(
+            payload.join(f).exists(),
+            "{f} must survive:\n{}",
+            out.stderr
+        );
+    }
+}

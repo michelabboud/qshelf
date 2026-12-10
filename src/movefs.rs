@@ -75,8 +75,8 @@ impl MoveKind {
             MoveKind::Rename(NoReplaceMethod::ClaimAndVerify) => {
                 "rename with a held-open claim (this filesystem lacks RENAME_NOREPLACE)"
             }
-            MoveKind::Rename(NoReplaceMethod::WindowsClaim) => {
-                "rename with a held CREATE_NEW claim moved into place (Windows has no atomic no-replace rename)"
+            MoveKind::Rename(NoReplaceMethod::FilesystemNoReplace) => {
+                "MoveFileEx without replace, atomic, same volume"
             }
             MoveKind::CopyVerify => {
                 "copy + fsync + re-hash + verify + bounded remove (EXDEV fallback)"
@@ -1048,7 +1048,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert_eq!(kind, MoveKind::Rename(NoReplaceMethod::Kernel));
         #[cfg(windows)]
-        assert_eq!(kind, MoveKind::Rename(NoReplaceMethod::WindowsClaim));
+        assert_eq!(kind, MoveKind::Rename(NoReplaceMethod::FilesystemNoReplace));
         #[cfg(not(any(target_os = "linux", windows)))]
         assert_eq!(kind, MoveKind::Rename(NoReplaceMethod::ClaimAndVerify));
 
