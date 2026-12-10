@@ -1480,14 +1480,13 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// A per-process directory under the OS temp dir. Never inside the
-    /// crate: the old `target/fsident-tests` was relative to the crate's
-    /// working directory, outside the workspace `target/` ignore rule, and
-    /// eleven fixtures were committed from it.
+    /// A directory under the OS temp dir, reset at the start of each test
+    /// (a fixed name, so repeated runs reuse it rather than accumulate).
+    /// Never inside the crate: the old `target/fsident-tests` was relative
+    /// to the crate's working directory, outside the workspace `target/`
+    /// ignore rule, and eleven fixtures were committed from it.
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("qshelf-os-unix-tests-{}", std::process::id()))
-            .join(name);
+        let dir = std::env::temp_dir().join("qshelf-os-unix-tests").join(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
