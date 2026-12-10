@@ -1,9 +1,12 @@
 //! Windows: link a longPathAware manifest into the `qshelf` binary.
 //!
-//! Without it, paths over 260 characters fail on Windows unless the
-//! registry policy happens to be on. With it, this process opts in
-//! regardless of the policy (`qshelf doctor` reports the policy as a
-//! warning for other tools). MSVC only: the GNU linker has no
+//! The manifest alone does NOT lift the 260-character limit: Windows
+//! honours it only when the `LongPathsEnabled` registry policy is also on
+//! (`qshelf doctor` reports the policy). qshelf does not depend on either:
+//! the Windows platform crate hands every Win32 call an absolute
+//! `\\?\`-prefixed path, and std does the same for its own calls, so long
+//! paths work with the policy off. The manifest is kept for whatever else
+//! the process loads that takes unprefixed paths. MSVC only: the GNU linker has no
 //! `/MANIFESTINPUT`. `rustc-link-arg-bins` also reaches the
 //! `bin "qshelf" test` harness; that is harmless (the longPathAware
 //! setting only widens what paths the test process may open).

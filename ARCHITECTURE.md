@@ -73,10 +73,16 @@ Three consequences worth stating plainly, because they are real and permanent:
    syscall can still win that much — which is out of model above. Tree
    removal replays the descent from the held ancestor per visit instead of
    holding a descriptor per level, so depth costs time, not descriptors
-   (the 1200-deep test runs on a 256 KiB stack). On Windows there is no
-   handle-relative rename or unlink, so the held directory handle pins and
-   proves the parent is not a reparse point while names resolve under its
-   path — a wider terminal window, stated in ADR 0009 rather than hidden.
+   (the 1200-deep test runs on a 256 KiB stack). On Windows a tree
+   removal holds every entry open with DELETE access before it deletes
+   anything — directories without share-delete, so none can be renamed or
+   replaced underneath — checks each one's identity through its own
+   handle, and deletes each through that handle (`FileDispositionInfoEx`);
+   a junction-redirected name fails its identity check and an entry held
+   by someone else fails its open, both before the first deletion
+   (ADR 0013). The no-replace move is `MoveFileEx` without
+   `REPLACE_EXISTING`, which the filesystem refuses atomically; its source
+   and destination names still resolve under held directory handles.
 2. **The `--approved` gate is friction plus an audit record, not
    authentication.** Any caller can write a string containing "Michel".
 3. **`flock` is advisory**, so a process that never takes the lock can still
@@ -105,7 +111,7 @@ src/
 ├── fsident.rs     compatibility names over crate::platform
 ├── crates/qshelf-os-api/     FileId, RenameOutcome, PortableMode (no OS deps)
 ├── crates/qshelf-os-unix/    renameat2/openat/fd-relative ops + modes (libc)
-└── crates/qshelf-os-windows/ handles, MoveFileEx claims, DACLs (windows-sys)
+└── crates/qshelf-os-windows/ handles, MoveFileEx, by-handle deletion, DACLs (windows-sys)
 ├── movefs.rs      PHASE 2 — the no-replace move, and the EXDEV staging path
 ├── manifest.rs    MANIFEST.md, in QUARANTINE.md's own field order
 ├── index.rs       INDEX.md, under an advisory flock

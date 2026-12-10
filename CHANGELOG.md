@@ -7,6 +7,40 @@ of truth and the git tag derived from it.
 
 ## Unreleased
 
+### Fixed (Windows lane, review of 0.5.0)
+
+- **Payloads inherit the vault's owner-only protection.** Every entry
+  moved into the vault (rename and copy paths) gets the owner-only DACL,
+  protected, so access it carried from its old folder no longer follows it
+  in. Its original DACL is recorded in the manifest and put back on
+  restore; a record that cannot be applied leaves the file with its
+  destination's inherited access and a warning. (ADR 0013)
+- **Tree deletion acts through held handles.** Every entry is held with
+  DELETE access and identity-checked before the first deletion, and each is
+  deleted through its own handle; an entry another process holds stops the
+  deletion before anything is removed. (ADR 0013)
+- **The FAT law and doctor see the Windows filesystem.** The volume root is
+  found first, so an exFAT vault is refused and doctor names NTFS.
+- **Copied files keep their timestamps** (they were dated around the year
+  7300), **alternate data streams and attributes** (`CopyFileExW`, never
+  overwriting).
+- **Paths beyond 260 characters work** without the `LongPathsEnabled`
+  policy: every Win32 call gets the `\\?\` spelling. A path with an
+  embedded NUL is refused.
+- Vault folders and owner-only files are created with their DACL, never
+  loose first; directory flushes open the directory for writing so they
+  actually flush; identity uses the 128-bit file id; a mapped network drive
+  is refused as a vault root like a UNC path; the owner-only check counts
+  conditional allow entries.
+- The no-replace move is `MoveFileEx` without replace, reported as such;
+  the placeholder claim before it is gone.
+- `install.ps1`: the user PATH keeps its `%VARIABLES%` and its
+  `REG_EXPAND_SZ` type, TLS 1.2 is enabled on Windows PowerShell 5.1, the
+  previous binary is kept as `qshelf.bak-<version>.exe`, a downgrade needs
+  `-Force`, and the help says what the checksum does and does not prove.
+- winget: the manifest is in the multi-file format winget-pkgs requires;
+  filling its placeholders is documented as a release step.
+
 ### Fixed (core lane, review of 0.5.0)
 
 - **Cross-filesystem moves never remove what they did not verify.** The

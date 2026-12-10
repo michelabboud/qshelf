@@ -22,6 +22,7 @@ a new one, and the old record stays as history.
 | [0010](0010-bounded-removal-on-the-copy-path.md) | The copy path removes only what it verified, through one held parent | Accepted | 2026-12-10 |
 | [0011](0011-vault-filesystem-law-binds-creation.md) | The vault filesystem law binds creation, not every open | Accepted | 2026-12-10 |
 | [0012](0012-mode-is-metadata-not-integrity.md) | A file's mode is metadata to restore, not part of the integrity gate | Accepted | 2026-12-10 |
+| [0013](0013-windows-acts-through-held-handles.md) | Windows deletes, secures and renames through held handles | Accepted (supersedes part of 0009) | 2026-12-10 |
 
 ## Format
 
