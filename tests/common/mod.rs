@@ -5,14 +5,15 @@
 //! 1. **Nothing outside the harness's own directory is ever touched.** Every
 //!    test gets a uniquely named base directory, `QSHELF_ROOT` points inside
 //!    it, and the real `~/.quarantine` is never in scope.
-//! 2. **Source files never live in `/tmp`.** `qshelf put` refuses `/tmp` by
-//!    law, so a harness that used the conventional temp directory could not
-//!    test the happy path at all. Bases go under `/dev/shm` (RAM-backed, a
-//!    different filesystem from the repo — which is what makes a *real* EXDEV
-//!    test possible), then the OS temp directory where that escapes both the
-//!    `/tmp` law and the repo (`ram_base` below; macOS has no `/dev/shm`), and
-//!    only last to `target/` — a fallback inside the repo trips
-//!    `vault-root-in-repo` on every run, as report 0006 measured.
+//! 2. **Source files never live in `/tmp`, and vaults never live in RAM.**
+//!    `qshelf put` refuses `/tmp` by law, and since the 2026-12-10 review
+//!    the vault law refuses to create a vault on a RAM-backed filesystem
+//!    (and warns about an existing one). So vault bases go beside the
+//!    checkout (`disk_base` below: neither repo nor temp, writable in a
+//!    checkout-shaped CI workspace — a base inside the repo trips
+//!    `vault-root-in-repo`, as report 0006 measured), and `/dev/shm` serves
+//!    only as the *other* filesystem of a cross-device test, holding the
+//!    source workspace — which is what makes a *real* EXDEV test possible.
 
 #![allow(dead_code)] // each test binary uses a different subset of the harness
 
@@ -34,7 +35,7 @@ pub struct TestVault {
 impl TestVault {
     /// Vault and workspace on the same filesystem: moves are `rename(2)`.
     pub fn new(name: &str) -> Self {
-        let base = base_dir(name, ram_base());
+        let base = base_dir(name, Some(disk_base()));
         Self::build(base.clone(), base.join("vault"), base.join("work"))
     }
 
@@ -44,8 +45,8 @@ impl TestVault {
     /// Returns `None` when the machine has only one filesystem available to
     /// the harness — the caller must then say so out loud rather than pass.
     pub fn cross_device(name: &str) -> Option<Self> {
-        let ram = ram_base()?;
-        let disk = repo_target();
+        let ram = ram_dir()?;
+        let disk = disk_base();
         std::fs::create_dir_all(&ram).ok()?;
         std::fs::create_dir_all(&disk).ok()?;
         // First identity word: device on Unix, volume serial on Windows —
@@ -57,8 +58,10 @@ impl TestVault {
         if ram_dev == disk_dev {
             return None;
         }
-        let base = base_dir(name, Some(ram));
-        let work = base_dir(name, Some(disk)).join("work");
+        // The vault on disk (never in RAM, by law); the source workspace on
+        // the RAM filesystem, so every put and restore crosses devices.
+        let base = base_dir(name, Some(disk));
+        let work = base_dir(name, Some(ram)).join("work");
         Some(Self::build(base.clone(), base.join("vault"), work))
     }
 
@@ -84,6 +87,7 @@ impl TestVault {
             .env("QSHELF_IDENTITY", "test-lane")
             .env_remove("QSHELF_FORCE_EXDEV")
             .env_remove("QSHELF_DENY_PREFIXES")
+            .env_remove("QSHELF_TEST_FILESYSTEM")
             .current_dir(&self.work);
         cmd
     }
@@ -99,6 +103,24 @@ impl TestVault {
             .args(args)
             .output()
             .expect("running the qshelf binary");
+        Out {
+            code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+
+    /// Run `qshelf` with extra environment variables set for this one run.
+    pub fn run_env<I, S>(&self, envs: &[(&str, &str)], args: I) -> Out
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        let mut cmd = self.qshelf();
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let output = cmd.args(args).output().expect("running the qshelf binary");
         Out {
             code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -300,21 +322,42 @@ impl Out {
     }
 }
 
-fn ram_base() -> Option<PathBuf> {
+/// The RAM-backed filesystem used as the far side of a cross-device test.
+/// `None` where there is none (macOS, Windows): those tests then say so.
+fn ram_dir() -> Option<PathBuf> {
     let shm = Path::new("/dev/shm");
-    if shm.is_dir() {
-        return Some(shm.to_path_buf());
+    shm.is_dir().then(|| shm.to_path_buf())
+}
+
+/// Where vault bases live: the user's cache directory (`$XDG_CACHE_HOME`
+/// or `~/.cache`; `%LOCALAPPDATA%` on Windows), under `qshelf-it-bases`.
+/// Neither repo nor temp nor RAM, so every vault law is satisfied by the
+/// location itself. Not a sibling of the checkout: a stray `.git` in any
+/// ancestor of the checkout (measured on a developer box, 2026-12-10) makes
+/// that look like a repository and trips `vault-root-in-repo`.
+/// `QSHELF_IT_BASE` overrides it; the checkout's sibling is the last resort.
+fn disk_base() -> PathBuf {
+    let env_dir = |name: &str| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(dir) = env_dir("QSHELF_IT_BASE") {
+        return dir;
     }
-    // No /dev/shm (macOS, Windows). The old fallbacks were both wrong:
-    // `target/` inside the checkout is refused by vault-root-in-repo
-    // (report 0006's macOS concurrency failure), and the OS temp
-    // directory is refused by the temp law — which since 0.5.0 names
-    // the canonical system temp dir on every OS, macOS `$TMPDIR`
-    // included. A sibling of the checkout is neither repo nor temp,
-    // and is writable in a checkout-shaped CI workspace.
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let cache = if cfg!(windows) {
+        env_dir("LOCALAPPDATA")
+    } else {
+        env_dir("XDG_CACHE_HOME").or_else(|| env_dir("HOME").map(|h| h.join(".cache")))
+    };
+    if let Some(cache) = cache {
+        return cache.join("qshelf-it-bases");
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest
         .parent()
         .map(|parent| parent.join(".qshelf-it-bases"))
+        .unwrap_or_else(|| manifest.join("target/it"))
 }
 
 fn repo_target() -> PathBuf {
