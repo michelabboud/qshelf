@@ -58,6 +58,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 db_path.display()
             )));
         }
+        SchemaState::Unreadable(e) => {
+            return Err(Error::env(format!(
+                "{} cannot be read ({e}) — check its permissions and the disk; reindex will not replace it",
+                db_path.display()
+            )));
+        }
         SchemaState::Version(v) if v != SCHEMA_VERSION => {
             return Err(Error::env(format!(
                 "the derived index has schema version {v}, this qshelf speaks {SCHEMA_VERSION} — run `qshelf reindex`"

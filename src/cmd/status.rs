@@ -14,6 +14,10 @@ use crate::vault::State;
 /// The derived index, summarised for both renderers.
 enum IndexState {
     InStep(i64),
+    /// The ledger exists but could not be read for a reason outside the
+    /// file (permission denied, an I/O error, a full disk). Never a reason
+    /// to reindex: reindex refuses it too (F9). Name the cause instead.
+    Inaccessible(String),
     /// Rows disagree with the disk. `unreadable` of the `missing` items
     /// could not be indexed at all (their manifests do not parse), which
     /// `reindex` cannot heal — saying only "run reindex" there sends the
@@ -37,6 +41,7 @@ impl IndexState {
             IndexState::InStep(_) => "in-step",
             IndexState::Stale { .. } => "stale",
             IndexState::Unreadable(_) => "unreadable",
+            IndexState::Inaccessible(_) => "inaccessible",
             IndexState::Busy(_) => "busy",
             IndexState::Absent => "absent",
         }
@@ -45,7 +50,10 @@ impl IndexState {
         match self {
             IndexState::InStep(n) => Some(*n),
             IndexState::Stale { rows, .. } => Some(*rows),
-            IndexState::Unreadable(_) | IndexState::Busy(_) | IndexState::Absent => None,
+            IndexState::Unreadable(_)
+            | IndexState::Inaccessible(_)
+            | IndexState::Busy(_)
+            | IndexState::Absent => None,
         }
     }
 }
@@ -278,6 +286,13 @@ pub fn run(ctx: &Ctx, json: bool, disk: bool) -> Result<()> {
             style.dim("index:"),
             style.yellow(&format!("unreadable ({e}) — run `qshelf reindex`"))
         ),
+        IndexState::Inaccessible(e) => println!(
+            "  {} {}",
+            style.dim("index:"),
+            style.yellow(&format!(
+                "cannot be read ({e}) — check its permissions and the disk; this is not a reason to reindex"
+            ))
+        ),
         IndexState::Busy(e) => println!(
             "  {} {}",
             style.dim("index:"),
@@ -376,7 +391,9 @@ fn print_json(
         None => "null".to_string(),
     };
     let index_error = match index_state {
-        IndexState::Unreadable(e) | IndexState::Busy(e) => json_string(e),
+        IndexState::Unreadable(e) | IndexState::Inaccessible(e) | IndexState::Busy(e) => {
+            json_string(e)
+        }
         _ => "null".to_string(),
     };
     let leftovers_json = staging_leftovers
@@ -434,6 +451,7 @@ fn derived_index_state(
         SchemaState::Missing => return IndexState::Absent,
         SchemaState::Busy(e) => return IndexState::Busy(e),
         SchemaState::Damaged(e) => return IndexState::Unreadable(e),
+        SchemaState::Unreadable(e) => return IndexState::Inaccessible(e),
         SchemaState::Version(v) if v != SCHEMA_VERSION => {
             return IndexState::Unreadable(format!(
                 "schema version {v}, this qshelf speaks {SCHEMA_VERSION}"

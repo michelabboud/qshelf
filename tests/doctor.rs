@@ -32,7 +32,10 @@ impl DiskBase {
             if fs == "tmpfs" || fs == "ramfs" || qshelf::vault::repo_root(&parent).is_some() {
                 continue;
             }
-            let base = parent.join(format!("qshelf-it-{name}-{}", std::process::id()));
+            // `qshelf-it-disk-`, not the harness MARKER alone: TestVault bases
+            // live in the same parent, and a shared name would let this
+            // helper delete a vault the same test is using.
+            let base = parent.join(format!("qshelf-it-disk-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&base);
             if std::fs::create_dir_all(&base).is_ok() {
                 return Some(DiskBase(base));
@@ -285,5 +288,50 @@ fn doctor_fails_a_stale_ledger_and_reindex_clears_it() {
         out.stdout.contains("in step with the manifests"),
         "{}",
         out.stdout
+    );
+}
+
+/// A ledger that cannot be opened for a reason outside the file (here:
+/// permission denied) is reported with its cause, never as damage and
+/// never with a reindex prescription — reindex refuses to replace it
+/// (F9), so advising it would send the operator in circles.
+#[cfg(unix)]
+#[test]
+fn doctor_and_status_name_an_inaccessible_ledger_without_prescribing_reindex() {
+    use std::os::unix::fs::PermissionsExt;
+    let vault = TestVault::new("doctor-inaccessible");
+    vault.write("a.txt", "x");
+    vault.run(["put", "a.txt", "--reason", "x"]).assert_ok();
+    vault.run(["reindex"]).assert_ok();
+
+    let ledger = vault.root.join("ledger.db");
+    std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&ledger).is_ok() {
+        // Running with privileges that ignore file modes: the condition
+        // cannot be produced here, so the test has nothing to prove.
+        std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o600)).unwrap();
+        eprintln!("skipped: this user can open a 0000 file");
+        return;
+    }
+
+    let doctor = vault.run(["doctor"]);
+    let status = vault.run(["status"]);
+    std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert!(
+        doctor.stdout.contains("cannot be read"),
+        "doctor names the inaccessible ledger:\n{}",
+        doctor.stdout
+    );
+    assert!(
+        !doctor.stdout.contains("qshelf reindex"),
+        "doctor must not prescribe reindex for an inaccessible ledger:\n{}",
+        doctor.stdout
+    );
+    status.assert_ok();
+    assert!(
+        status.stdout.contains("cannot be read") && !status.stdout.contains("run `qshelf reindex`"),
+        "status names the cause and does not prescribe reindex:\n{}",
+        status.stdout
     );
 }

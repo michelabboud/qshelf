@@ -263,6 +263,15 @@ fn check_ledger(root: &std::path::Path, vault: &Vault, checks: &mut Vec<Check>) 
     match Ledger::schema_state(&db_path) {
         SchemaState::Missing => push(checks, "derived ledger", Level::Skip, "no ledger yet"),
         SchemaState::Busy(e) => push(checks, "derived ledger", Level::Warn, busy(&e)),
+        SchemaState::Unreadable(e) => push(
+            checks,
+            "derived ledger",
+            Level::Fail,
+            format!(
+                "{} cannot be read ({e}) — check its permissions and the disk; reindex will not replace it",
+                db_path.display()
+            ),
+        ),
         SchemaState::Damaged(e) => push(
             checks,
             "derived ledger",
@@ -330,22 +339,17 @@ enum FsClass {
 
 /// Classify a filesystem name as `platform::filesystem_name` reports it.
 ///
-/// TODO(after the core-lane merge): this is a private stand-in for
-/// `platform::is_ram_backed` and `platform::is_network_or_virtual`, which
-/// the core lane is adding in parallel; switch to them once both are on
-/// `main` so the vault law and this preview cannot disagree.
+/// Uses the same platform helpers as the vault filesystem law, so this
+/// preview and the law cannot disagree about a filesystem.
 fn classify_filesystem(name: &str) -> FsClass {
     if crate::platform::is_fat_family(name) {
-        return FsClass::Fat;
-    }
-    let lower = name.trim().to_ascii_lowercase();
-    match lower.as_str() {
-        "tmpfs" | "ramfs" => FsClass::RamBacked,
-        "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "9p" | "drvfs" | "fuseblk" | "fuse" => {
-            FsClass::NetworkOrVirtual
-        }
-        other if other.starts_with("fuse.") => FsClass::NetworkOrVirtual,
-        _ => FsClass::Local,
+        FsClass::Fat
+    } else if crate::platform::is_ram_backed(name) {
+        FsClass::RamBacked
+    } else if crate::platform::is_network_or_virtual(name) {
+        FsClass::NetworkOrVirtual
+    } else {
+        FsClass::Local
     }
 }
 

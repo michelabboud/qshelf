@@ -112,8 +112,9 @@ instead of `0700`/`0600`, and a wider parent-swap window because Win32 has
 no handle-relative rename. Every move reports which tier it used. CI runs
 the full suite on all three OSes (debug and release), and the release
 publishes Linux x86_64, macOS arm64 + x86_64, and Windows x86_64 artifacts.
-On any OS, a vault root on a FAT-family filesystem is refused before
-anything is created (law `vault-filesystem-unsupported`): FAT/exFAT has
+On any OS, a new vault on a FAT-family or RAM-backed filesystem is
+refused before anything is created (law `vault-filesystem-unsupported`;
+an existing vault there warns and keeps working): FAT/exFAT has
 neither the file indexes nor the ACLs the guarantees rest on, and the
 probe asks about the deepest existing ancestor, so a not-yet-created
 root is judged by the volume it would land on. On Windows the vault

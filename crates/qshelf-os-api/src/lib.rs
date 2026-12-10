@@ -247,7 +247,16 @@ pub fn is_network_or_virtual(fs_name: &str) -> bool {
     let lower = fs_name.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "9p" | "drvfs" | "fuseblk" | "virtiofs"
+        "nfs"
+            | "nfs4"
+            | "cifs"
+            | "smb3"
+            | "smbfs"
+            | "9p"
+            | "drvfs"
+            | "fuse"
+            | "fuseblk"
+            | "virtiofs"
     ) || lower.starts_with("fuse.")
         || lower.starts_with("fuseblk.")
 }

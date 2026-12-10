@@ -78,10 +78,14 @@ and `db/`. `qshelf` creates this layout on first run and tightens
 permissions if it finds them loosened. On Windows the default is
 `%USERPROFILE%\.quarantine` and "owner-only" is an inheritance-blocked
 DACL rather than mode bits; the vault must live on NTFS or ReFS (see
-ADR 0009). On every OS a vault root on a FAT-family filesystem is
-refused outright (law `vault-filesystem-unsupported`): FAT has neither
-ACLs nor stable file identity, so neither the privacy nor the identity
-guarantee can be kept there — `qshelf doctor` names your filesystem.
+ADR 0009). On every OS a vault is refused at creation on a FAT-family
+filesystem or a RAM-backed one (`tmpfs`, `ramfs`) (law
+`vault-filesystem-unsupported`): FAT has neither ACLs nor stable file
+identity, and a RAM-backed vault is emptied at the next reboot. The law
+binds creation only (ADR 0011): a vault that already lives there warns
+loudly on every run and every verb keeps working, restore included, so
+you can move its contents out. `qshelf doctor` names your filesystem and
+warns on network or passthrough mounts it cannot vouch for.
 The temp law likewise covers the platform's own temp roots: `/tmp` and
 the canonical system temp directory (macOS `$TMPDIR` included), plus
 `%TMP%`/`%TEMP%` on Windows. `QSHELF_DENY_PREFIXES` splits on `:` on
@@ -757,7 +761,7 @@ any time with `qshelf laws`.
 | `not-in-vault` | the path is already inside the vault | use `restore`, `hold`, or `close` to move it between states, not `put` |
 | `not-vault-root` | the vault root itself is never a quarantine target | not applicable — this path is structurally excluded |
 | `not-in-tmp` | quarantine never involves the system temp directory (`/tmp`, macOS `$TMPDIR`, `%TEMP%` on Windows); a reboot or cleanup eats it, so nothing there is safely kept or safely taken | move the file out of temp first if it is worth keeping, or just delete it — temp was never durable |
-| `vault-filesystem-unsupported` | the vault would live on a FAT-family filesystem, which has no ACLs and no stable file identity | move the vault to NTFS, ext4, APFS or another ACL-capable filesystem (`qshelf doctor` names the current one) |
+| `vault-filesystem-unsupported` | a new vault would be created on a FAT-family filesystem (no ACLs, no stable file identity) or a RAM-backed one (emptied at reboot); an existing vault there only warns | move the vault to NTFS, ext4, APFS or another ACL-capable filesystem (`qshelf doctor` names the current one) |
 | `not-in-git-dir` | paths inside a `.git` directory are repository internals | repair the repository with `git`, never by moving files out of `.git` by hand |
 | `no-transcripts` | transcripts and session stores are a standing exclusion, never quarantined or removed | leave them where they are |
 | `denied-prefix` | the path sits under a prefix the operator added to `QSHELF_DENY_PREFIXES` | respect the operator's own added restriction, or unset it if it no longer applies |

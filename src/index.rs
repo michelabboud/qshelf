@@ -212,34 +212,6 @@ pub fn rows(vault: &Vault) -> Result<Vec<String>> {
     }
 }
 
-/// The item names INDEX.md's rows claim, as a set. Row shape is
-/// `date · item · path · by · status` (see [`Entry::render`]), so the
-/// item is the second `SEP` cell. Rows that do not split that way
-/// contribute nothing — they still count in `rows().len()`, so a
-/// malformed row shows up as count drift even when the sets match.
-/// Names INDEX.md should carry: every manifest-bearing item PLUS every
-/// backup file in `db/`. `qshelf db` writes an INDEX row per backup with
-/// the provenance (source + reason) living only in that row — those rows
-/// are legitimate INDEX content with no manifest behind them, so drift
-/// checks that ignored them would report permanent false drift after
-/// the first backup, and `reindex` (which rebuilds only the ledger)
-/// could never clear it.
-pub fn expected_index_names(
-    vault: &crate::vault::Vault,
-    manifest_names: &std::collections::HashSet<String>,
-) -> std::collections::HashSet<String> {
-    let mut expected = manifest_names.clone();
-    if let Ok(entries) = std::fs::read_dir(vault.state_dir(crate::vault::State::Db)) {
-        for entry in entries.flatten() {
-            let is_file = std::fs::symlink_metadata(entry.path()).is_ok_and(|meta| meta.is_file());
-            if is_file {
-                expected.insert(entry.file_name().to_string_lossy().into_owned());
-            }
-        }
-    }
-    expected
-}
-
 /// Whether INDEX.md's rows disagree with `expected`: different name
 /// sets, or a count mismatch (a duplicated row inflates the count
 /// while the set still matches).
@@ -247,6 +219,11 @@ pub fn drifts(rows: &[String], expected: &std::collections::HashSet<String>) -> 
     rows.len() != expected.len() || row_item_names(rows) != *expected
 }
 
+/// The item names INDEX.md's rows claim, as a set. Row shape is
+/// `date · item · path · by · status` (see [`Entry::render`]), so the
+/// item is the second `SEP` cell. Rows that do not split that way
+/// contribute nothing — they still count in `rows().len()`, so a
+/// malformed row shows up as count drift even when the sets match.
 pub fn row_item_names(rows: &[String]) -> std::collections::HashSet<String> {
     rows.iter()
         .filter_map(|line| line.split(SEP).nth(1))
