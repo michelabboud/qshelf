@@ -2,9 +2,11 @@
 
 **Resumed, 2026-12-09:** the macOS pause (2026-10-03, Michel: "pause the macos version for now") was lifted at Michel's word in the 2026-12-09 backlog approval ("all approved please go ahead"). [Report 0006](docs/reports/0006-macos-concurrency-open-finding.md) is resolved: lead 1 confirmed in CI logs and fixed in the harness, lead 2 refuted by the lanes passing, and the follow-on platform assumptions (temp_dir-as-/tmp, non-UTF-8 creation, /var canonicalization, the `mode_t` compile) fixed as measured. The macOS CI jobs are green, debug and release.
 
-**Current version:** 0.5.0 (2026-12-09) · **Status:** implemented,
-QA-reviewed (Muse workflow + hexe/astra, all findings fixed), all docs
-updated; release tag follows green CI on the docs commit. 0.5.0 adds `qshelf doctor`, the FAT-family vault refusal law
+**Current version:** 0.5.0 (2026-12-09) · **Status:** **released and tagged
+`v0.5.0`** (draft→matrix→SHA256SUMS→publish flow; assets verified after
+download, `install.sh` smoke-tested against the published release).
+Implemented and QA-reviewed (Muse workflow + hexe/astra, all findings
+fixed), all docs updated. 0.5.0 adds `qshelf doctor`, the FAT-family vault refusal law
 (`vault-filesystem-unsupported`, all three OSes), payload modes in
 manifests verified on restore, incremental reindex (ledger schema v3),
 INDEX.md drift by name in `status`, retention ages in `report`,
