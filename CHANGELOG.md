@@ -5,7 +5,7 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
-## 0.5.1 — 2026-12-10
+## [0.5.1] — 2026-12-10
 
 Review release: a four-reviewer deep review of 0.5.0 (core, Unix,
 Windows, commands) found one Windows blocker and several data-safety
@@ -1110,6 +1110,7 @@ has no `--force` escape, which is deliberate.
   `INDEX.md`. The vault is local by law, which keeps us clear of NFS `flock`
   unreliability.
 
+[0.5.1]: https://github.com/michelabboud/qshelf/releases/tag/v0.5.1
 [0.5.0]: https://github.com/michelabboud/qshelf/releases/tag/v0.5.0
 [0.4.1]: https://github.com/michelabboud/qshelf/releases/tag/v0.4.1
 [0.4.0]: https://github.com/michelabboud/qshelf/releases/tag/v0.4.0
