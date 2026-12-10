@@ -7,6 +7,13 @@ of truth and the git tag derived from it.
 
 ## [0.5.1] — 2026-12-10
 
+### Added
+
+- **`qshelf --llm-guide`** — the embedded agent guide (the troll/genie
+  pattern): verbs, exit codes, JSON forms, the laws agents hit, and
+  test-environment rules, printed before any vault exists.
+  `--llm-guide --json` wraps it in one object. Named in `--help`.
+
 Review release: a four-reviewer deep review of 0.5.0 (core, Unix,
 Windows, commands) found one Windows blocker and several data-safety
 issues on cross-filesystem moves; all findings are fixed below, each with

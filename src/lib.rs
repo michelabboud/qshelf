@@ -38,6 +38,7 @@ pub mod help;
 pub mod index;
 pub mod laws;
 pub mod ledger;
+pub mod llm_guide;
 pub mod manifest;
 pub mod movefs;
 pub mod platform;

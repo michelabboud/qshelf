@@ -48,7 +48,9 @@ const HELP_STYLES: Styles = Styles::styled()
         caller can write one, and what it buys is that the words are preserved in the\n\
         manifest for Michel to read afterwards. Treat it as a signature line, not a lock.\n\n\
         Judgment stays with you (WHETHER, and --reason); the mechanics live here.\n\n\
-        Vault root: $QSHELF_ROOT, else ~/.quarantine."
+        Vault root: $QSHELF_ROOT, else ~/.quarantine.\n\n\
+        Agents: `qshelf --llm-guide` prints the embedded agent guide (add `--json`\n\
+        to wrap it in one object); it needs no vault."
 )]
 struct Cli {
     /// Print without colour (also honoured: NO_COLOR, and a non-TTY stdout).
@@ -322,6 +324,39 @@ fn main() -> ExitCode {
     // to a library.
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let no_color = argv.iter().any(|a| a == "--no-color");
+
+    // `--llm-guide` is intercepted before clap, the way troll and genie do
+    // it: the guide must print before any vault exists, never error on a
+    // missing verb, and work in a bare invocation. Only the exact forms
+    // (optionally beside `--no-color`) are intercepted; anything else
+    // falls through to clap and errors as an unknown argument there.
+    {
+        let rest: Vec<&str> = argv[1..]
+            .iter()
+            .filter(|a| a.to_str() != Some("--no-color"))
+            .filter_map(|a| a.to_str())
+            .collect();
+        let guide = format!(
+            "qshelf {} — LLM guide\n\n{}",
+            env!("CARGO_PKG_VERSION"),
+            qshelf::llm_guide::GUIDE
+        );
+        if rest == ["--llm-guide"] {
+            print!("{guide}");
+            if !guide.ends_with('\n') {
+                println!();
+            }
+            return ExitCode::SUCCESS;
+        }
+        if rest == ["--llm-guide", "--json"] || rest == ["--json", "--llm-guide"] {
+            println!(
+                "{{\"version\":{},\"guide\":{}}}",
+                qshelf::cmd::json_string(env!("CARGO_PKG_VERSION")),
+                qshelf::cmd::json_string(&guide)
+            );
+            return ExitCode::SUCCESS;
+        }
+    }
     let color = if no_color {
         clap::ColorChoice::Never
     } else {
