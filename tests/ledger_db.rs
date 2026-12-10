@@ -387,17 +387,25 @@ fn reindex_drop_never_deletes_a_busy_ledger() {
     vault.run(["reindex", "--drop"]).assert_ok();
 }
 
-/// F9: the rollback journal goes with the database, or a stale one is a
-/// hot journal beside the rebuilt file.
+/// F9: the rollback journal and WAL go with the database. Defence in
+/// depth, stated honestly: measured 2026-12-10, SQLite itself clears stale
+/// sidecars when it opens the freshly emptied database, so this test also
+/// passes without reindex's own removal. It pins the outcome either way.
 #[test]
 fn reindex_drop_removes_the_journal_with_the_database() {
     let vault = TestVault::new("ledger-drop-journal");
     populate(&vault);
     vault.run(["reindex"]).assert_ok();
+    // An empty rollback journal (SQLite itself may clear that one) and a
+    // stray WAL, which a rollback-mode database never looks at — so only
+    // reindex removing it makes it go.
     let journal = vault.root.join("ledger.db-journal");
+    let wal = vault.root.join("ledger.db-wal");
     std::fs::write(&journal, b"").unwrap();
+    std::fs::write(&wal, b"left by a crashed writer").unwrap();
     vault.run(["reindex", "--drop"]).assert_ok();
     assert!(!journal.exists(), "the journal was left behind");
+    assert!(!wal.exists(), "the WAL was left behind");
 }
 
 /// Review test gap: incremental reindex must refresh a row whose manifest
