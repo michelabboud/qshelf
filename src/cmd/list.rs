@@ -131,7 +131,12 @@ pub fn run(ctx: &Ctx, state: State, json: bool) -> Result<()> {
     // (I1): list them here, with the provenance their INDEX row carries.
     if state == State::Db {
         let listing = crate::cmd::db::list_copies(&ctx.vault)?;
-        let index_rows = crate::index::rows(&ctx.vault)?;
+        // INDEX.md is the secondary record: unreadable, it costs the copies
+        // their provenance, not their visibility.
+        let index_rows = crate::index::rows(&ctx.vault).unwrap_or_else(|e| {
+            eprintln!("warning: {e} — db copies are shown without their source and reason");
+            Vec::new()
+        });
         for copy in listing.copies {
             let provenance = crate::cmd::db::provenance_of(&index_rows, &copy.name);
             let usage = walker.measure(&copy.path);

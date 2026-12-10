@@ -114,7 +114,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     // Database copies are files in db/ with their provenance in INDEX.md
     // (I1). Their date is the row's, falling back to the name's
     // `YYYY-MM-DD_` prefix for a copy whose row is missing.
-    let index_rows = crate::index::rows(&ctx.vault)?;
+    // INDEX.md is the secondary record: unreadable, it costs the copies
+    // their provenance, not their visibility.
+    let index_rows = crate::index::rows(&ctx.vault).unwrap_or_else(|e| {
+        eprintln!("warning: {e} — db copies are shown without their source and reason");
+        Vec::new()
+    });
     for copy in crate::cmd::db::list_copies(&ctx.vault)?.copies {
         let provenance = crate::cmd::db::provenance_of(&index_rows, &copy.name);
         let when = provenance
