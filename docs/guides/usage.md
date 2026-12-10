@@ -41,6 +41,15 @@ irm https://raw.githubusercontent.com/michelabboud/qshelf/main/scripts/install.p
 Both accept a pinned version and stage the candidate beside the
 destination, proving it runs and reports the expected version before
 replacing anything — a failed upgrade never destroys a working install.
+`install.sh` also keeps the binary it replaces as `qshelf.bak-<version>`
+beside the new one, refuses to install an older version over a newer one
+unless given `--force` (`curl … | sh -s -- --force v0.4.0`), and removes
+its staged candidate on every exit path.
+
+What the checksum proves: the digest comes from the same release as the
+archive, so a match proves the download arrived intact — not who
+published it. Trust in the publisher rests on HTTPS to github.com and the
+repository's access control.
 Or build from source, run from the repository root:
 
 ```
@@ -190,8 +199,20 @@ the disagreement.
 
 No refusals — read-only.
 
+`list --db` shows both kinds of thing that live in `db/`: database copies
+made by `qshelf db` (plain files, with the source and reason taken from
+their `INDEX.md` row) and hand-quarantined database items (directories,
+`QUARANTINE.md` §3). An item whose manifest is unreadable says what its
+payload directory actually holds — still there, empty, or uncheckable —
+rather than assuming. Sizes are apparent sizes with every hard-linked
+file counted once; entries that could not be read are counted and named
+("1 unreadable entry not counted") instead of silently shrinking the total.
+The derived index is opened read-only.
+
 `--json` switches the page for a machine reader: one compact object with
-per-item fields (`item`, `from`, `age_seconds`, `payload_bytes`, `reason`,
+per-item fields (`item`, `kind` — `item` or `db-copy`, `from`,
+`age_seconds`, `payload_bytes`, `unreadable_entries`, `payload` —
+`present`/`empty`/`unknown` for an unreadable manifest, `reason`,
 `outcome`, `manifest`, `error`, `index_rows`, `index_stale`). Numbers are
 numbers, not column scrapes.
 
@@ -204,7 +225,8 @@ screen, then `[r]estore`, `[h]old`, `[l]eave` (Enter), or `[q]uit`. Answers
 come from stdin, so a terminal and a piped script drive identical code;
 EOF stops the walk with the rest left in place, and the closing tally says
 what happened (restored / held / left / failed). A refused restore is
-reported and the walk continues. Items with unreadable manifests offer
+reported and the walk continues — and the walk then exits 1 ("N actions
+failed"), so a piped answer script cannot mistake it for success. Items with unreadable manifests offer
 only leave/quit. There is deliberately no delete answer — destruction
 keeps its own attested verb.
 
@@ -235,12 +257,31 @@ destination — pass `--to` instead of ever overwriting it).
 `qshelf db --pg <DATABASE> [--host H] [--port N] [--user U] --reason "<why>"`
 
 Copies a database into `db/` — the source is never moved or written.
-SQLite goes through the Online Backup API (consistent against a live
-WAL writer, unlike `cp`) opened read-only; PostgreSQL goes through
-`pg_dump` in custom format. The copy is verified in staging first
-(integrity + per-table row counts against the source for SQLite;
-non-empty plus `pg_restore --list` for PostgreSQL) and published by
-rename onto a claimed name, then recorded in `INDEX.md` with its reason.
+SQLite goes through the Online Backup API opened read-only; the source's
+row counts and the backup are taken inside one read transaction on one
+connection, so the copy and the counts it is checked against are the same
+snapshot even while a WAL writer keeps writing (unlike `cp`). The copy is
+exactly the file that passed the location laws — it is not re-resolved
+afterwards. A virtual table whose module this build lacks (an app's FTS or
+custom extension) is copied but cannot be counted: it is named in a
+warning and in the proof line, not refused.
+
+PostgreSQL goes through `pg_dump --format=custom --no-password`: the dump
+keeps ownership and GRANTs, and a missing credential fails at once instead
+of waiting on a prompt no lane can answer. Credentials come from libpq's
+own channels (`PGPASSWORD`, `~/.pgpass`, a service file), never argv.
+`--host` takes a host name, an IPv4 or IPv6 address (bare, e.g. `::1`), or
+an existing absolute Unix-socket directory; the `INDEX.md` row records the
+database together with the host and port it came from.
+
+The copy is verified in staging first (integrity + per-table row counts
+for SQLite; non-empty plus `pg_restore --list` for PostgreSQL) and
+published by rename onto a claimed name, then recorded in `INDEX.md` with
+its reason — the source path and the reason encoded, so a newline cannot
+forge a second row. A failed copy leaves nothing behind. A `qshelf db`
+killed mid-copy can leave a hidden `.{name}.tmp-…` staging file in `db/`:
+it is never counted as a copy or as `INDEX.md` drift, and `status` and
+`doctor` name it so it can be checked and removed by hand.
 Refusals: `/tmp`, vault-internal, `.git`, and symlinked sources (the
 `put` location laws), non-SQLite files, and database/host/user names
 that could be read as options. Restoring is your existing tooling's job
@@ -294,12 +335,20 @@ Since v0.2.0 it also prints two more lines:
 - **`index:`** — the derived index's state: `in step with the manifests`
   (with its row count), `STALE` (rows disagree with the manifests by name,
   state or stat fingerprint — a crashed lane can leave counts equal and
-  rows stale, so counts alone never certify), `unreadable` (the file exists
-  but could not be opened), or `none yet` (no `ledger.db` at all). Absence
-  names itself rather than staying silent about it.
+  rows stale, so counts alone never certify), `unreadable` (damaged, or a
+  different schema — `qshelf reindex` repairs both), `busy` (another
+  qshelf process holds it right now: retry, never `--drop`), or `none yet`
+  (no `ledger.db` at all). Absence names itself rather than staying silent
+  about it. The ledger is probed and opened read-only; `status` never
+  creates, migrates or re-permissions it.
 - **`index.md:`** — printed only when `INDEX.md`'s rows disagree with the
-  manifest-bearing items (plus `db/` backups) on disk, compared by item
+  manifest-bearing items (plus `db/` copies) on disk, compared by item
   name: a missing row traded for a duplicate still counts as drift.
+- **`db/:`** — printed only when an interrupted `qshelf db` left staging
+  files behind; they are named, and never counted as copies or drift.
+- **`sizes:`** — printed only when some entries could not be read; the
+  totals are then a lower bound. Sizes are apparent sizes, each
+  hard-linked file counted once across the whole page.
 - **`warn:`** — the warning channel in use, named once, e.g. `stderr only`
   or `stderr only + telefox → dm:michel`. This line does not repeat itself
   per operation; see "The warning channel" below for why.
@@ -327,9 +376,14 @@ $ qshelf status
   warn: stderr only + telefox → dm:michel
 ```
 
+The `db` row counts database copies made by `qshelf db` as well as
+hand-quarantined database items, so a vault holding only copies never
+reads "nothing is set aside".
+
 No refusals. `--json` emits the same facts as one object (per-state
 `items`/`bytes`, totals, oldest inbox item, ledger rows, `index_md_drift`,
-index state, warn channel) for agents that would rather parse than scrape.
+index state, `db_staging_leftovers`, `unreadable_entries`, warn channel)
+for agents that would rather parse than scrape.
 
 ### `query`
 
@@ -337,9 +391,11 @@ index state, warn channel) for agents that would rather parse than scrape.
 [--outcome TEXT] [--since DATE] [--until DATE] [--json]`
 
 Asks the derived index: every set filter ANDs together, dates bound the
-quarantine time (`--until` includes the whole day). With no `ledger.db` it
-refuses and names the fix (`qshelf reindex`) instead of silently walking
-manifests — answering from the index is the verb's whole point. When the
+quarantine time (`--until` includes the whole day). With no `ledger.db` —
+or a damaged or wrong-schema one — it refuses and names the fix
+(`qshelf reindex`) instead of silently walking manifests: answering from
+the index is the verb's whole point. A busy ledger is "retry", never a
+repair. The ledger is opened read-only. When the
 index's rows disagree with the manifests (by name, state or fingerprint)
 it says the results may be stale and sets `stale:true` in JSON;
 no verb *decides* from these rows (ADR 0004), query only presents them.
@@ -356,7 +412,10 @@ cannot drift from the vault. It also prints a **retention** line (and a
 window have been carried — fresh (<7d), aged (7–30d), old (31–90d) and
 ancient (>90d) — because a payload you have carried for a quarter is a
 different risk than one from Tuesday. Items with unreadable manifests are listed
-with the error (their date cannot be proven, so no window excludes them).
+with the error and what their payload directory actually holds (their date
+cannot be proven, so no window excludes them). Database copies made by
+`qshelf db` in the window are listed too, dated by their `INDEX.md` row,
+with their source and reason (`kind: "db-copy"` in JSON).
 `--since` is required: a windowless report dumps the vault's whole history
 into every close-out.
 
@@ -405,24 +464,34 @@ Needs no vault.
 
 ### `man`
 
-`qshelf man <DIR>`
+`qshelf man [--force] <DIR>`
 
 Writes `qshelf.1` plus one page per verb into `DIR` (created if
-missing), likewise generated from the CLI definition. Pages are created
-exclusively: running `man` twice into the same directory refuses at the
-first existing page and overwrites nothing. Needs no vault.
+missing), likewise generated from the CLI definition. All or nothing: the
+pages are rendered, written to a private staging directory inside `DIR`,
+and only then renamed into place. Without `--force`, any existing page
+refuses the whole run before a byte is written, naming the pages.
+`--force` regenerates the set after an upgrade, replacing each page by
+rename — a symlink at a page name is replaced, never followed. Needs no
+vault.
 
 ### `doctor`
 
 `qshelf doctor [--json]`
 
 Proves this platform can keep the vault's guarantees: the vault root is
-adoptable (including the FAT-filesystem law), the filesystem type,
-owner-only access, `INDEX.md` drift by name, derived-ledger schema and
-agreement with the manifests, temp writability and symlink creation
-(probed in exclusively created owner-only directories under temp —
-removed entry-by-entry, never recursively), and on Windows the
-long-path registry policy plus this build's manifest. Read-only about
+adoptable (including the FAT-filesystem law), the filesystem type — FAT
+and RAM-backed filesystems (`tmpfs`, `ramfs`: the vault would vanish at
+reboot) fail; network and virtual ones (NFS, SMB/CIFS, 9p, WSL `drvfs`,
+FUSE) warn — owner-only access, `INDEX.md` drift by name (database copies
+counted, staging leftovers of an interrupted `qshelf db` named separately),
+derived-ledger schema and agreement with the manifests (a busy ledger is
+"busy, retry"; a damaged or wrong-schema one says `qshelf reindex`), temp
+writability and symlink creation (probed in exclusively created
+owner-only directories under temp — removed entry-by-entry, never
+recursively, on every path, and the detail says so only when the cleanup
+actually succeeded), and on Windows the long-path registry policy plus
+this build's manifest. Read-only about
 the vault: it opens nothing for mutation and creates no layout, so it
 is safe on a vault that is currently refused. Exit nonzero only when a
 check FAILs; warnings and skips exit 0. `--json` emits
@@ -461,12 +530,15 @@ status value that can disagree with where the bytes actually live.
 deliberately kept, still fully recoverable. `closed/` holds manifests, not
 goods — the payload is gone either because it was restored or because it
 was deleted with approval, and the manifest's `outcome` line says which.
-`db/` is the same lifecycle for database dumps and copies (see
-`QUARANTINE.md` §3). No `qshelf` verb writes into `db/` — it is listed,
-counted, and searched, but items only arrive there by hand. The tool has no
-database awareness whatsoever: point `put` at a `.sqlite` file and it will
-move that file like any other, with no idea whether a service has it open.
-Deciding that is your job, and §3 is where the procedure for it lives.
+`db/` holds two kinds of thing. Database **copies** arrive through
+`qshelf db`: plain files, never moved out again, each recorded by one
+`INDEX.md` row that carries its source and reason. Hand-quarantined
+database **items** follow the same lifecycle as any other item (see
+`QUARANTINE.md` §3) and arrive by hand. `list --db`, `status` and
+`report` show both. `put` itself has no database awareness: point it at a
+`.sqlite` file and it will move that file like any other, with no idea
+whether a service has it open — use `qshelf db` to copy a database, and
+§3 for the procedure to set one aside.
 
 ## The warning channel
 

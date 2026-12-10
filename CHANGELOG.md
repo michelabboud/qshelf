@@ -5,6 +5,68 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## Unreleased
+
+### Fixed
+
+- **`qshelf db` copies are visible** to `list --db`, `status` and `report`
+  (they are plain files, which the item-directory listing never returned,
+  so `status` could say "nothing is set aside" over a `db/` full of copies).
+  `list --db` shows each copy's source and reason from its `INDEX.md` row.
+- **`qshelf db` encodes its `INDEX.md` row** — source path and reason — as
+  `put` does, so a newline in a file name or a reason cannot forge a row.
+- **SQLite copies verify against a live writer**: the source row counts
+  and the Online Backup now come from one read snapshot on one connection;
+  counting first and copying afterwards failed verification whenever the
+  database was being written.
+- **The SQLite file copied is the one validated** (no second resolution of
+  the operator's path), opened read-only and no-follow.
+- **A virtual table whose module this build lacks** (FTS, a custom
+  extension) no longer blocks a SQLite copy: it is copied, named in a
+  warning, and left out of the row-count verification.
+- **`qshelf db --pg`**: the dump keeps ownership and GRANTs (no more
+  `--no-owner`/`--no-privileges`); `--no-password` makes a missing
+  credential fail at once instead of waiting on a prompt; `--host` accepts
+  IPv6 addresses and absolute Unix-socket directories; the `INDEX.md` row
+  records the host and port the dump came from.
+- **An interrupted `qshelf db`** no longer leaves a permanent `INDEX.md`
+  drift alarm: its hidden staging file is excluded from copies and drift,
+  and `status`/`doctor` name it for removal by hand. A failed publish now
+  removes its staging file.
+- **`doctor` and `status` never advise `reindex --drop` for a busy
+  ledger** — busy is reported as "busy, retry"; damaged or wrong-schema
+  ledgers point at plain `qshelf reindex`, which repairs both.
+- **`doctor` fails a vault on a RAM-backed filesystem** (`tmpfs`, `ramfs`)
+  and warns on network or virtual ones (NFS, SMB/CIFS, 9p, WSL `drvfs`,
+  FUSE).
+- **`doctor` probe cleanup is honest**: the temp probe directory is removed
+  on every path (a failed probe used to leak it), and "cleaned up" is said
+  only after the cleanup succeeded.
+- **`status`, `list` and `query` open the derived ledger read-only**, after
+  a read-only schema probe; they no longer create a schema in, or
+  re-permission, a ledger file.
+- **`review` exits 1 when an action failed** during the walk, and its
+  "stopped early" line names the state being walked (`held` included).
+- **Unreadable manifests no longer claim "the payload is still here"**
+  without checking: `list` and `report` say whether the payload directory
+  still holds anything.
+- **`qshelf man` never leaves a partial set**: pages are staged and
+  published together, an existing page refuses the run before anything is
+  written, and `--force` regenerates the set (replacing a symlinked page,
+  never following it).
+- **Sizes in `status`, `list` and `review`** count each hard-linked file
+  once and name unreadable entries instead of silently omitting them.
+- **`install.sh`** removes its staged candidate on every exit path, keeps
+  the replaced binary as `qshelf.bak-<version>`, refuses a downgrade
+  unless `--force`, and states that the checksum proves integrity, not the
+  publisher.
+
+### Documentation
+
+- The Homebrew formula's digests are now a documented release step
+  (`packaging/homebrew/RELEASING.md`).
+- The usage guide no longer says no verb writes into `db/`.
+
 ## [0.5.0] — 2026-12-09
 
 ### Added
