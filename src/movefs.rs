@@ -76,7 +76,7 @@ impl MoveKind {
                 "rename with a held-open claim (this filesystem lacks RENAME_NOREPLACE)"
             }
             MoveKind::Rename(NoReplaceMethod::FilesystemNoReplace) => {
-                "MoveFileEx without replace, atomic, same volume"
+                "rename through an exclusively held handle without replace, atomic, same volume"
             }
             MoveKind::CopyVerify => {
                 "copy + fsync + re-hash + verify + bounded remove (EXDEV fallback)"

@@ -57,10 +57,12 @@ pub enum NoReplaceMethod {
     /// An `O_EXCL` placeholder held open, re-verified immediately before an
     /// ordinary `rename` over it. Not atomic. macOS and other Unixes.
     ClaimAndVerify,
-    /// `MoveFileEx` without `MOVEFILE_REPLACE_EXISTING`: the filesystem
-    /// checks that the destination name is free and renames under its own
-    /// directory lock, so an occupied name is refused atomically and never
-    /// replaced. Windows only (on NTFS, which the vault requires).
+    /// A rename through a source handle held with DELETE access and no
+    /// share-delete (`FileRenameInfo`, `ReplaceIfExists = FALSE`): the
+    /// filesystem checks the destination name is free and renames under
+    /// its own directory lock, so an occupied name is refused atomically
+    /// and never replaced, and no second lane can rename the same source
+    /// meanwhile. Windows only (on NTFS, which the vault requires).
     FilesystemNoReplace,
 }
 

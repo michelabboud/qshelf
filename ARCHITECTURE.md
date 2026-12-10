@@ -80,9 +80,10 @@ Three consequences worth stating plainly, because they are real and permanent:
    handle, and deletes each through that handle (`FileDispositionInfoEx`);
    a junction-redirected name fails its identity check and an entry held
    by someone else fails its open, both before the first deletion
-   (ADR 0013). The no-replace move is `MoveFileEx` without
-   `REPLACE_EXISTING`, which the filesystem refuses atomically; its source
-   and destination names still resolve under held directory handles.
+   (ADR 0013). The no-replace move holds its source exclusively (DELETE
+   access, no share-delete) and renames through that handle without
+   replacing, so two lanes cannot both move one item; the destination name
+   still resolves under a held directory handle.
 2. **The `--approved` gate is friction plus an audit record, not
    authentication.** Any caller can write a string containing "Michel".
 3. **`flock` is advisory**, so a process that never takes the lock can still
@@ -111,7 +112,7 @@ src/
 ├── fsident.rs     compatibility names over crate::platform
 ├── crates/qshelf-os-api/     FileId, RenameOutcome, PortableMode (no OS deps)
 ├── crates/qshelf-os-unix/    renameat2/openat/fd-relative ops + modes (libc)
-└── crates/qshelf-os-windows/ handles, MoveFileEx, by-handle deletion, DACLs (windows-sys)
+└── crates/qshelf-os-windows/ handles, by-handle rename and deletion, DACLs (windows-sys)
 ├── movefs.rs      PHASE 2 — the no-replace move, and the EXDEV staging path
 ├── manifest.rs    MANIFEST.md, in QUARANTINE.md's own field order
 ├── index.rs       INDEX.md, under an advisory flock
