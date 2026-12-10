@@ -270,8 +270,8 @@ fn a_held_payload_refuses_deletion_entirely() {
         "the manifest must be untouched"
     );
     assert!(
-        !out.stderr.contains("deleted"),
-        "the failure must not claim a deletion happened:\n{}",
+        out.stderr.contains("nothing was deleted"),
+        "the refusal must state that nothing was deleted:\n{}",
         out.stderr
     );
 }
