@@ -5,7 +5,12 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
-## Unreleased
+## 0.5.1 — 2026-12-10
+
+Review release: a four-reviewer deep review of 0.5.0 (core, Unix,
+Windows, commands) found one Windows blocker and several data-safety
+issues on cross-filesystem moves; all findings are fixed below, each with
+a test, and the full suite runs green on Linux, macOS and Windows.
 
 ### Fixed (Windows lane, review of 0.5.0)
 
