@@ -63,6 +63,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
 
     // The payload must still be exactly what the manifest says it is.
     movefs::verify_entries(&manifest.entries, &actual, laws::PAYLOAD_INTEGRITY)?;
+    // F3: a mode changed while shelved is metadata drift, not corruption —
+    // named here, and the recorded mode put back once the payload lands.
+    let drift = movefs::mode_drift(&manifest.entries, &actual);
 
     let source = payload.join(&actual[0].rel);
     let destination = args
@@ -125,8 +128,41 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     // the manifest INSIDE its constructor, and pins the payload open while it
     // does — so this call site cannot obtain permission to move without the
     // verification having happened.
+    for line in &drift {
+        eprintln!(
+            "{} mode changed while shelved — {line}; the recorded mode is put back on restore",
+            style.yellow("warning:")
+        );
+    }
     let auth = crate::validate::authorize_restore(&source, &manifest.entries)?;
     let move_kind = movefs::move_path(auth, &destination, MoveOptions::from_env())?;
+
+    // The landed payload gets its recorded metadata back: the mode for
+    // every entry (F3), and the platform's security record where one was
+    // captured (hook 2). The move has happened, so a failure here is a
+    // loud warning, not an error that would read as "nothing moved".
+    for failure in movefs::apply_recorded_modes(&destination, &manifest.entries) {
+        eprintln!(
+            "{} the restored payload is in place, but its recorded mode could not be re-applied: {failure}",
+            style.yellow("warning:")
+        );
+    }
+    for meta in &manifest.entry_meta {
+        let Some(record) = &meta.security else {
+            continue;
+        };
+        let path = match meta.rel.split_once('/') {
+            Some((_, rest)) => destination.join(rest),
+            None => destination.clone(),
+        };
+        if let Err(e) = crate::platform::restore_security(&path, record) {
+            eprintln!(
+                "{} the restored payload is in place, but the security record of {} could not be re-applied: {e}",
+                style.yellow("warning:"),
+                path.display()
+            );
+        }
+    }
 
     // ---- Phase 3: the record ---------------------------------------------
     // `closed/` holds manifests, not goods (QUARANTINE.md §5), so the payload
