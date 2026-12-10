@@ -10,7 +10,7 @@
 
 use crate::cmd::{Ctx, check_date, detail, json_string};
 use crate::error::{Error, Result};
-use crate::ledger::{Ledger, SearchFilter};
+use crate::ledger::{Ledger, SCHEMA_VERSION, SchemaState, SearchFilter};
 
 pub struct Args {
     pub system: Option<String>,
@@ -37,13 +37,35 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     }
 
     let db_path = ctx.vault.root().join(crate::ledger::FILE_NAME);
-    if !db_path.exists() {
-        return Err(Error::env(format!(
-            "no derived index at {} — run `qshelf reindex` to build one from the manifests",
-            db_path.display()
-        )));
+    // Probe, then open read-only (M1): a query never creates, migrates or
+    // re-permissions the ledger. Each state that cannot answer names its
+    // own fix — and a busy ledger is "retry", never a repair.
+    match Ledger::schema_state(&db_path) {
+        SchemaState::Missing => {
+            return Err(Error::env(format!(
+                "no derived index at {} — run `qshelf reindex` to build one from the manifests",
+                db_path.display()
+            )));
+        }
+        SchemaState::Busy(e) => {
+            return Err(Error::env(format!(
+                "the derived index is busy ({e}) — another qshelf process holds it; retry when it finishes"
+            )));
+        }
+        SchemaState::Damaged(e) => {
+            return Err(Error::env(format!(
+                "{} is not readable as the derived index ({e}) — run `qshelf reindex`",
+                db_path.display()
+            )));
+        }
+        SchemaState::Version(v) if v != SCHEMA_VERSION => {
+            return Err(Error::env(format!(
+                "the derived index has schema version {v}, this qshelf speaks {SCHEMA_VERSION} — run `qshelf reindex`"
+            )));
+        }
+        SchemaState::Version(_) => {}
     }
-    let ledger = Ledger::open(ctx.vault.root())?;
+    let ledger = Ledger::open_readonly(ctx.vault.root())?;
 
     let filter = SearchFilter {
         system: args.system.clone(),

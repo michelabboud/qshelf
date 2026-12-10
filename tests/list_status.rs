@@ -339,3 +339,156 @@ fn status_disk_lists_largest_items_first() {
     out.assert_ok();
     assert!(!out.stdout.contains("largest items:"), "{}", out.stdout);
 }
+
+#[test]
+fn an_unreadable_manifest_in_closed_does_not_claim_a_payload_that_is_gone() {
+    let vault = TestVault::new("list-closed-broken");
+    vault.write("a.txt", "x");
+    vault.run(["put", "a.txt", "--reason", "x"]).assert_ok();
+    let item = vault.only_item("inbox");
+    vault.run(["restore", &item]).assert_ok();
+    assert_eq!(vault.only_item("closed"), item);
+    std::fs::write(
+        vault.item_dir("closed", &item).join("MANIFEST.md"),
+        "corrupted",
+    )
+    .unwrap();
+
+    let out = vault.run(["list", "--closed"]);
+    out.assert_ok();
+    assert!(
+        out.stdout.contains("manifest is unreadable"),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        !out.stdout.contains("payload is still here"),
+        "the payload was restored — claiming it is still here sends the operator looking for nothing:\n{}",
+        out.stdout
+    );
+    assert!(out.stdout.contains("nothing remains"), "{}", out.stdout);
+
+    let out = vault.run(["report", "--since", "2000-01-01"]);
+    out.assert_ok();
+    assert!(
+        !out.stdout.contains("payload is still"),
+        "report must not claim the payload either:\n{}",
+        out.stdout
+    );
+    assert!(out.stdout.contains("nothing remains"), "{}", out.stdout);
+}
+
+#[test]
+fn an_unreadable_manifest_with_its_payload_still_says_so() {
+    let vault = TestVault::new("list-inbox-broken-payload");
+    vault.write("a.txt", "x");
+    vault.run(["put", "a.txt", "--reason", "x"]).assert_ok();
+    let item = vault.only_item("inbox");
+    std::fs::write(
+        vault.item_dir("inbox", &item).join("MANIFEST.md"),
+        "corrupted",
+    )
+    .unwrap();
+    let out = vault.run(["list"]);
+    out.assert_ok();
+    assert!(
+        out.stdout.contains("payload is still here"),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn read_only_verbs_never_write_the_derived_ledger() {
+    let vault = TestVault::new("ledger-readonly");
+    vault.write("a.txt", "x");
+    vault.run(["put", "a.txt", "--reason", "x"]).assert_ok();
+    // A ledger file the read-only verbs must leave exactly as they found
+    // it: empty (schema version 0). Opening it writable would create the
+    // schema in it — and tighten its mode.
+    let ledger = vault.root.join("ledger.db");
+    let _ = std::fs::remove_file(&ledger);
+    std::fs::write(&ledger, b"").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    for args in [
+        vec!["status"],
+        vec!["status", "--json"],
+        vec!["list"],
+        vec!["list", "--json"],
+    ] {
+        vault.run(&args).assert_ok();
+    }
+    let out = vault.run(["query"]);
+    assert_eq!(out.code, 1, "{}", out.stderr);
+    assert!(out.stderr.contains("qshelf reindex"), "{}", out.stderr);
+
+    assert_eq!(
+        std::fs::metadata(&ledger).unwrap().len(),
+        0,
+        "status, list and query must not create a schema in the ledger"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&ledger).unwrap().permissions().mode() & 0o777,
+            0o640,
+            "read-only verbs must not re-permission the ledger"
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn sizes_count_a_hard_link_once_and_name_unreadable_entries() {
+    use std::os::unix::fs::PermissionsExt;
+    let vault = TestVault::new("size-honest");
+    let dir = vault.work.join("tree");
+    std::fs::create_dir_all(dir.join("locked")).unwrap();
+    std::fs::write(dir.join("big.bin"), vec![7u8; 1000]).unwrap();
+    std::fs::hard_link(dir.join("big.bin"), dir.join("same.bin")).unwrap();
+    std::fs::write(dir.join("locked").join("hidden.bin"), vec![1u8; 500]).unwrap();
+    vault
+        .run(["put", "tree", "--dir", "--reason", "sizes"])
+        .assert_ok();
+    let item = vault.only_item("inbox");
+
+    let out = vault.run(["list", "--json"]);
+    out.assert_ok();
+    assert!(
+        out.stdout.contains("\"payload_bytes\":1500"),
+        "two links to one 1000-byte file are 1000 bytes, plus 500:\n{}",
+        out.stdout
+    );
+
+    let locked = vault
+        .item_dir("inbox", &item)
+        .join("payload")
+        .join("tree")
+        .join("locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked).is_ok() {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        eprintln!("SKIPPED the unreadable half: running with privileges that read a 000 directory");
+        return;
+    }
+    let out = vault.run(["list"]);
+    let status = vault.run(["status"]);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    out.assert_ok();
+    assert!(
+        out.stdout.contains("1 unreadable entry not counted"),
+        "an unreadable subtree is named, not silently dropped:\n{}",
+        out.stdout
+    );
+    status.assert_ok();
+    assert!(
+        status.stdout.contains("unreadable entry not counted"),
+        "{}",
+        status.stdout
+    );
+}

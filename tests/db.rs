@@ -252,6 +252,107 @@ fn sqlite_copy_index_row_encodes_newlines_in_reason_and_file_name() {
 }
 
 #[test]
+fn db_copies_are_visible_to_list_status_and_report() {
+    let vault = TestVault::new("db-visible");
+    make_sqlite(&vault.work.join("app.db"), 3);
+    vault
+        .run(["db", "app.db", "--reason", "before the migration"])
+        .assert_ok();
+    let copy = db_dir_files(&vault, ".db").remove(0);
+
+    let out = vault.run(["list", "--db"]);
+    out.assert_ok();
+    assert!(
+        out.stdout.contains(&copy),
+        "list --db must show the copy {copy}:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("before the migration"),
+        "list --db shows the copy's reason from its INDEX row:\n{}",
+        out.stdout
+    );
+    assert!(!out.stdout.contains("db is empty"), "{}", out.stdout);
+
+    let out = vault.run(["list", "--db", "--json"]);
+    out.assert_ok();
+    assert!(
+        out.stdout.contains(&format!("\"item\":\"{copy}\"")),
+        "{}",
+        out.stdout
+    );
+
+    let out = vault.run(["status"]);
+    out.assert_ok();
+    assert!(
+        !out.stdout.contains("nothing is set aside"),
+        "status must not say the vault is empty while a db copy exists:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("db         1 item"),
+        "status counts the copy under db:\n{}",
+        out.stdout
+    );
+    assert!(!out.stdout.contains("DRIFT"), "{}", out.stdout);
+
+    let out = vault.run(["status", "--json"]);
+    out.assert_ok();
+    assert!(out.stdout.contains("\"db\":{\"items\":1"), "{}", out.stdout);
+
+    let date = &copy[..10];
+    let out = vault.run(["report", "--since", date]);
+    out.assert_ok();
+    assert!(
+        out.stdout.contains(&copy),
+        "report must list the copy taken in its window:\n{}",
+        out.stdout
+    );
+    let out = vault.run(["report", "--since", date, "--json"]);
+    out.assert_ok();
+    assert!(out.stdout.contains("\"db\":1"), "{}", out.stdout);
+}
+
+#[test]
+fn a_crashed_db_staging_file_is_not_a_permanent_drift_alarm() {
+    let vault = TestVault::new("db-staging-leftover");
+    make_sqlite(&vault.work.join("app.db"), 1);
+    vault.run(["db", "app.db", "--reason", "x"]).assert_ok();
+    // What a `qshelf db` killed mid-copy leaves behind: its unguessable
+    // staging name, never a published one, and no INDEX row.
+    std::fs::write(
+        vault.root.join("db").join(".app.tmp-4242-deadbeef"),
+        b"partial",
+    )
+    .unwrap();
+
+    let out = vault.run(["status"]);
+    out.assert_ok();
+    assert!(
+        !out.stdout.contains("DRIFT"),
+        "a staging leftover has no INDEX row by design — it is not drift:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("abandoned"),
+        "the leftover is still named, not hidden:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("db         1 item"),
+        "the leftover is not counted as a copy:\n{}",
+        out.stdout
+    );
+
+    let out = vault.run(["doctor"]);
+    assert!(
+        out.stdout.contains("INDEX.md drift") && !out.stdout.contains("disagree"),
+        "doctor must not report drift for a staging leftover:\n{}",
+        out.stdout
+    );
+}
+
+#[test]
 fn sqlite_copy_verifies_against_a_live_writer() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
