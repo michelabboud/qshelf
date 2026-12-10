@@ -1045,11 +1045,13 @@ mod tests {
         // behaviour under test is that a same-filesystem move is a *rename*;
         // the method is asserted per platform so a Linux box losing the kernel
         // primitive is still caught.
-        #[cfg(target_os = "linux")]
+        // macOS joined Linux in 0.5.1: `renameatx_np(RENAME_EXCL)` is its
+        // kernel no-replace rename (U6), so APFS reports `Kernel` too.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert_eq!(kind, MoveKind::Rename(NoReplaceMethod::Kernel));
         #[cfg(windows)]
         assert_eq!(kind, MoveKind::Rename(NoReplaceMethod::WindowsClaim));
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         assert_eq!(kind, MoveKind::Rename(NoReplaceMethod::ClaimAndVerify));
 
         assert!(!src.exists());
