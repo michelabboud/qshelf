@@ -56,5 +56,5 @@ step, while their comments said one descriptor was held.
   its `unlinkat`, and a same-size write that lands within one timestamp tick
   on a filesystem with coarse timestamps. POSIX has no "unlink this inode if
   unchanged".
-- Windows has a path-based implementation of the same contract until lane C
-  makes it handle-based (`TODO(lane-c)` in `qshelf-os-windows`).
+- Windows has a minimal implementation of the same contract until lane C
+  completes it (`TODO(lane-c)` in `qshelf-os-windows`).
