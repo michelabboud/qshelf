@@ -138,6 +138,10 @@ pub fn front_door(s: &Style, unicode: bool, vault: &str) -> String {
             "qshelf completions <SHELL>",
             "print shell completions (bash/zsh/fish/…) to stdout",
         ),
+        (
+            "qshelf man <DIR>",
+            "write man pages (qshelf.1 + one per verb) into a directory",
+        ),
     ] {
         let _ = writeln!(b, "  {} {}", col(s, cmd), s.dim(what));
     }
@@ -274,6 +278,7 @@ mod tests {
             "laws",
             "doctor",
             "completions",
+            "man",
             "db",
         ] {
             assert!(

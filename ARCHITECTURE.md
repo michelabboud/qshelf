@@ -115,7 +115,9 @@ src/
 ├── config.rs      ~/.quarantine/config.toml, a strict TOML subset
 ├── warn.rs        the OUTBOUND-ONLY warning channel (ADR 0005)
 ├── ledger.rs      the DERIVED SQLite index, rebuildable (ADR 0004)
-└── cmd/           the verbs: put, list, restore, hold/close, status, reindex
+└── cmd/           the verbs: put, list, review, restore, hold/close, db,
+                   status, query, report, reindex, doctor — plus completions,
+                   man and laws, which need no vault and run before it opens
 ```
 
 Dependency direction is strictly downward: `cmd/` uses the mechanics, the
@@ -250,16 +252,19 @@ means nothing between threads of one process.
 | `config.toml` will not parse | A loud, line-numbered warning; the warning channel degrades to stderr and **every verb still works**. |
 | A warning backend hangs | Killed after `timeout_secs`; the operation is unaffected and the exit code unchanged. |
 | The derived index cannot be written | Reported on stderr; the operation succeeds and the exit code is unchanged. `status` then shows the index as stale. |
-| The derived index is corrupt or from a newer qshelf | Refused rather than touched; `reindex --drop` rebuilds it. No byte of payload is involved. |
+| The derived index is corrupt, damaged, or from a newer qshelf | Plain `reindex` replaces an unreadable file and upgrades a mismatched schema (said out loud); `--drop` forces it. A ledger another process holds (busy/locked) is refused and never unlinked. No byte of payload is involved. |
 | The warning channel fails | A loud line saying THE QUARANTINE ITSELF SUCCEEDED. Exit code unchanged, vault unchanged. |
 | Two lanes act on one item | One wins. The losers are told what happened and where the item went, rather than handed an ENOENT. Nothing is merged, nothing is lost. |
 
 ## What it deliberately does not do
 
-- **No database flows.** `QUARANTINE.md` §3 (PostgreSQL renames, `sqlite3
-  .backup`, Redis `COPY`, config-line commenting) stays a hand procedure in
-  v1. `db/` exists in the layout and is listed and counted, but no verb writes
-  there. ([ADR 0001](docs/adr/0001-vault-layout-as-lifecycle.md))
+- **No live-database mutation flows.** `QUARANTINE.md` §3 (PostgreSQL
+  renames, `sqlite3 .backup`, Redis `COPY`, config-line commenting) stays a
+  hand procedure for anything that touches a running database. What qshelf
+  does offer is the safe half: `qshelf db` puts a verified whole-file copy
+  (SQLite online backup or `pg_dump`) into `db/`, provenance in its
+  `INDEX.md` row, the source never moved or written.
+  ([ADR 0001](docs/adr/0001-vault-layout-as-lifecycle.md))
 - **No network, no telemetry, no datastore.** Rule 27, and the vault is private
   by law.
 - **No `--force`.** A law with an off switch is a suggestion.
@@ -284,8 +289,8 @@ means nothing between threads of one process.
   abort.
 - **Integration tests** drive the real binary through a harness
   (`tests/common/mod.rs`) that owns a uniquely named base directory and never
-  touches anything outside it. Bases live under `/dev/shm`, not `/tmp` — which
-  `qshelf` refuses by law — and that choice also provides a genuine
-  cross-device `EXDEV` test, since `/dev/shm` and the repository are on
-  different filesystems.
+  touches anything outside it. Bases live on tmpfs (`/dev/shm`) where one
+  exists — which also provides a genuine cross-device `EXDEV` test — else in
+  a `.qshelf-it-bases` sibling of the checkout. Never under temp or inside
+  the repository: both are refused by law.
 - **Concurrency tests** spawn real processes.

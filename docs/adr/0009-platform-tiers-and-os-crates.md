@@ -81,3 +81,31 @@ Policy decisions this ADR settles:
 - The guarantee wording in the README now names the tier per OS instead of
   promising the Linux primitive everywhere. Writing Linux guarantees in
   prose on a Windows build is exactly the failure ADR 0007 existed to stop.
+
+## Addendum (0.5.0, 2026-12-09)
+
+Amends, without rewriting, three bullets above:
+
+- **Temp law list (Unix)**: now `/tmp` *and* the canonical system temp
+  directory, so macOS `$TMPDIR` (`/var/folders/...`) falls under the law.
+- **FAT vaults**: the policy stated above is now an enforced law
+  (`vault-filesystem-unsupported`) on all three OSes, probed on the
+  deepest existing ancestor so a not-yet-created vault root is judged by
+  the volume it would land on.
+- **Long paths**: MSVC builds now ship a longPathAware manifest via a
+  linker `/MANIFESTINPUT` from `build.rs`; `qshelf doctor` reports
+  support only when both the manifest and the LongPathsEnabled policy
+  hold.
+
+Two review findings hardened the tier story without changing it:
+
+- **Probes ask about ancestors that exist.** Every filesystem probe
+  (Linux mountinfo, macOS/BSD `statfs`/`statvfs`, Windows volume name)
+  resolves the deepest existing ancestor first, so enforcement and
+  `qshelf doctor` agree about a vault root that does not exist yet —
+  including a FAT volume folder-mounted into an NTFS drive.
+- **Deletion fixtures are share-mode holds, not DACL denies.** The
+  "Unix-only" consequence above is superseded: q2/r3 run on Windows CI
+  holding files open with exact share modes (0 for unreadable, read-only
+  share for undeletable), because deny ACEs proved unreliable fixtures
+  on admin-token runners.

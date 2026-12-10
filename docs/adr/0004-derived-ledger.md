@@ -97,3 +97,27 @@ is that the bytes are where it says they are.
   stale, unreadable, or absent. Absence names itself rather than being silent.
 - If a future verb ever needs to *read* the database to make a decision, this
   ADR is what it has to supersede first.
+
+## Addendum (0.5.0, 2026-12-09) — schema v3, incremental rebuild, honest stale checks
+
+- **Schema v3** adds a per-row manifest fingerprint
+  `(mtime_ns, size, inode, ctime_ns)` (Windows: file index + NTFS
+  ChangeTime), stat taken *before* the manifest is read, so `reindex` is
+  incremental: unchanged rows are kept, a manifest changed mid-read
+  mismatches next pass and refreshes. `(mtime, size)` alone stale-kept
+  same-size edits with preserved mtime; inode+ctime cannot be preserved
+  that way. A kept row must also still name the same manifest path — a
+  renamed vault refreshes every row.
+- **Busy is not damaged.** `schema_state` distinguishes a ledger another
+  process holds (busy/locked: refuse, never unlink) from one that is not
+  SQLite at all (damaged: plain `reindex` replaces it, said out loud).
+  Unlinking a live database strands its writer on an unlinked inode.
+- **`status`/`query`/`doctor` stale checks compare rows, not counts**:
+  names, states, paths and fingerprints must all agree
+  (`Ledger::matches_disk`). A crashed lane could leave counts equal and
+  rows stale; count equality certified it anyway.
+- **`INDEX.md` maintenance joins the warn-and-continue rule** (rule 2's
+  spirit): post-operation `INDEX.md` writes warn and never fail a move
+  that already happened. `qshelf db` backup rows remain legitimate
+  INDEX-only provenance — drift checks count `db/` files as indexed
+  things, so a backup never reads as permanent drift.

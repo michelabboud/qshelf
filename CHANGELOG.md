@@ -71,6 +71,21 @@ of truth and the git tag derived from it.
   release `checksums` CI job uploaded without `--repo` and so never
   attached `SHA256SUMS`. All three fixed; verification itself was and
   stays mandatory before install.
+- Post-review hardening (external astra review, 2026-12-09): `qshelf man`
+  no longer overwrites existing pages (`create_new`); filesystem probes
+  ask about the deepest existing ancestor so a first `put` cannot create
+  a vault the next invocation refuses; the deletion test hook can no
+  longer rewrite a shared inode or follow a symlink out of the payload;
+  `doctor`'s probes run in owner-only directories it creates itself;
+  manifest mode verification is header-driven (a current-format row
+  without a valid mode voids instead of skipping the check); a failed
+  Windows deletion restores the payload's attributes; `reindex` refuses
+  a busy ledger instead of unlinking it; `status`/`query`/`doctor` stale
+  checks compare rows by name/state/fingerprint; post-operation
+  `INDEX.md` failures warn instead of failing completed operations;
+  installers stage and verify a candidate before replacing a working
+  install; the release is created once as a draft and published only
+  when every archive and `SHA256SUMS` has landed.
 
 ## [0.4.1] — 2026-12-09
 

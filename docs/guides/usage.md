@@ -25,6 +25,24 @@ irreversible to recoverable, and it costs one command.
 
 ## Install
 
+From a GitHub release — download, SHA-256 verified against the release's
+`SHA256SUMS`, installed without building:
+
+```
+# Linux / macOS
+curl -fsSL https://raw.githubusercontent.com/michelabboud/qshelf/main/scripts/install.sh | sh
+```
+
+```
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/michelabboud/qshelf/main/scripts/install.ps1 | iex
+```
+
+Both accept a pinned version and stage the candidate beside the
+destination, proving it runs and reports the expected version before
+replacing anything — a failed upgrade never destroys a working install.
+Or build from source, run from the repository root:
+
 ```
 cargo install --path .
 ```
@@ -51,8 +69,14 @@ and `db/`. `qshelf` creates this layout on first run and tightens
 permissions if it finds them loosened. On Windows the default is
 `%USERPROFILE%\.quarantine` and "owner-only" is an inheritance-blocked
 DACL rather than mode bits; the vault must live on NTFS or ReFS (see
-ADR 0009). `QSHELF_DENY_PREFIXES` splits on `:` on Unix and `;` on
-Windows, like PATH.
+ADR 0009). On every OS a vault root on a FAT-family filesystem is
+refused outright (law `vault-filesystem-unsupported`): FAT has neither
+ACLs nor stable file identity, so neither the privacy nor the identity
+guarantee can be kept there — `qshelf doctor` names your filesystem.
+The temp law likewise covers the platform's own temp roots: `/tmp` and
+the canonical system temp directory (macOS `$TMPDIR` included), plus
+`%TMP%`/`%TEMP%` on Windows. `QSHELF_DENY_PREFIXES` splits on `:` on
+Unix and `;` on Windows, like PATH.
 
 Set `QSHELF_ROOT` to point the vault somewhere else. This override exists
 for two reasons, and only two: tests, so a test run never touches the real
@@ -268,10 +292,14 @@ is alive without risking a side effect.
 Since v0.2.0 it also prints two more lines:
 
 - **`index:`** — the derived index's state: `in step with the manifests`
-  (with its row count), `STALE` (a row count that disagrees with what is on
-  disk), `unreadable` (the file exists but could not be opened), or `none
-  yet` (no `ledger.db` at all). Absence names itself rather than staying
-  silent about it.
+  (with its row count), `STALE` (rows disagree with the manifests by name,
+  state or stat fingerprint — a crashed lane can leave counts equal and
+  rows stale, so counts alone never certify), `unreadable` (the file exists
+  but could not be opened), or `none yet` (no `ledger.db` at all). Absence
+  names itself rather than staying silent about it.
+- **`index.md:`** — printed only when `INDEX.md`'s rows disagree with the
+  manifest-bearing items (plus `db/` backups) on disk, compared by item
+  name: a missing row traded for a duplicate still counts as drift.
 - **`warn:`** — the warning channel in use, named once, e.g. `stderr only`
   or `stderr only + telefox → dm:michel`. This line does not repeat itself
   per operation; see "The warning channel" below for why.
@@ -300,8 +328,8 @@ $ qshelf status
 ```
 
 No refusals. `--json` emits the same facts as one object (per-state
-`items`/`bytes`, totals, oldest inbox item, ledger rows, index state,
-warn channel) for agents that would rather parse than scrape.
+`items`/`bytes`, totals, oldest inbox item, ledger rows, `index_md_drift`,
+index state, warn channel) for agents that would rather parse than scrape.
 
 ### `query`
 
@@ -312,7 +340,8 @@ Asks the derived index: every set filter ANDs together, dates bound the
 quarantine time (`--until` includes the whole day). With no `ledger.db` it
 refuses and names the fix (`qshelf reindex`) instead of silently walking
 manifests — answering from the index is the verb's whole point. When the
-index's row count disagrees with the disk it says so and may be stale;
+index's rows disagree with the manifests (by name, state or fingerprint)
+it says the results may be stale and sets `stale:true` in JSON;
 no verb *decides* from these rows (ADR 0004), query only presents them.
 
 ### `report`
@@ -322,7 +351,11 @@ no verb *decides* from these rows (ADR 0004), query only presents them.
 Emits the close-out "Quarantined" section the procedure requires — item,
 original path, one-line reason, outcome or still-set-aside state, and the
 restore command where one exists — read from the manifests, so the report
-cannot drift from the vault. Items with unreadable manifests are listed
+cannot drift from the vault. It also prints a **retention** line (and a
+`retention` object in JSON): how long the still-set-aside items in the
+window have been carried — fresh (<7d), aged (7–30d), old (31–90d) and
+ancient (>90d) — because a payload you have carried for a quarter is a
+different risk than one from Tuesday. Items with unreadable manifests are listed
 with the error (their date cannot be proven, so no window excludes them).
 `--since` is required: a windowless report dumps the vault's whole history
 into every close-out.
@@ -333,17 +366,20 @@ No refusals beyond a malformed date bound.
 
 `qshelf reindex [--drop]`
 
-Rebuilds `ledger.db` from scratch, reading nothing but the manifests on disk.
-This is both the proof that the derived index is a build artifact and the
-repair path for it: reach for it when the file is deleted, corrupt,
-unreadable, stale (its row count disagrees with what `status` or `list`
-finds on disk), or written by a newer `qshelf` than the one currently
-installed — the ledger refuses to open a schema version ahead of its own
-rather than touch it. `--drop` deletes the existing file first instead of
-updating it in place; use it when the file itself is suspect (permissions,
-corruption) rather than merely stale. Either way the result is identical:
-every row rebuilt from `MANIFEST.md`, with nothing carried over from the old
-file. A captured run:
+Reads nothing but the manifests on disk. This is both the proof that the
+derived index is a build artifact and the repair path for it.
+
+Since 0.5.0 it is **incremental**: each row fingerprints its manifest by
+`(mtime, size, inode, ctime)` — stat taken before the read — so rows whose
+manifests are unchanged are kept, and the summary says how many were kept
+vs refreshed. A schema-version mismatch is upgraded in place (the file is
+deleted and rebuilt, said out loud), and a file that is not readable as
+SQLite at all is replaced the same way — plain `reindex` repairs both. The
+one refusal: if another qshelf process holds the ledger (busy/locked), it
+refuses and deletes nothing — unlinking a live database out from under its
+writer would strand it. `--drop` deletes the existing file first; use it
+when the file itself is suspect (permissions, corruption) rather than
+merely stale. A captured run:
 
 ```
 $ qshelf reindex --drop
@@ -355,9 +391,42 @@ reindex — rebuilding the derived ledger
 1 items indexed · /dev/shm/qshelf-guide2-demo/vault/ledger.db
 ```
 
-No refusals — a manifest that will not parse is reported as `unreadable` and
-skipped, not treated as a fatal error; the item stays in the vault and
-restorable by hand either way.
+Refusals: only the busy-ledger case above. A manifest that will not parse
+is reported as `unreadable` and skipped, not treated as a fatal error; the
+item stays in the vault and restorable by hand either way.
+
+### `completions`
+
+`qshelf completions <SHELL>`
+
+Prints a completion script for bash, zsh, fish, powershell or elvish,
+generated from the CLI definition — it cannot drift from the verbs.
+Needs no vault.
+
+### `man`
+
+`qshelf man <DIR>`
+
+Writes `qshelf.1` plus one page per verb into `DIR` (created if
+missing), likewise generated from the CLI definition. Pages are created
+exclusively: running `man` twice into the same directory refuses at the
+first existing page and overwrites nothing. Needs no vault.
+
+### `doctor`
+
+`qshelf doctor [--json]`
+
+Proves this platform can keep the vault's guarantees: the vault root is
+adoptable (including the FAT-filesystem law), the filesystem type,
+owner-only access, `INDEX.md` drift by name, derived-ledger schema and
+agreement with the manifests, temp writability and symlink creation
+(probed in exclusively created owner-only directories under temp —
+removed entry-by-entry, never recursively), and on Windows the
+long-path registry policy plus this build's manifest. Read-only about
+the vault: it opens nothing for mutation and creates no layout, so it
+is safe on a vault that is currently refused. Exit nonzero only when a
+check FAILs; warnings and skips exit 0. `--json` emits
+`{root, ok, checks[]}`.
 
 ### `laws`
 
@@ -550,6 +619,10 @@ follows them:
 - **It is safe to delete at any time.** `qshelf reindex` rebuilds every row
   from the manifests on disk, so losing this file costs nothing but the time
   to rebuild it.
+- **`INDEX.md` writes are best-effort too, since 0.5.0.** A failed
+  `INDEX.md` update after a completed move warns on stderr and never
+  fails the operation that already happened; `status`/`doctor` then name
+  the drift by item name until a later write refreshes it.
 
 See [ADR 0004](../adr/0004-derived-ledger.md) for the full reasoning,
 including why the database is not the primary record and what would have to
@@ -583,6 +656,12 @@ stop and investigate, not retry the same command.
   refuses, on top of the built-in laws. Additive only: it can add
   restrictions, and it can never switch a built-in law off. There is no
   environment variable that relaxes what `qshelf` refuses.
+- **`QSHELF_TEST_SWAP_BEFORE_DELETE`** — test hook naming one file inside a
+  payload about to be deleted, rewritten between authorization and
+  deletion so the pre-deletion re-check can be exercised. Bounded hard:
+  single file-name component, plain regular file, exactly one hard
+  link — anything else (symlink, shared inode, path) is ignored, so it
+  can never dirty bytes outside the payload.
 - **`QSHELF_FORCE_EXDEV`** — set to `1` to force every move onto the
   cross-filesystem copy-verify-remove path, even when a plain `rename(2)`
   would work. A test and diagnostic hook only, documented so it is never
@@ -605,7 +684,8 @@ any time with `qshelf laws`.
 | `dir-needs-flag` | quarantining a directory moves the whole tree, so that scope must be asked for explicitly | re-run with `--dir` once you mean the whole tree |
 | `not-in-vault` | the path is already inside the vault | use `restore`, `hold`, or `close` to move it between states, not `put` |
 | `not-vault-root` | the vault root itself is never a quarantine target | not applicable — this path is structurally excluded |
-| `not-in-tmp` | quarantine never involves `/tmp`; a reboot eats it, so nothing there is safely kept or safely taken | move the file out of `/tmp` first if it is worth keeping, or just delete it — `/tmp` was never durable |
+| `not-in-tmp` | quarantine never involves the system temp directory (`/tmp`, macOS `$TMPDIR`, `%TEMP%` on Windows); a reboot or cleanup eats it, so nothing there is safely kept or safely taken | move the file out of temp first if it is worth keeping, or just delete it — temp was never durable |
+| `vault-filesystem-unsupported` | the vault would live on a FAT-family filesystem, which has no ACLs and no stable file identity | move the vault to NTFS, ext4, APFS or another ACL-capable filesystem (`qshelf doctor` names the current one) |
 | `not-in-git-dir` | paths inside a `.git` directory are repository internals | repair the repository with `git`, never by moving files out of `.git` by hand |
 | `no-transcripts` | transcripts and session stores are a standing exclusion, never quarantined or removed | leave them where they are |
 | `denied-prefix` | the path sits under a prefix the operator added to `QSHELF_DENY_PREFIXES` | respect the operator's own added restriction, or unset it if it no longer applies |

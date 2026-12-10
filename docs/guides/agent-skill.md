@@ -38,8 +38,10 @@ qshelf put /abs/path/to/file --reason "one honest sentence of WHY" --task <slug>
 # A directory (explicit flag required — moves the whole tree):
 qshelf put /abs/path/to/dir --dir --reason "..." --task <slug>
 
-# See what is shelved:            Inspect the vault:      The 23 laws:
+# See what is shelved:            Inspect the vault:      The 26 laws:
 qshelf list                       qshelf status           qshelf laws
+# Prove the platform can keep the guarantees (filesystem, drift, probes):
+qshelf doctor
 
 # Close-out review walk (restore / hold / leave per item, from stdin):
 qshelf review
@@ -90,7 +92,10 @@ qshelf close <ITEM> --outcome deleted --approved "<Michel's words, verbatim>"
 6. **Never quarantine**: session transcripts (never-remove law), actively
    written logs (rule 28 — compress rotated logs instead), or anything as a
    way to HIDE it from Michel.
-7. **Databases are NOT qshelf's job.** For tables/rows/Redis: the procedural
+7. **Databases: whole-file copies via `qshelf db`, everything else manual.**
+   `qshelf db <file> --reason "..."` (or `--pg <database>`) puts a verified
+   copy in `db/` with provenance in INDEX.md — the source is never moved or
+   written. For tables/rows/Redis: the procedural
    rules in `~/.claude/QUARANTINE.md` §3 (rename with `zzq_` prefix, copy
    aside, dump — never DROP under doubt). On mai's live PG: dump a copy,
    touch nothing — Uncle's pen.

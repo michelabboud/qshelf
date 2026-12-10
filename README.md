@@ -112,9 +112,14 @@ instead of `0700`/`0600`, and a wider parent-swap window because Win32 has
 no handle-relative rename. Every move reports which tier it used. CI runs
 the full suite on all three OSes (debug and release), and the release
 publishes Linux x86_64, macOS arm64 + x86_64, and Windows x86_64 artifacts.
-On Windows the vault belongs on NTFS (or ReFS): FAT/exFAT has neither the
-file indexes nor the ACLs the guarantees rest on, and UNC vault roots are
-refused. Vaults are single-OS — manifests store OS-native paths.
+On any OS, a vault root on a FAT-family filesystem is refused before
+anything is created (law `vault-filesystem-unsupported`): FAT/exFAT has
+neither the file indexes nor the ACLs the guarantees rest on, and the
+probe asks about the deepest existing ancestor, so a not-yet-created
+root is judged by the volume it would land on. On Windows the vault
+belongs on NTFS (or ReFS), and UNC vault roots are refused. Vaults are
+single-OS — manifests store OS-native paths. `qshelf doctor` reports
+the filesystem and the other platform guarantees on demand.
 
 ## The front door
 
@@ -274,7 +279,11 @@ remain the truth — the documents you can read with `cat` in the worst hour.
   identical — which is what stops any fact from living only in SQL.
 
 `qshelf status` says whether the index is in step, stale, unreadable, or
-absent. Delete it whenever you like; it costs nothing.
+absent — comparing names, states and manifest fingerprints, not just row
+counts. `qshelf reindex` is incremental (unchanged manifests keep their
+rows), replaces a damaged ledger or mismatched schema without `--drop`,
+and refuses — deleting nothing — while another process holds the ledger.
+Delete it whenever you like; it costs nothing.
 
 ## Exit codes
 
@@ -292,11 +301,11 @@ error to route around.
 
 | variable | effect |
 |---|---|
-| `QSHELF_ROOT` | Vault root. Defaults to `~/.quarantine`. Absolute paths only. **Refused** if it is under `/tmp`, inside a git repository, `/`, `$HOME`, or a non-empty directory that is not recognisably a vault (a `.qshelf-vault` sentinel, or a complete pre-0.2.1 layout). Exists for tests and alternative volumes. |
+| `QSHELF_ROOT` | Vault root. Defaults to `~/.quarantine`. Absolute paths only. **Refused** if it is under the system temp directory (`/tmp`, macOS `$TMPDIR`, `%TEMP%` on Windows), inside a git repository, on a FAT-family filesystem, `/`, `$HOME`, or a non-empty directory that is not recognisably a vault (a `.qshelf-vault` sentinel, or a complete pre-0.2.1 layout). Exists for tests and alternative volumes. |
 | `QSHELF_IDENTITY` | Who is acting, recorded in manifests and the ledger. Defaults to `user@host`; `--by` overrides. |
 | `QSHELF_DENY_PREFIXES` | Colon-separated extra prefixes to refuse. **Additive only** — it can never switch a built-in law off. |
 | `QSHELF_FORCE_EXDEV` | Set to `1` to force the cross-filesystem copy path. Test and diagnostic hook; it can only make the tool more careful. |
-| `QSHELF_TEST_SWAP_BEFORE_DELETE` | Test hook, **bounded**: a single file *name*, resolved against the payload directory that `close --outcome deleted` is about to destroy. It rewrites that one file so the pre-deletion re-check can be exercised; a value containing a path separator, a `..`, or an absolute path is ignored. The only file it can touch is one already scheduled for destruction, and touching it makes the deletion refuse. |
+| `QSHELF_TEST_SWAP_BEFORE_DELETE` | Test hook, **bounded**: a single file *name*, resolved against the payload directory that `close --outcome deleted` is about to destroy. It rewrites that one file so the pre-deletion re-check can be exercised; a value containing a path separator, a `..`, an absolute path, a symlink target, or a file with more than one hard link is ignored. The only file it can touch is a plain single-link file already scheduled for destruction, and touching it makes the deletion refuse. |
 | `NO_COLOR` | Standard. Colour is also disabled when stdout is not a TTY, or with `--no-color`. |
 
 ## Where the bytes go
