@@ -97,18 +97,159 @@ impl PortableMode {
     }
 }
 
+/// What one entry of a tree looked like at one moment, read without
+/// following symlinks: the evidence a bounded removal compares against
+/// immediately before it unlinks anything.
+///
+/// `rel` is the component chain below the tree's root (empty for the root
+/// itself), so the stamp is independent of where the tree is mounted.
+/// For directories only `id` and `is_dir` are compared — a directory's
+/// times change whenever an entry inside it is added or removed, which the
+/// removal itself does; a directory that gained an entry is caught by
+/// `rmdir` refusing it instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryStamp {
+    pub rel: Vec<std::ffi::OsString>,
+    pub is_dir: bool,
+    pub id: FileId,
+    pub size: u64,
+    pub mtime_ns: i128,
+    pub ctime_ns: i128,
+}
+
+impl EntryStamp {
+    /// Whether `now` is the same entry, unchanged, as far as a removal
+    /// needs to know: same identity and kind, and for anything that is not
+    /// a directory, same size, mtime and change time.
+    pub fn still_matches(&self, now: &EntryStamp) -> bool {
+        if self.id != now.id || self.is_dir != now.is_dir {
+            return false;
+        }
+        self.is_dir
+            || (self.size == now.size
+                && self.mtime_ns == now.mtime_ns
+                && self.ctime_ns == now.ctime_ns)
+    }
+
+    /// The entry's path below the root, `/`-separated, for messages.
+    pub fn display_rel(&self) -> String {
+        if self.rel.is_empty() {
+            return ".".to_string();
+        }
+        self.rel
+            .iter()
+            .map(|c| c.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+}
+
+/// Extra metadata a cross-filesystem copy may not carry, recorded so its
+/// loss is never silent (U11). Presence only: the values themselves are
+/// either copied where the platform can, or named in a warning.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EntryExtras {
+    /// Extended attribute names, `security.*`/`system.*` included.
+    pub xattrs: Vec<String>,
+    /// Whether the entry carries an access control list beyond its mode.
+    pub acl: bool,
+    /// Hard-link count when it is greater than one (a copy splits them).
+    pub hard_links: Option<u64>,
+    /// Whether the file's allocated size is smaller than its length (a
+    /// sparse file is copied dense).
+    pub sparse: bool,
+}
+
+impl EntryExtras {
+    pub fn is_empty(&self) -> bool {
+        self.xattrs.is_empty() && !self.acl && self.hard_links.is_none() && !self.sparse
+    }
+
+    /// One-cell rendering for the manifest: `xattrs=a,b; acl; links=2;
+    /// sparse`. Empty when there is nothing to say.
+    pub fn render(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.xattrs.is_empty() {
+            parts.push(format!("xattrs={}", self.xattrs.join(",")));
+        }
+        if self.acl {
+            parts.push("acl".to_string());
+        }
+        if let Some(n) = self.hard_links {
+            parts.push(format!("links={n}"));
+        }
+        if self.sparse {
+            parts.push("sparse".to_string());
+        }
+        parts.join("; ")
+    }
+
+    /// Inverse of [`EntryExtras::render`]. Unknown parts are ignored, so a
+    /// newer qshelf's cell never makes an older manifest unreadable.
+    pub fn parse(cell: &str) -> EntryExtras {
+        let mut out = EntryExtras::default();
+        for part in cell.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+            if let Some(list) = part.strip_prefix("xattrs=") {
+                out.xattrs = list
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            } else if part == "acl" {
+                out.acl = true;
+            } else if let Some(n) = part.strip_prefix("links=") {
+                out.hard_links = n.parse().ok();
+            } else if part == "sparse" {
+                out.sparse = true;
+            }
+        }
+        out
+    }
+}
+
 /// Whether a filesystem type name (as reported by the OS: Linux
 /// `vfat`, macOS `msdos`, Windows `FAT32`/`exFAT`, BSD `msdosfs`) is in
 /// the FAT family — no ACLs, no stable file identity, so the vault
 /// cannot live there (see the `vault-filesystem-unsupported` law).
 /// Comparison is case-insensitive and ignores surrounding whitespace;
 /// the name spellings are the complication, not the capitalisation.
+/// A FUSE subtype naming FAT (`fuse.exfat`, `fuseblk.exfat`) counts too;
+/// a bare `fuseblk` does not say what is behind it and is reported by
+/// [`is_network_or_virtual`] as unknown instead.
 pub fn is_fat_family(fs_name: &str) -> bool {
     let upper = fs_name.trim().to_ascii_uppercase();
+    let base = upper
+        .strip_prefix("FUSEBLK.")
+        .or_else(|| upper.strip_prefix("FUSE."))
+        .unwrap_or(&upper);
     matches!(
-        upper.as_str(),
-        "FAT" | "FAT12" | "FAT16" | "FAT32" | "VFAT" | "EXFAT" | "MSDOS" | "MSDOSFS"
+        base,
+        "FAT" | "FAT12" | "FAT16" | "FAT32" | "VFAT" | "EXFAT" | "MSDOS" | "MSDOSFS" | "UMSDOS"
     )
+}
+
+/// Whether a filesystem type name is held in memory: its contents are
+/// gone at the next reboot, so a vault — the only copy of what it holds —
+/// must not be created there.
+pub fn is_ram_backed(fs_name: &str) -> bool {
+    matches!(
+        fs_name.trim().to_ascii_lowercase().as_str(),
+        "tmpfs" | "ramfs"
+    )
+}
+
+/// Whether a filesystem type name is a network share, a host-passthrough
+/// mount or a FUSE filesystem: the type name says nothing about what
+/// really stores the bytes (a WSL `drvfs`/`9p` mount of an exFAT USB
+/// drive looks exactly like one of NTFS), so qshelf can neither confirm
+/// nor refuse it and says so instead of guessing.
+pub fn is_network_or_virtual(fs_name: &str) -> bool {
+    let lower = fs_name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "9p" | "drvfs" | "fuseblk" | "virtiofs"
+    ) || lower.starts_with("fuse.")
+        || lower.starts_with("fuseblk.")
 }
 
 #[cfg(test)]
@@ -128,39 +269,116 @@ mod fat_family_tests {
     #[test]
     fn acl_capable_filesystems_are_not_refused() {
         for name in [
-            "ext4", "xfs", "btrfs", "apfs", "hfs", "NTFS", "ReFS", "tmpfs", "zfs", "",
+            "ext4", "xfs", "btrfs", "apfs", "hfs", "NTFS", "ReFS", "tmpfs", "zfs", "", "fuseblk",
         ] {
             assert!(!is_fat_family(name), "{name} must not read as FAT family");
         }
     }
-}
 
-/// Whether the running filesystem family treats names case-insensitively:
-/// Windows always (NTFS default), macOS by default (APFS), Linux no.
-pub const CASE_INSENSITIVE_NAMES: bool = cfg!(any(windows, target_os = "macos"));
-
-fn fold(s: &str) -> String {
-    if CASE_INSENSITIVE_NAMES {
-        s.to_lowercase()
-    } else {
-        s.to_owned()
+    #[test]
+    fn a_fuse_subtype_naming_fat_is_fat() {
+        for name in ["fuse.exfat", "fuseblk.exfat", "FUSE.vfat"] {
+            assert!(is_fat_family(name), "{name} must read as FAT family");
+        }
     }
 }
 
-/// Compare one path component with an expected name, folding case where the
-/// filesystem does. `.GIT` under a case-insensitive filesystem *is* `.git`,
-/// and a law written with an exact compare says otherwise (ADR 0009).
+#[cfg(test)]
+mod fs_class_tests {
+    use super::*;
+
+    #[test]
+    fn ram_backed_filesystems_are_named() {
+        assert!(is_ram_backed("tmpfs"));
+        assert!(is_ram_backed(" RAMFS "));
+        assert!(!is_ram_backed("ext4"));
+        assert!(!is_ram_backed("9p"));
+    }
+
+    #[test]
+    fn network_and_passthrough_filesystems_are_unknown() {
+        for name in [
+            "nfs",
+            "nfs4",
+            "cifs",
+            "smb3",
+            "9p",
+            "drvfs",
+            "fuseblk",
+            "fuse.sshfs",
+        ] {
+            assert!(is_network_or_virtual(name), "{name}");
+        }
+        for name in ["ext4", "apfs", "NTFS", "tmpfs", "vfat"] {
+            assert!(!is_network_or_virtual(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn extras_round_trip_through_their_cell() {
+        let extras = EntryExtras {
+            xattrs: vec!["user.a".into(), "security.selinux".into()],
+            acl: true,
+            hard_links: Some(3),
+            sparse: true,
+        };
+        assert_eq!(EntryExtras::parse(&extras.render()), extras);
+        assert!(EntryExtras::parse("").is_empty());
+        assert!(EntryExtras::parse("future-thing=1").is_empty());
+    }
+
+    #[test]
+    fn a_stamp_ignores_directory_times_but_not_file_times() {
+        let base = EntryStamp {
+            rel: vec![],
+            is_dir: true,
+            id: FileId::from_words([1, 2, 0]),
+            size: 0,
+            mtime_ns: 1,
+            ctime_ns: 1,
+        };
+        let touched = EntryStamp {
+            mtime_ns: 9,
+            ctime_ns: 9,
+            ..base.clone()
+        };
+        assert!(base.still_matches(&touched), "directory times are noise");
+        let file = EntryStamp {
+            is_dir: false,
+            ..base.clone()
+        };
+        let written = EntryStamp {
+            is_dir: false,
+            ..touched
+        };
+        assert!(!file.still_matches(&written), "a file's ctime is evidence");
+    }
+}
+
+/// Whether the running filesystem family treats names case-insensitively
+/// by default: Windows always (NTFS default), macOS by default (APFS).
+/// Informational only since F8 — the deny checks below fold case on every
+/// OS, because a Linux mount can be case-insensitive too (WSL `/mnt/c`,
+/// ext4 `casefold`) and a compile-time answer cannot know which one a path
+/// is on. Folding where the filesystem does not can only refuse more,
+/// which is the safe direction for a law that refuses.
+pub const CASE_INSENSITIVE_NAMES: bool = cfg!(any(windows, target_os = "macos"));
+
+fn fold(s: &str) -> String {
+    s.to_lowercase()
+}
+
+/// Compare one path component with an expected name, folding case. `.GIT`
+/// on a case-insensitive filesystem *is* `.git`, and a law written with an
+/// exact compare says otherwise (ADR 0009). Folded on every OS (F8).
 pub fn component_eq(component: &OsStr, expected: &str) -> bool {
     fold(&component.to_string_lossy()) == fold(expected)
 }
 
-/// `path.starts_with(prefix)` with case folding on case-insensitive
-/// filesystems. Prefix components are compared whole (a `C:` prefix stays
-/// `C:`), matching `Path::starts_with` semantics.
+/// `path.starts_with(prefix)` with case folding. Prefix components are
+/// compared whole (a `C:` prefix stays `C:`), matching `Path::starts_with`
+/// semantics. Folded on every OS (F8) — used only by deny checks.
 pub fn path_starts_with_folded(path: &Path, prefix: &Path) -> bool {
-    if !CASE_INSENSITIVE_NAMES {
-        return path.starts_with(prefix);
-    }
     let mut rest = path.components();
     for want in prefix.components() {
         match rest.next() {
@@ -173,11 +391,9 @@ pub fn path_starts_with_folded(path: &Path, prefix: &Path) -> bool {
     true
 }
 
-/// Whole-path equality with case folding on case-insensitive filesystems.
+/// Whole-path equality with case folding. Folded on every OS (F8) —
+/// used only by deny checks.
 pub fn paths_equal_folded(a: &Path, b: &Path) -> bool {
-    if !CASE_INSENSITIVE_NAMES {
-        return a == b;
-    }
     let ca: Vec<String> = a
         .components()
         .map(|c| fold(&c.as_os_str().to_string_lossy()))
@@ -195,13 +411,19 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn component_compare_folds_only_where_the_fs_does() {
-        if CASE_INSENSITIVE_NAMES {
-            assert!(component_eq(OsStr::new(".GIT"), ".git"));
-        } else {
-            assert!(!component_eq(OsStr::new(".GIT"), ".git"));
-        }
+    /// F8: a Linux path can sit on a case-insensitive mount (WSL `/mnt/c`,
+    /// ext4 casefold), where `.GIT` is `.git`. The deny checks fold on every
+    /// OS; this test replaced one that asserted Linux did NOT fold, which
+    /// was the bypass itself.
+    fn component_compare_folds_on_every_os() {
+        assert!(component_eq(OsStr::new(".GIT"), ".git"));
         assert!(component_eq(OsStr::new(".git"), ".git"));
+        assert!(!component_eq(OsStr::new(".gitx"), ".git"));
+        assert!(path_starts_with_folded(
+            Path::new("/HOME/u/.Claude/projects/x"),
+            Path::new("/home/u/.claude/projects")
+        ));
+        assert!(paths_equal_folded(Path::new("/Vault"), Path::new("/vault")));
     }
 
     #[test]

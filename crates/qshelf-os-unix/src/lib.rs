@@ -20,7 +20,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::Path;
 
-use qshelf_os_api::{FileId, NoReplaceMethod, PortableMode, RenameOutcome};
+use qshelf_os_api::{
+    EntryExtras, EntryStamp, FileId, NoReplaceMethod, PortableMode, RenameOutcome,
+};
 
 /// A held directory. On Unix the descriptor itself.
 pub type DirHandle = std::fs::File;
@@ -72,6 +74,17 @@ pub fn rename_noreplace_at(
             Err(e) => return Err(e),
         }
     }
+    // U6: macOS has its own atomic no-replace rename, `renameatx_np` with
+    // `RENAME_EXCL` (10.12+). Filesystems that do not implement it answer
+    // ENOTSUP/EINVAL, and those take the claim-and-verify fallback below.
+    #[cfg(target_os = "macos")]
+    {
+        match renameatx_excl_at(src_parent, src_name, dst_parent, dst_name) {
+            Ok(outcome) => return Ok((outcome, NoReplaceMethod::Kernel)),
+            Err(e) if is_unsupported(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
     // R10: `renameat2` is Linux-only. Everywhere else — and on any Linux
     // filesystem that returns EINVAL for it — the claim-and-verify fallback
     // below is the whole implementation, and `NoReplaceMethod` says so out
@@ -90,7 +103,12 @@ pub fn open_parent(path: &Path) -> io::Result<(std::fs::File, std::ffi::OsString
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?
         .to_os_string();
-    let parent = path.parent().unwrap_or(Path::new("."));
+    // U9: `Path::new("x").parent()` is `Some("")`, which `open` rejects;
+    // a bare name lives in the current directory.
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
@@ -137,14 +155,45 @@ fn renameat2_at(
     }
 }
 
-/// Errors that mean "this kernel or filesystem does not do `RENAME_NOREPLACE`"
-/// rather than "the operation failed".
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+fn renameatx_excl_at(
+    src_parent: &std::fs::File,
+    src_name: &OsStr,
+    dst_parent: &std::fs::File,
+    dst_name: &OsStr,
+) -> io::Result<RenameOutcome> {
+    let src_c = c_string(src_name)?;
+    let dst_c = c_string(dst_name)?;
+    // SAFETY: as for `renameat2_at`: valid NUL-terminated names that outlive
+    // the call, and caller-held descriptors.
+    let rc = unsafe {
+        libc::renameatx_np(
+            src_parent.as_raw_fd(),
+            src_c.as_ptr(),
+            dst_parent.as_raw_fd(),
+            dst_c.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    if rc == 0 {
+        return Ok(RenameOutcome::Renamed);
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EEXIST) | Some(libc::ENOTEMPTY) => Ok(RenameOutcome::Occupied),
+        Some(libc::EXDEV) => Ok(RenameOutcome::CrossDevice),
+        _ => Err(err),
+    }
+}
+
+/// Errors that mean "this kernel or filesystem does not do an atomic
+/// no-replace rename" rather than "the operation failed".
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn is_unsupported(e: &io::Error) -> bool {
     matches!(
         e.raw_os_error(),
         Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY)
-    )
+    ) || e.raw_os_error() == Some(libc::ENOTSUP)
 }
 
 fn stat_at(dirfd: libc::c_int, name: &OsStr) -> io::Result<libc::stat> {
@@ -225,14 +274,19 @@ fn claim_and_rename_at(
         }
         let e = io::Error::last_os_error();
         if still_ours(dst_name) {
+            // SAFETY: the name C string outlives the call; the descriptor
+            // is held. Only our own placeholder (identity re-checked) goes.
             unsafe {
                 libc::unlinkat(dst_fd, dst_c.as_ptr(), libc::AT_REMOVEDIR);
             };
         }
-        if e.raw_os_error() == Some(libc::EXDEV) {
-            return Ok(RenameOutcome::CrossDevice);
+        match e.raw_os_error() {
+            Some(libc::EXDEV) => return Ok(RenameOutcome::CrossDevice),
+            // U8: someone filled our placeholder directory before the
+            // rename landed; the destination is occupied, not an I/O fault.
+            Some(libc::ENOTEMPTY) | Some(libc::EEXIST) => return Ok(RenameOutcome::Occupied),
+            _ => return Err(e),
         }
-        return Err(e);
     }
 
     // O_EXCL via openat: the creation and the existence check are one act.
@@ -256,12 +310,39 @@ fn claim_and_rename_at(
         return Err(e);
     }
     let handle = unsafe { std::fs::File::from_raw_fd(handle_fd) };
-    let claimed = identity_of_handle(&handle)?;
+    // U8: every early return from here must take our placeholder with it,
+    // or a failed move leaves an empty file at the destination.
+    let drop_placeholder = |claimed: Option<FileId>| {
+        let ours = match claimed {
+            Some(id) => stat_at(dst_fd, dst_name).is_ok_and(|st| identity_of(&st) == id),
+            None => false,
+        };
+        if ours {
+            // SAFETY: the name C string outlives the call; descriptor held.
+            unsafe {
+                libc::unlinkat(dst_fd, dst_c.as_ptr(), 0);
+            };
+        }
+    };
+    let claimed = match identity_of_handle(&handle) {
+        Ok(id) => id,
+        Err(e) => {
+            // Without our own identity we cannot prove the path is still
+            // ours, so it is left alone: removing a guess is worse.
+            return Err(e);
+        }
+    };
 
     // Re-verify immediately before the rename: if another actor replaced our
     // placeholder, the path now names a different inode and we must not
     // rename over it.
-    let at_path = identity_at(dst_parent, dst_name)?;
+    let at_path = match identity_at(dst_parent, dst_name) {
+        Ok(id) => id,
+        Err(e) => {
+            drop_placeholder(Some(claimed));
+            return Err(e);
+        }
+    };
     if at_path != claimed {
         // Do NOT remove it — it is not ours any more.
         return Ok(RenameOutcome::Occupied);
@@ -274,11 +355,7 @@ fn claim_and_rename_at(
         return Ok(RenameOutcome::Renamed);
     }
     let e = io::Error::last_os_error();
-    if stat_at(dst_fd, dst_name).is_ok_and(|st| identity_of(&st) == claimed) {
-        unsafe {
-            libc::unlinkat(dst_fd, dst_c.as_ptr(), 0);
-        };
-    }
+    drop_placeholder(Some(claimed));
     if e.raw_os_error() == Some(libc::EXDEV) {
         return Ok(RenameOutcome::CrossDevice);
     }
@@ -443,14 +520,7 @@ fn read_entry_names(dir: &std::fs::File) -> io::Result<Vec<std::ffi::OsString>> 
         // before each call so end-of-stream (null, errno 0) is told apart
         // from failure (null, errno set), per readdir(3). The errno symbol
         // differs by libc (glibc vs BSD), hence the cfg.
-        #[cfg(target_os = "macos")]
-        unsafe {
-            *libc::__error() = 0;
-        }
-        #[cfg(not(target_os = "macos"))]
-        unsafe {
-            *libc::__errno_location() = 0;
-        }
+        clear_errno();
         let ent = unsafe { libc::readdir(dirp) };
         if ent.is_null() {
             let errno = io::Error::last_os_error();
@@ -479,6 +549,52 @@ fn read_entry_names(dir: &std::fs::File) -> io::Result<Vec<std::ffi::OsString>> 
     Ok(names)
 }
 
+/// Zero `errno`, so `readdir`'s end-of-stream can be told from failure.
+/// U7: the symbol differs per libc, and v0.5.0 named only glibc's and
+/// Apple's, so the BSDs did not compile.
+fn clear_errno() {
+    // SAFETY: each symbol returns this thread's errno slot, which is
+    // always valid to write.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "redox",
+        target_os = "hurd",
+        target_os = "emscripten"
+    ))]
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    unsafe {
+        *libc::__error() = 0;
+    }
+    #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "android"))]
+    unsafe {
+        *libc::__errno() = 0;
+    }
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    unsafe {
+        *libc::___errno() = 0;
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "redox",
+        target_os = "hurd",
+        target_os = "emscripten",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "android",
+        target_os = "solaris",
+        target_os = "illumos"
+    )))]
+    compile_error!("qshelf-os-unix: name this libc's errno location in clear_errno");
+}
+
 /// Open `path` as a directory descriptor, refusing a symlinked final
 /// component (`ELOOP`).
 pub fn open_dir_no_follow(path: &Path) -> io::Result<DirHandle> {
@@ -489,10 +605,18 @@ pub fn open_dir_no_follow(path: &Path) -> io::Result<DirHandle> {
 }
 
 /// Open `path` no-follow and pin it. Works for files and directories.
+///
+/// U10: the pin exists for its identity, never its bytes. `O_NONBLOCK`
+/// keeps a FIFO from blocking the open forever, and on Linux `O_PATH` pins
+/// the inode without needing read permission (`fstat` works through it).
 pub fn open_handle_no_follow(path: &Path) -> io::Result<Handle> {
+    #[cfg(target_os = "linux")]
+    let flags = libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_PATH;
+    #[cfg(not(target_os = "linux"))]
+    let flags = libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(flags)
         .open(path)
 }
 
@@ -712,18 +836,35 @@ fn fstype_for_mountinfo(mounts: &str, target: &str) -> Option<String> {
             continue;
         };
         let mountpoint = unescape_mountinfo(mountpoint_field);
+        // After the `-` separator: fstype, mount source, super options.
         let mut after_sep = false;
-        let mut fstype = None;
+        let mut tail: Vec<&str> = Vec::with_capacity(3);
         for tok in fields {
             if after_sep {
-                fstype = Some(tok.to_string());
-                break;
-            }
-            if tok == "-" {
+                tail.push(tok);
+                if tail.len() == 3 {
+                    break;
+                }
+            } else if tok == "-" {
                 after_sep = true;
             }
         }
-        let Some(fstype) = fstype else { continue };
+        let Some(raw_type) = tail.first() else {
+            continue;
+        };
+        // U5: a WSL2 Windows-drive mount is `9p` with `aname=drvfs` in its
+        // super options. Naming it `drvfs` is the honest answer: the type
+        // of the Windows volume behind it (NTFS or exFAT) is not visible
+        // from here, so it is reported as unknown rather than as 9p.
+        let fstype = if *raw_type == "9p"
+            && tail
+                .get(2)
+                .is_some_and(|opts| opts.split([',', ';']).any(|o| o == "aname=drvfs"))
+        {
+            "drvfs".to_string()
+        } else {
+            raw_type.to_string()
+        };
         let covers = mountpoint == "/"
             || target == mountpoint
             || target
@@ -822,6 +963,489 @@ fn unescape_mountinfo(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+// ---- Bounded removal (F1/U1/U2) -----------------------------------------
+
+fn stamp_of(st: &libc::stat, rel: Vec<std::ffi::OsString>) -> EntryStamp {
+    // The casts are load-bearing on targets whose stat fields are narrower
+    // or signed; clippy calls them redundant on Linux.
+    // NetBSD spells the nanosecond fields without the underscore.
+    #[cfg(target_os = "netbsd")]
+    let (m_ns, c_ns) = (st.st_mtimensec, st.st_ctimensec);
+    #[cfg(not(target_os = "netbsd"))]
+    let (m_ns, c_ns) = (st.st_mtime_nsec, st.st_ctime_nsec);
+    #[allow(clippy::unnecessary_cast)]
+    let (mtime_ns, ctime_ns) = (
+        st.st_mtime as i128 * 1_000_000_000 + m_ns as i128,
+        st.st_ctime as i128 * 1_000_000_000 + c_ns as i128,
+    );
+    #[allow(clippy::unnecessary_cast)]
+    let size = st.st_size as u64;
+    EntryStamp {
+        rel,
+        is_dir: is_dir_stat(st),
+        id: identity_of(st),
+        size,
+        mtime_ns,
+        ctime_ns,
+    }
+}
+
+/// Stamp `name` inside `parent` and, if it is a directory, everything
+/// beneath it — pre-order, children sorted, every lookup relative to the
+/// held descriptor and none following a symlink. The evidence
+/// [`remove_verified_at`] later compares against.
+pub fn stamp_tree_at(parent: &DirHandle, name: &OsStr) -> io::Result<Vec<EntryStamp>> {
+    let mut out = Vec::new();
+    // Work items are component chains below `name`.
+    let mut stack: Vec<Vec<std::ffi::OsString>> = vec![Vec::new()];
+    while let Some(rel) = stack.pop() {
+        let mut comps = vec![name.to_os_string()];
+        comps.extend(rel.iter().cloned());
+        let (prefix, last) = comps.split_at(comps.len() - 1);
+        let (_owned, parent_fd) = descend_parent(parent, prefix)?;
+        let st = stat_at(parent_fd, &last[0])?;
+        let is_dir = is_dir_stat(&st);
+        out.push(stamp_of(&st, rel.clone()));
+        if is_dir {
+            let dir = open_dir_at(parent_fd, &last[0])?;
+            let mut children = read_entry_names(&dir)?;
+            children.sort();
+            for child in children.into_iter().rev() {
+                let mut sub = rel.clone();
+                sub.push(child);
+                stack.push(sub);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn open_dir_at(parent_fd: libc::c_int, name: &OsStr) -> io::Result<std::fs::File> {
+    let name_c = c_string(name)?;
+    // SAFETY: the C string outlives the call; `parent_fd` is held by the
+    // caller; the fresh descriptor is adopted into a File that owns it.
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            name_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+fn changed(stamp: &EntryStamp, why: &str) -> io::Error {
+    io::Error::other(format!(
+        "{} {why} after it was verified, so it was not removed",
+        stamp.display_rel()
+    ))
+}
+
+/// Remove exactly the entries `stamps` describe (as produced by
+/// [`stamp_tree_at`] on the same `name`), and nothing else.
+///
+/// Two passes. The first re-stamps every entry and refuses before
+/// touching anything if one changed. The second removes in post-order,
+/// re-stamping each entry immediately before its `unlinkat`, and removes
+/// directories with plain `rmdir` semantics — so a file created inside the
+/// tree after the stamps were taken makes the removal stop with that file
+/// (and every directory above it) still in place. Anything this function
+/// declines to remove is named in the error; nothing it removes was
+/// unverified.
+///
+/// A directory without owner write permission is given it just before its
+/// children are removed (it is being removed itself, so its mode is moot).
+///
+/// The irreducible remainder is the microseconds between one entry's
+/// re-stamp and its `unlinkat`, plus a write landing inside the same
+/// timestamp tick on a filesystem with coarse timestamps without changing
+/// the size: POSIX has no "unlink this inode if unchanged".
+pub fn remove_verified_at(
+    parent: &DirHandle,
+    name: &OsStr,
+    stamps: &[EntryStamp],
+) -> io::Result<()> {
+    let restamp = |stamp: &EntryStamp| -> io::Result<EntryStamp> {
+        let mut comps = vec![name.to_os_string()];
+        comps.extend(stamp.rel.iter().cloned());
+        let (prefix, last) = comps.split_at(comps.len() - 1);
+        let (_owned, parent_fd) = descend_parent(parent, prefix)?;
+        Ok(stamp_of(&stat_at(parent_fd, &last[0])?, stamp.rel.clone()))
+    };
+    // Pass 1: refuse while nothing has been removed.
+    let now = stamp_tree_at(parent, name)?;
+    if now.len() != stamps.len() {
+        return Err(io::Error::other(format!(
+            "the tree holds {} entries now and {} were verified, so nothing was removed",
+            now.len(),
+            stamps.len()
+        )));
+    }
+    for (want, got) in stamps.iter().zip(now.iter()) {
+        if want.rel != got.rel || !want.still_matches(got) {
+            return Err(changed(want, "changed"));
+        }
+    }
+    // A read-only directory refuses the unlink of its children; it is
+    // about to be removed itself, so its mode is moot (U12). Directory
+    // times are not part of the comparison, so this cannot trip it.
+    make_dirs_writable_at(parent, name, stamps)?;
+    // Pass 2: post-order is the pre-order reversed.
+    for stamp in stamps.iter().rev() {
+        let got = restamp(stamp)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", stamp.display_rel())))?;
+        if !stamp.still_matches(&got) {
+            return Err(changed(stamp, "changed"));
+        }
+        let mut comps = vec![name.to_os_string()];
+        comps.extend(stamp.rel.iter().cloned());
+        let (prefix, last) = comps.split_at(comps.len() - 1);
+        let (_owned, parent_fd) = descend_parent(parent, prefix)?;
+        let last_c = c_string(&last[0])?;
+        let flags = if stamp.is_dir { libc::AT_REMOVEDIR } else { 0 };
+        // SAFETY: the C string outlives the call; `parent_fd` is the
+        // caller's descriptor or `_owned`, alive for this iteration.
+        let rc = unsafe { libc::unlinkat(parent_fd, last_c.as_ptr(), flags) };
+        if rc != 0 {
+            let e = io::Error::last_os_error();
+            if stamp.is_dir
+                && matches!(e.raw_os_error(), Some(libc::ENOTEMPTY) | Some(libc::EEXIST))
+            {
+                return Err(changed(stamp, "gained entries"));
+            }
+            return Err(io::Error::new(
+                e.kind(),
+                format!("removing {}: {e}", stamp.display_rel()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Give every directory in `stamps` owner write and search permission, so
+/// a post-order removal can unlink its children. Fd-relative, no-follow.
+/// Only for trees about to be removed; errors are returned, not ignored.
+fn make_dirs_writable_at(
+    parent: &DirHandle,
+    name: &OsStr,
+    stamps: &[EntryStamp],
+) -> io::Result<()> {
+    for stamp in stamps.iter().filter(|s| s.is_dir) {
+        let mut comps = vec![name.to_os_string()];
+        comps.extend(stamp.rel.iter().cloned());
+        let (prefix, last) = comps.split_at(comps.len() - 1);
+        let (_owned, parent_fd) = descend_parent(parent, prefix)?;
+        let st = stat_at(parent_fd, &last[0])?;
+        if !is_dir_stat(&st) || identity_of(&st) != stamp.id {
+            return Err(changed(stamp, "was replaced"));
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let mode = st.st_mode as u32 & 0o7777;
+        if mode & 0o300 == 0o300 {
+            continue;
+        }
+        let last_c = c_string(&last[0])?;
+        // SAFETY: the C string outlives the call; descriptor held.
+        let rc = unsafe {
+            libc::fchmodat(
+                parent_fd,
+                last_c.as_ptr(),
+                (mode | 0o300) as libc::mode_t,
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Flush a directory where qshelf's guarantee depends on it (U4): the
+/// copy path removes the source only once the copy's directory entries are
+/// on stable storage. A filesystem that cannot flush a directory at all
+/// (`EINVAL`/`ENOTSUP` from `fsync` on a directory) has no stronger
+/// guarantee to offer, and that answer is accepted; any other failure is
+/// returned.
+pub fn sync_dir_required(path: &Path) -> io::Result<()> {
+    match sync_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+            ) || e.raw_os_error() == Some(libc::ENOTSUP) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+// ---- Platform hooks (see qshelf-os-api and src/platform.rs) -------------
+
+/// Hook 1: called on every payload entry right after it lands in the
+/// vault (rename and copy paths alike). Unix: nothing to do — the vault's
+/// 0700 ancestors already keep everyone else out of every entry, whatever
+/// its own mode.
+pub fn secure_payload(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Hook 2a: an opaque per-entry security record for the manifest, so a
+/// restore can put it back. Unix records none: the mode column carries the
+/// permissions, and ACLs travel as extended attributes (see
+/// [`extras_of`]).
+pub fn capture_security(_path: &Path) -> io::Result<Option<String>> {
+    Ok(None)
+}
+
+/// Hook 2b: re-apply a record [`capture_security`] produced. Unix never
+/// produces one, so a manifest carrying one came from another OS — vaults
+/// are single-OS (ADR 0009) — and it is refused rather than guessed at.
+pub fn restore_security(_path: &Path, _record: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "this manifest carries a security record from another operating system",
+    ))
+}
+
+/// Hook 3: copy one regular file for the cross-filesystem path. The
+/// destination is created new (never truncating, never through a
+/// symlink) and owner-only (U3), the bytes are copied and flushed; the
+/// caller applies the recorded mode afterwards.
+pub fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(src)?;
+    let mut writer = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .mode(0o600)
+        .open(dst)?;
+    std::io::copy(&mut reader, &mut writer)?;
+    writer.sync_all()
+}
+
+// ---- Extended attributes, ACLs, hard links (U11) ------------------------
+
+#[cfg(target_os = "linux")]
+fn list_xattr_raw(path_c: &CString, buf: &mut [u8]) -> isize {
+    // SAFETY: path is NUL-terminated; buf is valid for its length (a zero
+    // length asks for the size only).
+    unsafe { libc::llistxattr(path_c.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) }
+}
+
+#[cfg(target_os = "macos")]
+fn list_xattr_raw(path_c: &CString, buf: &mut [u8]) -> isize {
+    // SAFETY: as above; XATTR_NOFOLLOW lists the link itself.
+    unsafe {
+        libc::listxattr(
+            path_c.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            libc::XATTR_NOFOLLOW,
+        )
+    }
+}
+
+/// Extended attribute names on `path`, not following a final symlink.
+/// Empty where the OS has no xattr interface qshelf uses.
+pub fn xattr_names(path: &Path) -> io::Result<Vec<String>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let path_c = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+        loop {
+            let size = list_xattr_raw(&path_c, &mut []);
+            if size < 0 {
+                let e = io::Error::last_os_error();
+                // ENOTSUP and EOPNOTSUPP are one value on Linux and two on
+                // macOS, so they are compared separately rather than as
+                // match patterns (which would be unreachable on Linux).
+                let code = e.raw_os_error();
+                if code == Some(libc::ENOTSUP) || code == Some(libc::EOPNOTSUPP) {
+                    return Ok(Vec::new());
+                }
+                return Err(e);
+            }
+            if size == 0 {
+                return Ok(Vec::new());
+            }
+            let mut buf = vec![0u8; size as usize];
+            let got = list_xattr_raw(&path_c, &mut buf);
+            if got < 0 {
+                let e = io::Error::last_os_error();
+                // The list grew between the two calls; ask again.
+                if e.raw_os_error() == Some(libc::ERANGE) {
+                    continue;
+                }
+                return Err(e);
+            }
+            buf.truncate(got as usize);
+            let mut names: Vec<String> = buf
+                .split(|b| *b == 0)
+                .filter(|n| !n.is_empty())
+                .map(|n| String::from_utf8_lossy(n).into_owned())
+                .collect();
+            names.sort();
+            return Ok(names);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = path;
+        Ok(Vec::new())
+    }
+}
+
+/// What a byte copy would not carry for `path`: xattrs, an ACL, extra
+/// hard links, sparseness. Never follows a final symlink.
+pub fn extras_of(path: &Path) -> io::Result<EntryExtras> {
+    let meta = std::fs::symlink_metadata(path)?;
+    let xattrs = xattr_names(path)?;
+    // Linux stores POSIX ACLs as these two xattrs. macOS ACLs live
+    // outside the xattr namespace and are not detected (documented miss).
+    let acl = xattrs
+        .iter()
+        .any(|n| n == "system.posix_acl_access" || n == "system.posix_acl_default");
+    let is_file = meta.file_type().is_file();
+    let hard_links = (is_file && meta.nlink() > 1).then_some(meta.nlink());
+    // st_blocks is in 512-byte units on every Unix qshelf supports.
+    let sparse = is_file && meta.blocks().saturating_mul(512) < meta.size();
+    Ok(EntryExtras {
+        xattrs,
+        acl,
+        hard_links,
+        sparse,
+    })
+}
+
+/// Copy every extended attribute of `src` onto `dst` (neither followed if
+/// a symlink). On Linux this carries POSIX ACLs too, which are stored as
+/// `system.posix_acl_*` attributes. Returns the names that could not be
+/// copied (a `security.*` label the user may not set, a destination
+/// filesystem without xattrs) so the caller can say so; an attribute that
+/// cannot even be listed is an error.
+pub fn copy_xattrs(src: &Path, dst: &Path) -> io::Result<Vec<String>> {
+    let names = xattr_names(src)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let src_c = CString::new(src.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+        let dst_c = CString::new(dst.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+        let mut failed = Vec::new();
+        for name in names {
+            let Ok(name_c) = CString::new(name.as_bytes()) else {
+                failed.push(name);
+                continue;
+            };
+            match get_xattr(&src_c, &name_c).and_then(|v| set_xattr(&dst_c, &name_c, &v)) {
+                Ok(()) => {}
+                Err(_) => failed.push(name),
+            }
+        }
+        Ok(failed)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = dst;
+        Ok(names)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn get_xattr(path: &CString, name: &CString) -> io::Result<Vec<u8>> {
+    loop {
+        // SAFETY: NUL-terminated strings; a null buffer of length 0 asks
+        // for the size.
+        #[cfg(target_os = "linux")]
+        let size =
+            unsafe { libc::lgetxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+        #[cfg(target_os = "macos")]
+        let size = unsafe {
+            libc::getxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                libc::XATTR_NOFOLLOW,
+            )
+        };
+        if size < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = vec![0u8; size as usize];
+        // SAFETY: buf is valid for its length.
+        #[cfg(target_os = "linux")]
+        let got = unsafe {
+            libc::lgetxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let got = unsafe {
+            libc::getxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                0,
+                libc::XATTR_NOFOLLOW,
+            )
+        };
+        if got < 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ERANGE) {
+                continue;
+            }
+            return Err(e);
+        }
+        buf.truncate(got as usize);
+        return Ok(buf);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn set_xattr(path: &CString, name: &CString, value: &[u8]) -> io::Result<()> {
+    // SAFETY: NUL-terminated strings; value valid for its length.
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::lsetxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let rc = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Windows-only registry policy; Unix has no 260-character path ceiling
 /// to opt out of. Always `None` here (doctor skips the check).
 pub fn long_paths_enabled() -> Option<bool> {
@@ -856,10 +1480,13 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// A per-process directory under the OS temp dir. Never inside the
+    /// crate: the old `target/fsident-tests` was relative to the crate's
+    /// working directory, outside the workspace `target/` ignore rule, and
+    /// eleven fixtures were committed from it.
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::current_dir()
-            .unwrap()
-            .join("target/fsident-tests")
+        let dir = std::env::temp_dir()
+            .join(format!("qshelf-os-unix-tests-{}", std::process::id()))
             .join(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1002,6 +1629,157 @@ mod tests {
         );
     }
 
+    /// U9: a bare relative name has an empty parent, which `open` refused.
+    #[test]
+    fn open_parent_accepts_a_bare_name() {
+        let (_parent, name) = open_parent(Path::new("Cargo.toml")).unwrap();
+        assert_eq!(name, "Cargo.toml");
+    }
+
+    /// U10: pinning a FIFO must not block waiting for a writer, and on
+    /// Linux must not need read permission.
+    #[test]
+    fn pinning_a_fifo_or_an_unreadable_file_does_not_block_or_fail() {
+        let dir = scratch("pin-fifo");
+        let fifo = dir.join("pipe");
+        let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let f2 = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(open_handle_no_follow(&f2).map(|h| identity_of_handle(&h)));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("pinning a FIFO blocked");
+        assert!(got.is_ok(), "{got:?}");
+
+        #[cfg(target_os = "linux")]
+        {
+            let secret = dir.join("secret");
+            std::fs::write(&secret, b"x").unwrap();
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let pinned = open_handle_no_follow(&secret).and_then(|h| identity_of_handle(&h));
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(pinned.unwrap(), identity_of_path(&secret).unwrap());
+        }
+    }
+
+    fn tree_with_files(name: &str) -> (PathBuf, PathBuf) {
+        let dir = scratch(name);
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        std::fs::write(tree.join("a.txt"), b"aaa").unwrap();
+        std::fs::write(tree.join("sub/b.txt"), b"bbb").unwrap();
+        (dir, tree)
+    }
+
+    #[test]
+    fn a_verified_tree_is_removed_entirely() {
+        let (_dir, tree) = tree_with_files("verified-remove");
+        std::fs::set_permissions(tree.join("sub"), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let (parent, name) = open_parent(&tree).unwrap();
+        let stamps = stamp_tree_at(&parent, &name).unwrap();
+        assert_eq!(stamps.len(), 4);
+        remove_verified_at(&parent, &name, &stamps).unwrap();
+        assert!(
+            !tree.exists(),
+            "a read-only subdirectory is removed too (U12)"
+        );
+    }
+
+    #[test]
+    fn a_file_written_after_stamping_stops_the_removal_before_anything_goes() {
+        let (_dir, tree) = tree_with_files("verified-changed");
+        let (parent, name) = open_parent(&tree).unwrap();
+        let stamps = stamp_tree_at(&parent, &name).unwrap();
+        std::fs::write(tree.join("sub/b.txt"), b"bbbb more").unwrap();
+        let err = remove_verified_at(&parent, &name, &stamps).unwrap_err();
+        assert!(err.to_string().contains("sub/b.txt"), "{err}");
+        assert_eq!(std::fs::read(tree.join("sub/b.txt")).unwrap(), b"bbbb more");
+        assert!(
+            tree.join("a.txt").exists(),
+            "pass one refuses before any unlink"
+        );
+    }
+
+    #[test]
+    fn a_file_created_after_stamping_is_never_removed() {
+        let (_dir, tree) = tree_with_files("verified-new");
+        let (parent, name) = open_parent(&tree).unwrap();
+        let stamps = stamp_tree_at(&parent, &name).unwrap();
+        std::fs::write(tree.join("sub/late.txt"), b"arrived late").unwrap();
+        assert!(remove_verified_at(&parent, &name, &stamps).is_err());
+        assert_eq!(
+            std::fs::read(tree.join("sub/late.txt")).unwrap(),
+            b"arrived late"
+        );
+    }
+
+    #[test]
+    fn copy_file_creates_an_owner_only_new_file_and_never_truncates() {
+        let dir = scratch("copy-file");
+        let src = dir.join("src");
+        std::fs::write(&src, b"secret bytes").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let dst = dir.join("dst");
+        copy_file(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"secret bytes");
+        assert_eq!(
+            std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the copy is owner-only until the caller applies the recorded mode"
+        );
+        assert!(
+            copy_file(&src, &dst).is_err(),
+            "an existing destination is refused"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn user_xattrs_are_listed_and_copied_where_the_filesystem_has_them() {
+        let dir = scratch("xattr");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        std::fs::write(&src, b"x").unwrap();
+        std::fs::write(&dst, b"x").unwrap();
+        let src_c = CString::new(src.as_os_str().as_bytes()).unwrap();
+        let name = CString::new("user.qshelf-test").unwrap();
+        let rc =
+            unsafe { libc::lsetxattr(src_c.as_ptr(), name.as_ptr(), b"v".as_ptr().cast(), 1, 0) };
+        if rc != 0 {
+            // tmpfs before 6.6 and some container filesystems have no
+            // user xattrs; there is nothing to copy there.
+            eprintln!("skipped: no user xattrs on {}", dir.display());
+            return;
+        }
+        assert_eq!(
+            xattr_names(&src).unwrap(),
+            vec!["user.qshelf-test".to_string()]
+        );
+        assert!(
+            extras_of(&src)
+                .unwrap()
+                .xattrs
+                .contains(&"user.qshelf-test".to_string())
+        );
+        assert!(copy_xattrs(&src, &dst).unwrap().is_empty());
+        assert_eq!(
+            xattr_names(&dst).unwrap(),
+            vec!["user.qshelf-test".to_string()]
+        );
+    }
+
+    #[test]
+    fn hard_links_are_reported_as_extras() {
+        let dir = scratch("links");
+        let a = dir.join("a");
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::hard_link(&a, dir.join("b")).unwrap();
+        assert_eq!(extras_of(&a).unwrap().hard_links, Some(2));
+    }
+
     /// Q4: fd-relative tree removal never follows a symlink out of the tree.
     /// The victim outside must survive byte-for-byte, and a symlink AS the
     /// removal root is unlinked, not chased.
@@ -1074,6 +1852,8 @@ mod mountinfo_tests {
 28 25 8:4 / /mnt/my\\040drive rw - exfat /dev/sdc1 rw
 garbage line with too few fields
 29 25 8:5 / /mnt/usb rw - tmpfs tmpfs rw
+135 85 0:70 / /mnt/c rw,noatime - 9p C:\\134 rw,aname=drvfs;path=C:\\;uid=1000;gid=1000
+82 85 0:36 / /usr/lib/wsl/drivers ro - 9p drivers ro,aname=drivers;fmask=222
 ";
 
     #[test]
@@ -1106,6 +1886,19 @@ garbage line with too few fields
         assert_eq!(
             fstype_for_mountinfo(MOUNTS, "/mnt/usb/vault").as_deref(),
             Some("tmpfs")
+        );
+    }
+
+    #[test]
+    fn a_wsl_windows_drive_is_named_drvfs_not_9p() {
+        assert_eq!(
+            fstype_for_mountinfo(MOUNTS, "/mnt/c/Users/vault").as_deref(),
+            Some("drvfs")
+        );
+        assert_eq!(
+            fstype_for_mountinfo(MOUNTS, "/usr/lib/wsl/drivers/x").as_deref(),
+            Some("9p"),
+            "a 9p mount that is not a Windows drive stays 9p"
         );
     }
 

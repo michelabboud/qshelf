@@ -18,6 +18,26 @@ pub use qshelf_os_windows::*;
 compile_error!("qshelf supports Linux, macOS and other Unixes, and Windows");
 
 pub use qshelf_os_api::{
-    FileId, NoReplaceMethod, PortableMode, RenameOutcome, component_eq, is_fat_family,
-    path_starts_with_folded, paths_equal_folded,
+    EntryExtras, EntryStamp, FileId, NoReplaceMethod, PortableMode, RenameOutcome, component_eq,
+    is_fat_family, is_network_or_virtual, is_ram_backed, path_starts_with_folded,
+    paths_equal_folded,
 };
+
+// The core lane's platform hooks, implemented per OS (Unix: real; Windows:
+// minimal with `TODO(lane-c)` markers). Listed here so the surface the rest
+// of the crate relies on is visible in one place:
+//
+// * `secure_payload(path) -> io::Result<()>` — hook 1, on every payload
+//   entry right after it lands in the vault (`movefs::move_path`, both
+//   paths, when `MoveOptions::into_vault`).
+// * `capture_security(path) -> io::Result<Option<String>>` and
+//   `restore_security(path, &str) -> io::Result<()>` — hook 2, an opaque
+//   per-entry record in the manifest's entry-metadata table (`put`), put
+//   back by `restore`.
+// * `copy_file(src, dst) -> io::Result<()>` — hook 3, every file on the
+//   cross-filesystem copy path (`movefs::copy_one`).
+// * `is_ram_backed(fs)` / `is_network_or_virtual(fs)` — hook 4, OS-neutral
+//   name classifiers from `qshelf-os-api` (the vault law; doctor).
+// * `stamp_tree_at` / `remove_verified_at` / `sync_dir_required` — the
+//   bounded removal and required flush behind F1 and U4.
+// * `extras_of` / `xattr_names` / `copy_xattrs` — U11.

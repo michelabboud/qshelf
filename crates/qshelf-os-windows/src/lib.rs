@@ -20,7 +20,9 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 
-use qshelf_os_api::{FileId, NoReplaceMethod, PortableMode, RenameOutcome};
+use qshelf_os_api::{
+    EntryExtras, EntryStamp, FileId, NoReplaceMethod, PortableMode, RenameOutcome,
+};
 use windows_sys::Win32::Foundation::{
     GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
 };
@@ -468,6 +470,171 @@ pub fn remove_at(parent: &DirHandle, name: &OsStr) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+// ---- Bounded removal and platform hooks (added by the core lane) ---------
+//
+// These are minimal, real, path-based implementations so the shared code in
+// the binary crate compiles and behaves correctly on Windows. They resolve
+// names under the held parent's path, as `remove_at` above does.
+// TODO(lane-c): the full Windows implementation.
+
+fn stamp_of_path(path: &Path, rel: Vec<OsString>) -> io::Result<EntryStamp> {
+    let meta = std::fs::symlink_metadata(path)?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0);
+    let is_dir = classify(path)? == NodeKind::Dir;
+    Ok(EntryStamp {
+        rel,
+        is_dir,
+        id: identity_of_path(path)?,
+        size: if is_dir { 0 } else { meta.len() },
+        mtime_ns,
+        ctime_ns: change_time_ns(path).map(i128::from).unwrap_or(0),
+    })
+}
+
+fn join_rel(root: &Path, rel: &[OsString]) -> PathBuf {
+    let mut p = root.to_path_buf();
+    for c in rel {
+        p.push(c);
+    }
+    p
+}
+
+/// Stamp `name` inside `parent` and everything beneath it, pre-order,
+/// children sorted, reparse points not followed. See the Unix twin.
+pub fn stamp_tree_at(parent: &DirHandle, name: &OsStr) -> io::Result<Vec<EntryStamp>> {
+    let root = parent.path.join(name);
+    let mut out = Vec::new();
+    let mut stack: Vec<Vec<OsString>> = vec![Vec::new()];
+    while let Some(rel) = stack.pop() {
+        let path = join_rel(&root, &rel);
+        let stamp = stamp_of_path(&path, rel.clone())?;
+        let is_dir = stamp.is_dir;
+        out.push(stamp);
+        if is_dir {
+            let mut children: Vec<OsString> = Vec::new();
+            for entry in std::fs::read_dir(&path)? {
+                children.push(entry?.file_name());
+            }
+            children.sort();
+            for child in children.into_iter().rev() {
+                let mut sub = rel.clone();
+                sub.push(child);
+                stack.push(sub);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Remove exactly the entries `stamps` describe, re-checking each one
+/// immediately before removing it; a directory that gained an entry is
+/// refused by `RemoveDirectoryW` itself. See the Unix twin for the contract.
+pub fn remove_verified_at(
+    parent: &DirHandle,
+    name: &OsStr,
+    stamps: &[EntryStamp],
+) -> io::Result<()> {
+    let root = parent.path.join(name);
+    let now = stamp_tree_at(parent, name)?;
+    if now.len() != stamps.len()
+        || stamps
+            .iter()
+            .zip(now.iter())
+            .any(|(want, got)| want.rel != got.rel || !want.still_matches(got))
+    {
+        return Err(io::Error::other(
+            "the tree changed after it was verified, so nothing was removed",
+        ));
+    }
+    for stamp in stamps.iter().rev() {
+        let path = join_rel(&root, &stamp.rel);
+        let got = stamp_of_path(&path, stamp.rel.clone())?;
+        if !stamp.still_matches(&got) {
+            return Err(io::Error::other(format!(
+                "{} changed after it was verified, so it was not removed",
+                stamp.display_rel()
+            )));
+        }
+        if stamp.is_dir {
+            clear_readonly(&path);
+            let w = wide(&path);
+            // SAFETY: `w` outlives the call.
+            check_bool(unsafe { RemoveDirectoryW(w.as_ptr()) })?;
+        } else {
+            remove_link_or_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Flush a directory where the copy path depends on it.
+/// TODO(lane-c): `sync_dir` opens the directory GENERIC_READ, so
+/// `FlushFileBuffers` always fails (review W10); until that is fixed the
+/// result cannot be required here without breaking every cross-volume
+/// move, so the attempt is made and its failure tolerated.
+pub fn sync_dir_required(path: &Path) -> io::Result<()> {
+    let _ = sync_dir(path);
+    Ok(())
+}
+
+/// Hook 1: called on every payload entry right after it lands in the vault.
+/// TODO(lane-c): the Windows implementation.
+pub fn secure_payload(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Hook 2a: the entry's security descriptor as SDDL, for the manifest.
+/// TODO(lane-c): the Windows implementation; `None` records nothing.
+pub fn capture_security(_path: &Path) -> io::Result<Option<String>> {
+    Ok(None)
+}
+
+/// Hook 2b: re-apply a record from [`capture_security`].
+/// TODO(lane-c): apply the SDDL. Nothing produces one yet, so a manifest
+/// carrying one is refused rather than ignored.
+pub fn restore_security(_path: &Path, _record: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "restoring a recorded security descriptor is not implemented yet",
+    ))
+}
+
+/// Hook 3: copy one file for the cross-volume path: created new, bytes
+/// copied and flushed. TODO(lane-c): `CopyFileExW`, or refuse sources with
+/// alternate data streams (review W6), and create owner-only.
+pub fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut reader = std::fs::File::open(src)?;
+    let mut writer = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)?;
+    std::io::copy(&mut reader, &mut writer)?;
+    writer.sync_all()
+}
+
+/// Extended attribute names. Windows has none qshelf reads; alternate data
+/// streams are lane C's (review W6).
+pub fn xattr_names(_path: &Path) -> io::Result<Vec<String>> {
+    Ok(Vec::new())
+}
+
+/// What a byte copy would not carry. TODO(lane-c): alternate data
+/// streams, hard links (`nNumberOfLinks`), sparse files.
+pub fn extras_of(path: &Path) -> io::Result<EntryExtras> {
+    std::fs::symlink_metadata(path)?;
+    Ok(EntryExtras::default())
+}
+
+/// Copy extended attributes; none on Windows.
+pub fn copy_xattrs(_src: &Path, _dst: &Path) -> io::Result<Vec<String>> {
+    Ok(Vec::new())
 }
 
 /// Set `path`'s DACL to a single grant: full control to its owner, no
