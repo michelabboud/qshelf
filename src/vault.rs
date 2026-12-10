@@ -942,7 +942,8 @@ const DEFAULT_INDEX: &str = "\
 const DEFAULT_README: &str = "\
 # ~/.quarantine — the fleet's set-aside vault
 
-Procedure and laws: `~/.claude/QUARANTINE.md` (referenced by global Rule 32).
+Procedure and laws: `qshelf laws`, `qshelf --llm-guide`, and
+`QUARANTINE.md` in the qshelf repository.
 Everything here is 0700, outside every repo, and survives reboots.
 
 ## Hierarchy = lifecycle

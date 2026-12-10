@@ -1,6 +1,7 @@
 //! `qshelf` — the fleet's quarantine tool.
 //!
-//! The mechanics of `~/.claude/QUARANTINE.md`, implemented once so that no
+//! The mechanics of the set-aside procedure (`QUARANTINE.md` at the
+//! repository root), implemented once so that no
 //! agent ever has to compose them out of shell again. The judgment — *whether*
 //! something should be set aside, and *why* — stays with the operator; the
 //! mechanics live here; the final deletion stays with Michel.
@@ -42,6 +43,7 @@ pub mod llm_guide;
 pub mod manifest;
 pub mod movefs;
 pub mod platform;
+pub mod skill;
 pub mod style;
 pub mod timefmt;
 pub mod validate;

@@ -2,7 +2,8 @@
 
 ## What it is and when to reach for it
 
-`qshelf` is the mechanised version of `~/.claude/QUARANTINE.md`: it sets a
+`qshelf` is the mechanised version of the set-aside procedure in
+[`QUARANTINE.md`](../../QUARANTINE.md) at the repository root: it sets a
 file or directory aside in a vault instead of deleting it. The principle
 behind both the document and the tool is the same — under doubt, quarantine
 instead of deleting. Whether a given file should be quarantined at all, and
@@ -808,7 +809,7 @@ graveyard.
 ## When qshelf is absent
 
 On a machine where `qshelf` is not installed, or where invoking it is not
-possible, fall back to the hand procedure in `~/.claude/QUARANTINE.md`
+possible, fall back to the hand procedure in [`QUARANTINE.md`](../../QUARANTINE.md)
 directly: the read-only validation step (`stat`, `sha256sum`, `git
 check-ignore -v`) run alone and evaluated, then `mkdir -p -m 700
 ~/.quarantine/inbox/<item-dir>/payload`, then `mv` the target into it as the

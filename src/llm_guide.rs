@@ -34,7 +34,8 @@ qshelf sets files aside in a quarantine vault (`~/.quarantine`) instead of delet
 - `reindex [--drop]` — rebuild or incrementally refresh the derived ledger from the manifests. Repairs a damaged or schema-mismatched ledger without `--drop`; refuses (deleting nothing) while another qshelf process holds it.
 - `doctor [--json]` — prove this platform can keep the vault's guarantees: filesystem type and the FAT law, owner-only access, INDEX.md drift, ledger agreement, temp writability, symlink creation, Windows long paths. Read-only about the vault; exits nonzero only on a FAIL check.
 - `completions <SHELL>` — print shell completions (bash/zsh/fish/powershell/elvish) generated from the CLI definition.
-- `man <DIR>` — write `qshelf.1` plus one page per verb into a directory. Refuses to overwrite existing pages.
+- `man <DIR>` — write `qshelf.1` plus one page per verb into a directory. Refuses to overwrite existing pages without `--force`.
+- `skill <DIR>` — write agent skill adapters (generic SKILL.md, Claude/Codex/Muse variants, AGENTS.md snippet) into a directory, generated from the binary. Same refuse-before-overwrite rule; `--force` regenerates.
 - `laws` — every law the tool enforces, and where it is written down.
 
 ## Exit codes — read them and believe them
@@ -67,7 +68,7 @@ Pass `--json` where a verb accepts it (`list`, `status`, `query`, `report`, `doc
 
 ## If qshelf is absent
 
-Follow the fallback in `~/.claude/QUARANTINE.md`: never delete under doubt; move the file into `~/.quarantine/inbox/` by hand, write a `MANIFEST.md` beside it in the documented field order (when, by, original path, sha256, reason, restore command), and still report it at close-out. Absence of the tool never licenses `rm`.
+Follow the fallback in the procedure (`QUARANTINE.md` §2 in the qshelf repository): never delete under doubt; move the file into `~/.quarantine/inbox/` by hand, write a `MANIFEST.md` beside it in the documented field order (when, by, original path, sha256, reason, restore command), and still report it at close-out. Absence of the tool never licenses `rm`.
 
 Full manual: `docs/guides/usage.md` in the qshelf repository. Machine rules: `qshelf laws`.
 "#;

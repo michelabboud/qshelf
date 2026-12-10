@@ -2,7 +2,9 @@
 
 **Set files aside instead of deleting them.** `qshelf` is the mechanical
 implementation of the fleet's quarantine procedure
-(`~/.claude/QUARANTINE.md`, referenced by global Rule 32): it validates a
+([`QUARANTINE.md`](QUARANTINE.md) at the repository root — every CLI reads
+it directly; Michel's Claude setup also binds it via his global Rule 32):
+it validates a
 target, moves it into `~/.quarantine`, records where it came from and why, and
 prints the command that undoes the whole thing.
 
@@ -350,5 +352,5 @@ approved that item, and record his words verbatim in `--approved`.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — the shape and the invariants
 - [docs/adr/](docs/adr/) — decisions and the alternatives rejected
 - [CHANGELOG.md](CHANGELOG.md) · [PROGRESS.md](PROGRESS.md)
-- `~/.claude/QUARANTINE.md` — the procedure this tool mechanises, and the
+- [`QUARANTINE.md`](QUARANTINE.md) — the procedure this tool mechanises, and the
   hand fallback for machines where the binary is absent

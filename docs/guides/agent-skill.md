@@ -1,8 +1,10 @@
 # Agent skill — mirror
 
-> Canonical: `~/.claude/skills/quarantine/SKILL.md` (loaded by trigger in every
-> Claude Code session). This mirror keeps the repo self-contained; update BOTH
-> or neither.
+> Generated adapters come from `qshelf skill <DIR>` (generic plus
+> Claude/Codex/Muse variants, written from the binary). This mirror is the
+> generic body for readers of the repo; regenerate adapters after upgrading
+> qshelf rather than editing them by hand. The canonical procedure is
+> [`QUARANTINE.md`](../../QUARANTINE.md) at the repository root.
 
 
 # Quarantine — the qshelf skill for LLM agents
@@ -96,7 +98,7 @@ qshelf close <ITEM> --outcome deleted --approved "<Michel's words, verbatim>"
    `qshelf db <file> --reason "..."` (or `--pg <database>`) puts a verified
    copy in `db/` with provenance in INDEX.md — the source is never moved or
    written. For tables/rows/Redis: the procedural
-   rules in `~/.claude/QUARANTINE.md` §3 (rename with `zzq_` prefix, copy
+   rules in `QUARANTINE.md` §3 (rename with `zzq_` prefix, copy
    aside, dump — never DROP under doubt). On mai's live PG: dump a copy,
    touch nothing — Uncle's pen.
 8. **In tests**: NEVER touch the real vault. Set `QSHELF_ROOT` to a tempdir.
@@ -113,8 +115,8 @@ qshelf close <ITEM> --outcome deleted --approved "<Michel's words, verbatim>"
 
 ## Where everything lives
 
-- Procedure + vault layout + DB rules: `~/.claude/QUARANTINE.md` (referenced
-  by global Rule 32 — read it once per session before your first quarantine)
+- Procedure + vault layout + DB rules: [`QUARANTINE.md`](../../QUARANTINE.md)
+  at the repository root (read it once per session before your first quarantine)
 - The vault: `~/.quarantine/` (inbox → held/closed lifecycle = directory moves)
 - The tool: `~/.cargo/bin/qshelf` · repo `~/projects/qshelf` (ARCHITECTURE.md
   carries the threat model; `docs/guides/usage.md` the full manual)

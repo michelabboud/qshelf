@@ -142,6 +142,10 @@ pub fn front_door(s: &Style, unicode: bool, vault: &str) -> String {
             "qshelf man <DIR>",
             "write man pages (qshelf.1 + one per verb) into a directory",
         ),
+        (
+            "qshelf skill <DIR>",
+            "write agent skill adapters (Claude/Codex/Muse) into a directory",
+        ),
     ] {
         let _ = writeln!(b, "  {} {}", col(s, cmd), s.dim(what));
     }
@@ -196,7 +200,7 @@ pub fn front_door(s: &Style, unicode: bool, vault: &str) -> String {
         b,
         "  {} {}",
         label(s, "procedure"),
-        s.dim("~/.claude/QUARANTINE.md (global Rule 32)")
+        s.dim("QUARANTINE.md in the qshelf repository")
     );
     let _ = writeln!(b);
 
@@ -279,6 +283,7 @@ mod tests {
             "doctor",
             "completions",
             "man",
+            "skill",
             "db",
         ] {
             assert!(

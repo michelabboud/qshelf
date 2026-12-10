@@ -39,7 +39,7 @@ const HELP_STYLES: Styles = Styles::styled()
     name = "qshelf",
     version,
     styles = HELP_STYLES,
-    about = "Quarantine files instead of deleting them — the mechanics of ~/.claude/QUARANTINE.md",
+    about = "Quarantine files instead of deleting them — the mechanics of the set-aside procedure (QUARANTINE.md)",
     long_about = "qshelf sets files aside in ~/.quarantine instead of deleting them.\n\n\
         Validation always runs first and alone; the move is always the sole mutating\n\
         operation of its phase; the only verb that deletes anything refuses without a\n\
@@ -87,6 +87,8 @@ enum Command {
     Completions(CompletionsArgs),
     /// Write man pages (qshelf.1 and one per verb) into a directory.
     Man(ManArgs),
+    /// Write harness skill adapters (generic + Claude/Codex/Muse) into a directory.
+    Skill(SkillArgs),
     /// Check that this platform can keep the vault's guarantees:
     /// filesystem, owner-only access, drift, temp and symlink probes.
     /// Read-only about the vault; exit nonzero on any failing check.
@@ -225,6 +227,18 @@ struct ManArgs {
     /// Replace pages that already exist there (regenerate after an
     /// upgrade). The new set is staged first, so a failure leaves the
     /// existing pages as they were.
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Args, Debug)]
+struct SkillArgs {
+    /// Directory to write the skill adapters into (created if missing).
+    dir: PathBuf,
+
+    /// Replace adapter files that already exist there (regenerate after
+    /// an upgrade). Without it, any occupied destination refuses the
+    /// whole set before anything is written.
     #[arg(long)]
     force: bool,
 }
@@ -439,6 +453,12 @@ fn run(cli: Cli, style: Style) -> Result<(), Error> {
         return write_man_pages(&args.dir, args.force);
     }
 
+    // `Skill` needs no vault either: adapters are generated from the
+    // embedded body, typically at install time on a fresh machine.
+    if let Command::Skill(args) = &command {
+        return qshelf::skill::write_skills(&args.dir, args.force);
+    }
+
     let by = match &command {
         Command::Put(args) => args.by.clone(),
         _ => None,
@@ -539,7 +559,11 @@ fn run(cli: Cli, style: Style) -> Result<(), Error> {
             },
         ),
         Command::Reindex(args) => cmd::reindex::run(&ctx, args.drop),
-        Command::Laws | Command::Completions(_) | Command::Man(_) | Command::Doctor(_) => {
+        Command::Laws
+        | Command::Completions(_)
+        | Command::Man(_)
+        | Command::Skill(_)
+        | Command::Doctor(_) => {
             unreachable!("handled before the vault is opened")
         }
     }

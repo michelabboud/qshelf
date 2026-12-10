@@ -3,9 +3,9 @@
 //! Every refusal the tool emits cites exactly one law from this table. Keeping
 //! them here — rather than inlining prose at each `return Err(...)` — means the
 //! set of things the tool refuses can be read in one screen and audited against
-//! `~/.claude/QUARANTINE.md` and global Rule 32, which are the upstream sources
-//! of truth. If a law here disagrees with those documents, those documents win
-//! and this file is the bug.
+//! the set-aside procedure in this repository (`QUARANTINE.md` §1), which
+//! is the upstream source of truth. If a law here disagrees with that
+//! document, the document wins and this file is the bug.
 
 /// A single enforced rule: a stable identifier plus the one-line statement that
 /// is printed to the operator when the rule refuses an operation.

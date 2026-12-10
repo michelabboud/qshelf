@@ -13,6 +13,15 @@ of truth and the git tag derived from it.
   pattern): verbs, exit codes, JSON forms, the laws agents hit, and
   test-environment rules, printed before any vault exists.
   `--llm-guide --json` wraps it in one object. Named in `--help`.
+- **`QUARANTINE.md` at the repository root** is now the canonical,
+  harness-neutral home of the set-aside procedure (the qshelf
+  counterpart of the owner's global-rules copy). `--help`, the guide,
+  and the front door point there instead of at harness-specific paths,
+  so qshelf works the same from any CLI.
+- **`qshelf skill <DIR>`** — writes agent skill adapters (generic
+  `SKILL.md`, Claude/Codex/Muse variants with frontmatter, and an
+  `AGENTS.md` snippet) into a directory, generated from the binary
+  like `man` pages. Refuses to overwrite without `--force`.
 
 Review release: a four-reviewer deep review of 0.5.0 (core, Unix,
 Windows, commands) found one Windows blocker and several data-safety
