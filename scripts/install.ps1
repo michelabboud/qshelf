@@ -9,21 +9,42 @@ per-archive .sha256 sidecar on older releases), installs qshelf.exe to
 $env:LOCALAPPDATA\Programs\qshelf, and adds that directory to the
 per-user PATH. No administrator rights, no build.
 
+What the checksum proves: the archive arrived intact and is the one the
+release lists. It does NOT prove who published it -- SHA256SUMS comes
+from the same release as the archive, so whoever could replace one could
+replace both. The release is not signed; trust rests on GitHub's account
+and transport security.
+
+An existing qshelf.exe is kept as qshelf.bak-<its version>.exe beside the
+new one (an existing backup of that version is kept as it is), and a
+downgrade is refused unless -Force (or QSHELF_FORCE=1) is given.
+
 Parameters:
   -Version      v0.5.0 or 0.5.0; default: the latest release.
   -InstallDir   where qshelf.exe goes.
   -Repo         owner/repo override (default: michelabboud/qshelf).
   -NoPath       do not modify the per-user PATH.
+  -Force        allow installing an older version over a newer one.
 #>
 [CmdletBinding()]
 param(
     [string]$Version = $env:QSHELF_VERSION,
     [string]$InstallDir,
     [string]$Repo = 'michelabboud/qshelf',
-    [switch]$NoPath
+    [switch]$NoPath,
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
+if ($env:QSHELF_FORCE -eq '1') { $Force = $true }
+
+# Windows PowerShell 5.1 on .NET Framework may still offer only TLS 1.0/1.1
+# by default, which github.com refuses. Add TLS 1.2 to whatever is already
+# enabled (never remove a newer protocol). PowerShell 6+ negotiates it.
+if ($PSVersionTable.PSVersion.Major -lt 6) {
+    [Net.ServicePointManager]::SecurityProtocol =
+        [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+}
 
 # Defaulted in the body, not the param block: an `if` expression in a
 # parameter default fails parameter binding ("The term 'if' is not
@@ -102,6 +123,26 @@ try {
 
     New-Item -ItemType Directory -Force $InstallDir | Out-Null
     $dest = Join-Path $InstallDir 'qshelf.exe'
+
+    # What is installed now, if anything. A downgrade is refused unless
+    # -Force; an installed binary that will not say its version is
+    # replaced (it is backed up as "unknown" first).
+    $currentVersion = $null
+    if (Test-Path -LiteralPath $dest) {
+        try {
+            $currentText = & $dest --version 2>$null
+            if ("$currentText" -match '(\d+\.\d+\.\d+)') { $currentVersion = $Matches[1] }
+        } catch {
+            $currentVersion = $null
+        }
+        $newCore = if ($Version -match '^(\d+\.\d+\.\d+)') { $Matches[1] } else { $null }
+        if ($currentVersion -and $newCore -and ([version]$newCore -lt [version]$currentVersion)) {
+            if (-not $Force) {
+                Fail "qshelf $currentVersion is installed at $dest; refusing to downgrade to $newCore -- rerun with -Force (or QSHELF_FORCE=1) if that is intended"
+            }
+            Write-Host "install.ps1: downgrading $currentVersion -> $newCore (-Force)"
+        }
+    }
     # Stage beside the destination, prove the candidate runs and reports
     # the expected version, THEN replace. Copying straight over the
     # installed exe would destroy a working installation when the new
@@ -112,6 +153,16 @@ try {
         $installed = & $staged --version
         if ($LASTEXITCODE -ne 0) { Fail "staged qshelf.exe cannot execute (exit $LASTEXITCODE) — keeping the existing installation" }
         if ($installed -notlike "*$Version*") { Fail "staged binary reports '$installed', expected version $Version — keeping the existing installation" }
+        if (Test-Path -LiteralPath $dest) {
+            $label = if ($currentVersion) { $currentVersion } else { 'unknown' }
+            $backup = Join-Path $InstallDir "qshelf.bak-$label.exe"
+            if (Test-Path -LiteralPath $backup) {
+                Write-Host "install.ps1: keeping the existing backup $backup"
+            } else {
+                Copy-Item -LiteralPath $dest -Destination $backup
+                Write-Host "install.ps1: previous binary kept as $backup"
+            }
+        }
         Move-Item $staged $dest -Force
     } catch {
         Remove-Item $staged -Force -ErrorAction SilentlyContinue
@@ -120,12 +171,31 @@ try {
     Write-Host "install.ps1: installed $installed to $dest"
 
     if (-not $NoPath) {
-        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-        if (-not $userPath) { $userPath = '' }
-        if (($userPath -split ';') -notcontains $InstallDir) {
-            $newPath = if ($userPath) { $userPath.TrimEnd(';') + ';' + $InstallDir } else { $InstallDir }
-            [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
-            Write-Host "install.ps1: added $InstallDir to your user PATH (open a new terminal to use it)"
+        # The user PATH is read and written through the registry, NOT
+        # through [Environment]::Get/SetEnvironmentVariable: those expand
+        # %VARS% on the way out and write back REG_SZ, which would turn
+        # every entry like %USERPROFILE%\bin into a hard-coded path and
+        # drop the REG_EXPAND_SZ type for good.
+        $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+        if (-not $envKey) { Fail 'cannot open HKCU\Environment to update the user PATH (rerun with -NoPath to skip)' }
+        try {
+            $userPath = $envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $kind = if ($envKey.GetValueNames() -contains 'Path') { $envKey.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+            $present = @($userPath -split ';' | Where-Object { $_ } | ForEach-Object {
+                [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\')
+            }) -contains $InstallDir.TrimEnd('\')
+            if (-not $present) {
+                $newPath = if ($userPath) { $userPath.TrimEnd(';') + ';' + $InstallDir } else { $InstallDir }
+                $envKey.SetValue('Path', $newPath, $kind)
+                # A raw registry write announces nothing; setting and
+                # clearing a throwaway user variable makes Windows
+                # broadcast WM_SETTINGCHANGE so new terminals see the PATH.
+                [Environment]::SetEnvironmentVariable('QSHELF_INSTALL_REFRESH', '1', 'User')
+                [Environment]::SetEnvironmentVariable('QSHELF_INSTALL_REFRESH', $null, 'User')
+                Write-Host "install.ps1: added $InstallDir to your user PATH (open a new terminal to use it)"
+            }
+        } finally {
+            $envKey.Close()
         }
     }
     Write-Host 'install.ps1: done. Try in a new terminal: qshelf status'
