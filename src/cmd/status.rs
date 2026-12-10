@@ -4,9 +4,8 @@
 //! check the tool is alive, so it must be incapable of changing anything beyond
 //! the layout assertion every invocation performs.
 
-use crate::cmd::{Ctx, json_string};
+use crate::cmd::{Ctx, json_string, size};
 use crate::error::Result;
-use crate::hash;
 use crate::index;
 use crate::manifest::Manifest;
 use crate::timefmt;
@@ -25,6 +24,10 @@ enum IndexState {
         unreadable: usize,
     },
     Unreadable(String),
+    /// Another process holds the ledger right now. Transient: the advice
+    /// is "retry", never `reindex --drop`, which would unlink a live
+    /// database under its writer (I3).
+    Busy(String),
     Absent,
 }
 
@@ -34,6 +37,7 @@ impl IndexState {
             IndexState::InStep(_) => "in-step",
             IndexState::Stale { .. } => "stale",
             IndexState::Unreadable(_) => "unreadable",
+            IndexState::Busy(_) => "busy",
             IndexState::Absent => "absent",
         }
     }
@@ -41,7 +45,7 @@ impl IndexState {
         match self {
             IndexState::InStep(n) => Some(*n),
             IndexState::Stale { rows, .. } => Some(*rows),
-            IndexState::Unreadable(_) | IndexState::Absent => None,
+            IndexState::Unreadable(_) | IndexState::Busy(_) | IndexState::Absent => None,
         }
     }
 }
@@ -59,18 +63,39 @@ pub fn run(ctx: &Ctx, json: bool, disk: bool) -> Result<()> {
     let mut total_items = 0_usize;
     let mut total_bytes = 0_u64;
     let mut oldest: Option<(String, i64)> = None;
+    // One walker for the whole page: a file hard-linked into two items is
+    // counted once in the totals, as `du` would count it (M13).
+    let mut walker = size::Walker::new();
+    let mut unreadable_entries: u64 = 0;
+    // `qshelf db` copies are plain files in db/, which `items_in` (item
+    // directories only) never sees — without this the page said "nothing
+    // is set aside" over a db/ full of copies (I1).
+    let db_listing = crate::cmd::db::list_copies(&ctx.vault)?;
 
     for state in State::ALL {
         let items = ctx.vault.items_in(state)?;
         let mut bytes: u64 = 0;
+        let mut count = items.len();
         for item in &items {
-            let size = hash::disk_size(&item.dir);
-            bytes += size;
+            let usage = walker.measure(&item.dir);
+            bytes += usage.bytes;
+            unreadable_entries += usage.unreadable;
             if disk {
-                sized.push((state, item.name.clone(), size));
+                sized.push((state, item.name.clone(), usage.bytes));
             }
         }
-        total_items += items.len();
+        if state == State::Db {
+            for copy in &db_listing.copies {
+                let usage = walker.measure(&copy.path);
+                bytes += usage.bytes;
+                unreadable_entries += usage.unreadable;
+                count += 1;
+                if disk {
+                    sized.push((state, copy.name.clone(), usage.bytes));
+                }
+            }
+        }
+        total_items += count;
         total_bytes += bytes;
 
         if state == State::Inbox {
@@ -85,7 +110,7 @@ pub fn run(ctx: &Ctx, json: bool, disk: bool) -> Result<()> {
             }
         }
         on_disk.extend(items.iter().map(|i| (i.name.clone(), i.manifest_path())));
-        per_state.push((state, items.len(), bytes));
+        per_state.push((state, count, bytes));
     }
 
     let oldest_reason = match &oldest {
@@ -111,45 +136,17 @@ pub fn run(ctx: &Ctx, json: bool, disk: bool) -> Result<()> {
         .filter(|(_, path)| path.exists())
         .map(|(name, _)| name.clone())
         .collect();
-    let expected_index_names = index::expected_index_names(&ctx.vault, &disk_manifest_names);
+    // Expected INDEX rows: one per manifest-bearing item plus one per
+    // published db copy. Staging leftovers of an interrupted `qshelf db`
+    // never got a row and never will, so they are not drift (M5) — they
+    // are named on their own line below instead.
+    let mut expected_index_names = disk_manifest_names.clone();
+    expected_index_names.extend(db_listing.copies.iter().map(|c| c.name.clone()));
     let index_md_drift = index::drifts(&index_rows, &expected_index_names);
 
     let db_path = ctx.vault.root().join(crate::ledger::FILE_NAME);
-    let index_state = if db_path.exists() {
-        match crate::ledger::Ledger::open(ctx.vault.root()) {
-            Ok(ledger) => match ledger.matches_disk(&ctx.vault) {
-                // Names + states + fingerprints, not just the count: a
-                // crashed lane can leave counts equal and rows stale.
-                Ok(true) => IndexState::InStep(ledger.count().unwrap_or(0)),
-                Ok(false) => {
-                    let indexed = ledger.count().unwrap_or(0);
-                    // Which items are missing, and why: only manifests that
-                    // fail to parse explain a gap reindex cannot close.
-                    let indexed_names: std::collections::HashSet<String> = ledger
-                        .all()
-                        .map(|rows| rows.into_iter().map(|r| r.item).collect())
-                        .unwrap_or_default();
-                    let missing: Vec<&(String, std::path::PathBuf)> = on_disk
-                        .iter()
-                        .filter(|(name, _)| !indexed_names.contains(name))
-                        .collect();
-                    let unreadable = missing
-                        .iter()
-                        .filter(|(_, path)| Manifest::load(path).is_err())
-                        .count();
-                    IndexState::Stale {
-                        rows: indexed,
-                        missing: missing.len(),
-                        unreadable,
-                    }
-                }
-                Err(e) => IndexState::Unreadable(e.to_string()),
-            },
-            Err(e) => IndexState::Unreadable(e.to_string()),
-        }
-    } else {
-        IndexState::Absent
-    };
+    let index_state = derived_index_state(ctx, &db_path, &on_disk);
+    let ledger_items = on_disk.len();
 
     // Largest-first, name as tiebreak so equal sizes order stably.
     sized.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
@@ -167,6 +164,8 @@ pub fn run(ctx: &Ctx, json: bool, disk: bool) -> Result<()> {
             index_md_drift,
             &index_state,
             &largest,
+            &db_listing.staging_leftovers,
+            unreadable_entries,
         );
     }
 
@@ -261,25 +260,58 @@ pub fn run(ctx: &Ctx, json: bool, disk: bool) -> Result<()> {
         } => {
             let msg = if *unreadable == *missing && *missing > 0 {
                 format!(
-                    "{indexed} rows for {total_items} items on disk — {unreadable} unreadable manifest{} cannot be indexed; repair them, then `qshelf reindex`",
+                    "{indexed} rows for {ledger_items} items on disk — {unreadable} unreadable manifest{} cannot be indexed; repair them, then `qshelf reindex`",
                     if *unreadable == 1 { "" } else { "s" }
                 )
             } else {
                 format!(
-                    "{indexed} rows for {total_items} items on disk — STALE; run `qshelf reindex`"
+                    "{indexed} rows for {ledger_items} items on disk — STALE; run `qshelf reindex`"
                 )
             };
             println!("  {} {}", style.dim("index:"), style.yellow(&msg));
         }
+        // `reindex` (no --drop) already replaces a damaged or
+        // wrong-schema ledger, and refuses a busy one; --drop is never
+        // the advice from a read-only page.
         IndexState::Unreadable(e) => println!(
             "  {} {}",
             style.dim("index:"),
-            style.yellow(&format!("unreadable ({e}) — run `qshelf reindex --drop`"))
+            style.yellow(&format!("unreadable ({e}) — run `qshelf reindex`"))
+        ),
+        IndexState::Busy(e) => println!(
+            "  {} {}",
+            style.dim("index:"),
+            style.yellow(&format!(
+                "busy ({e}) — another qshelf process holds it; retry when it finishes"
+            ))
         ),
         IndexState::Absent => println!(
             "  {} none yet · the manifests are the record; `qshelf reindex` builds one",
             style.dim("index:")
         ),
+    }
+
+    if !db_listing.staging_leftovers.is_empty() {
+        println!(
+            "  {} {}",
+            style.dim("db/:"),
+            style.yellow(&format!(
+                "{} abandoned staging file{} from an interrupted `qshelf db` ({}) — never published, never verified, not a copy; check and remove by hand",
+                db_listing.staging_leftovers.len(),
+                if db_listing.staging_leftovers.len() == 1 { "" } else { "s" },
+                db_listing.staging_leftovers.join(", ")
+            ))
+        );
+    }
+    if unreadable_entries > 0 {
+        println!(
+            "  {} {}",
+            style.dim("sizes:"),
+            style.yellow(&format!(
+                "{unreadable_entries} unreadable entr{} not counted — the sizes above are a lower bound",
+                if unreadable_entries == 1 { "y" } else { "ies" }
+            ))
+        );
     }
 
     // The warning channel names itself here, once — never per operation.
@@ -320,6 +352,8 @@ fn print_json(
     index_md_drift: bool,
     index_state: &IndexState,
     largest: &[&(State, String, u64)],
+    staging_leftovers: &[String],
+    unreadable_entries: u64,
 ) -> Result<()> {
     let mut states = String::new();
     for (i, (state, count, bytes)) in per_state.iter().enumerate() {
@@ -342,9 +376,14 @@ fn print_json(
         None => "null".to_string(),
     };
     let index_error = match index_state {
-        IndexState::Unreadable(e) => json_string(e),
+        IndexState::Unreadable(e) | IndexState::Busy(e) => json_string(e),
         _ => "null".to_string(),
     };
+    let leftovers_json = staging_leftovers
+        .iter()
+        .map(|n| json_string(n))
+        .collect::<Vec<_>>()
+        .join(",");
     let index_rows = match index_state.rows() {
         Some(n) => n.to_string(),
         None => "null".to_string(),
@@ -371,11 +410,69 @@ fn print_json(
         s
     };
     println!(
-        "{{\"version\":{},\"root\":{},\"states\":{{{states}}},\"total_items\":{total_items},\"total_bytes\":{total_bytes},\"oldest_inbox\":{oldest_json},\"ledger_rows\":{ledger_rows},\"index_md_drift\":{index_md_drift},\"index\":{{\"state\":{},\"rows\":{index_rows},\"unreadable_manifests\":{unreadable_manifests},\"error\":{index_error}}},\"warn\":{}{largest_json}}}",
+        "{{\"version\":{},\"root\":{},\"states\":{{{states}}},\"total_items\":{total_items},\"total_bytes\":{total_bytes},\"oldest_inbox\":{oldest_json},\"ledger_rows\":{ledger_rows},\"index_md_drift\":{index_md_drift},\"index\":{{\"state\":{},\"rows\":{index_rows},\"unreadable_manifests\":{unreadable_manifests},\"error\":{index_error}}},\"db_staging_leftovers\":[{leftovers_json}],\"unreadable_entries\":{unreadable_entries},\"warn\":{}{largest_json}}}",
         json_string(env!("CARGO_PKG_VERSION")),
         json_string(&ctx.vault.root().display().to_string()),
         json_string(index_state.as_str()),
         json_string(&ctx.warner.describe()),
     );
     Ok(())
+}
+
+/// Classify the derived ledger without ever writing to it (M1): the
+/// schema is probed read-only first, and only a current-schema ledger is
+/// opened — read-only — to compare its rows with the manifests. `status`
+/// used to open it writable, which could create the schema in, and
+/// tighten the mode of, a file a read-only page has no business changing.
+fn derived_index_state(
+    ctx: &Ctx,
+    db_path: &std::path::Path,
+    on_disk: &[(String, std::path::PathBuf)],
+) -> IndexState {
+    use crate::ledger::{Ledger, SCHEMA_VERSION, SchemaState};
+    match Ledger::schema_state(db_path) {
+        SchemaState::Missing => return IndexState::Absent,
+        SchemaState::Busy(e) => return IndexState::Busy(e),
+        SchemaState::Damaged(e) => return IndexState::Unreadable(e),
+        SchemaState::Version(v) if v != SCHEMA_VERSION => {
+            return IndexState::Unreadable(format!(
+                "schema version {v}, this qshelf speaks {SCHEMA_VERSION}"
+            ));
+        }
+        SchemaState::Version(_) => {}
+    }
+    let compared = Ledger::open_readonly(ctx.vault.root()).and_then(|ledger| {
+        // Names + states + fingerprints, not just the count: a crashed
+        // lane can leave counts equal and rows stale.
+        if ledger.matches_disk(&ctx.vault)? {
+            return Ok(IndexState::InStep(ledger.count()?));
+        }
+        let indexed = ledger.count()?;
+        // Which items are missing, and why: only manifests that fail to
+        // parse explain a gap reindex cannot close.
+        let indexed_names: std::collections::HashSet<String> =
+            ledger.all()?.into_iter().map(|r| r.item).collect();
+        let missing: Vec<&(String, std::path::PathBuf)> = on_disk
+            .iter()
+            .filter(|(name, _)| !indexed_names.contains(name))
+            .collect();
+        let unreadable = missing
+            .iter()
+            .filter(|(_, path)| Manifest::load(path).is_err())
+            .count();
+        Ok(IndexState::Stale {
+            rows: indexed,
+            missing: missing.len(),
+            unreadable,
+        })
+    });
+    match compared {
+        Ok(state) => state,
+        // A writer can take the ledger between the probe and the read;
+        // re-probe so a busy ledger is never reported as a damaged one.
+        Err(e) => match Ledger::schema_state(db_path) {
+            SchemaState::Busy(busy) => IndexState::Busy(busy),
+            _ => IndexState::Unreadable(e.to_string()),
+        },
+    }
 }

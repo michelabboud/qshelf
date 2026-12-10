@@ -219,6 +219,12 @@ struct CompletionsArgs {
 struct ManArgs {
     /// Directory to write the pages into (created if missing).
     dir: PathBuf,
+
+    /// Replace pages that already exist there (regenerate after an
+    /// upgrade). The new set is staged first, so a failure leaves the
+    /// existing pages as they were.
+    #[arg(long)]
+    force: bool,
 }
 
 #[derive(Args, Debug)]
@@ -395,7 +401,7 @@ fn run(cli: Cli, style: Style) -> Result<(), Error> {
     // generated from the CLI definition alone, typically at install time
     // on a machine that has no vault yet.
     if let Command::Man(args) = &command {
-        return write_man_pages(&args.dir);
+        return write_man_pages(&args.dir, args.force);
     }
 
     let by = match &command {
@@ -506,7 +512,15 @@ fn run(cli: Cli, style: Style) -> Result<(), Error> {
 
 /// Write `qshelf.1` plus one page per verb into `dir`, generated from the
 /// clap tree the parser uses — the pages cannot drift from the CLI.
-fn write_man_pages(dir: &std::path::Path) -> Result<(), Error> {
+///
+/// All-or-nothing (M10): every page is rendered in memory, then written
+/// into a private staging directory beside the destination, and only then
+/// renamed into place. Without `--force` an existing page anywhere in the
+/// set refuses the whole run before a byte is written — the old behaviour
+/// wrote pages until it met one and left a partial set. With `--force`
+/// each page replaces its predecessor by `rename`, which swaps the entry
+/// itself: a symlink planted at a page name is replaced, never followed.
+fn write_man_pages(dir: &std::path::Path, force: bool) -> Result<(), Error> {
     use clap::CommandFactory;
     use qshelf::error::IoContext as _;
 
@@ -533,6 +547,8 @@ fn write_man_pages(dir: &std::path::Path) -> Result<(), Error> {
         pages.push((format!("qshelf-{}.1", sub.get_name()), page, true));
     }
 
+    // Phase 1: render everything; nothing on disk changes if this fails.
+    let mut rendered: Vec<(String, Vec<u8>)> = Vec::with_capacity(pages.len());
     for (file, page_cmd, is_sub) in &pages {
         let mut man = clap_mangen::Man::new(page_cmd.clone());
         if *is_sub {
@@ -541,25 +557,161 @@ fn write_man_pages(dir: &std::path::Path) -> Result<(), Error> {
         let mut buf: Vec<u8> = Vec::new();
         man.render(&mut buf)
             .ctx(format!("rendering man page {file}"))?;
-        let path = dir.join(file);
-        // create_new: a man page we did not make is never truncated, and
-        // a symlink at the destination is never followed — the second
-        // `qshelf man` into the same directory refuses, naming the file.
+        rendered.push((file.clone(), buf));
+    }
+
+    // Phase 2: decide, read-only, whether the destination may be written.
+    let mut occupied: Vec<String> = Vec::new();
+    for (file, _) in &rendered {
+        match std::fs::symlink_metadata(dir.join(file)) {
+            Ok(meta) if meta.is_dir() => {
+                return Err(Error::env(format!(
+                    "{} is a directory — refusing to replace it with a man page",
+                    dir.join(file).display()
+                )));
+            }
+            Ok(_) => occupied.push(file.clone()),
+            Err(_) => {}
+        }
+    }
+    if !force && !occupied.is_empty() {
+        return Err(Error::env(format!(
+            "{} man page(s) already exist in {} ({}) — refusing to overwrite; nothing was written. `qshelf man --force {}` regenerates the whole set",
+            occupied.len(),
+            dir.display(),
+            occupied.join(", "),
+            dir.display()
+        )));
+    }
+
+    // Phase 3: stage the whole set in a directory we provably created.
+    let staging = create_man_staging(dir)?;
+    let staged = stage_pages(&staging, &rendered);
+    if let Err(e) = staged {
+        discard_man_staging(&staging, &rendered);
+        return Err(e);
+    }
+
+    // Phase 4: publish page by page.
+    let mut published: Vec<std::path::PathBuf> = Vec::new();
+    for (file, _) in &rendered {
+        let from = staging.join(file);
+        let to = dir.join(file);
+        let outcome = if force {
+            std::fs::rename(&from, &to)
+                .map(|()| true)
+                .ctx(format!("replacing {}", to.display()))
+        } else {
+            match qshelf::fsident::rename_noreplace(&from, &to) {
+                Ok((qshelf::fsident::RenameOutcome::Renamed, _)) => Ok(true),
+                Ok((qshelf::fsident::RenameOutcome::Occupied, _)) => Ok(false),
+                Ok((qshelf::fsident::RenameOutcome::CrossDevice, _)) => Err(Error::env(format!(
+                    "{} and {} are on different filesystems",
+                    staging.display(),
+                    dir.display()
+                ))),
+                Err(e) => Err(Error::io(format!("writing {}", to.display()), e)),
+            }
+        };
+        match outcome {
+            Ok(true) => published.push(to),
+            failed => {
+                // Without --force, nothing that existed was replaced, so
+                // removing the pages published by THIS run restores the
+                // directory as it was. With --force, the pages already
+                // swapped are complete new pages, and the rest are the old
+                // ones — still a full set; they are reported, not undone.
+                if !force {
+                    for page in &published {
+                        let _ = std::fs::remove_file(page);
+                    }
+                }
+                discard_man_staging(&staging, &rendered);
+                return match failed {
+                    Ok(_) => Err(Error::env(format!(
+                        "{} appeared while the pages were being written — refusing to overwrite; nothing was left behind",
+                        to.display()
+                    ))),
+                    Err(e) => Err(e),
+                };
+            }
+        }
+    }
+    discard_man_staging(&staging, &rendered);
+    for page in &published {
+        println!("wrote {}", page.display());
+    }
+    println!(
+        "{} man page(s) in {}{}",
+        published.len(),
+        dir.display(),
+        if force && !occupied.is_empty() {
+            format!(" ({} replaced)", occupied.len())
+        } else {
+            String::new()
+        }
+    );
+    Ok(())
+}
+
+/// A fresh, owner-only staging directory inside `dir`: the name carries
+/// pid, a nanosecond stamp and an attempt counter, and creation refuses
+/// anything already there, so only a directory this run made is used.
+fn create_man_staging(dir: &std::path::Path) -> Result<std::path::PathBuf, Error> {
+    for attempt in 0..32u32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let staging = dir.join(format!(
+            ".qshelf-man.tmp-{}-{nanos}-{attempt}",
+            std::process::id()
+        ));
+        match qshelf::platform::create_dir_mode(&staging, 0o700, false) {
+            Ok(()) => return Ok(staging),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(Error::io(
+                    format!("creating a staging directory in {}", dir.display()),
+                    e,
+                ));
+            }
+        }
+    }
+    Err(Error::env(format!(
+        "could not claim a staging directory in {}",
+        dir.display()
+    )))
+}
+
+fn stage_pages(staging: &std::path::Path, rendered: &[(String, Vec<u8>)]) -> Result<(), Error> {
+    use qshelf::error::IoContext as _;
+    use std::io::Write as _;
+    for (file, buf) in rendered {
+        let path = staging.join(file);
         let mut out = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)
-            .ctx(format!(
-                "writing {} (refusing to overwrite)",
-                path.display()
-            ))?;
-        use std::io::Write as _;
-        out.write_all(&buf)
-            .ctx(format!("writing {}", path.display()))?;
-        println!("wrote {}", path.display());
+            .ctx(format!("staging {}", path.display()))?;
+        out.write_all(buf)
+            .ctx(format!("staging {}", path.display()))?;
     }
-    println!("{} man page(s) in {}", pages.len(), dir.display());
     Ok(())
+}
+
+/// Remove the staged pages this run wrote (whichever remain), then the
+/// staging directory. Never recursive: anything else in it is not ours.
+fn discard_man_staging(staging: &std::path::Path, rendered: &[(String, Vec<u8>)]) {
+    for (file, _) in rendered {
+        let _ = std::fs::remove_file(staging.join(file));
+    }
+    if let Err(e) = std::fs::remove_dir(staging) {
+        eprintln!(
+            "warning: the staging directory {} could not be removed: {e}",
+            staging.display()
+        );
+    }
 }
 
 fn print_laws(style: &Style) {
