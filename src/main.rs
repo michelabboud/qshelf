@@ -40,7 +40,8 @@ const HELP_STYLES: Styles = Styles::styled()
     version,
     styles = HELP_STYLES,
     about = "Quarantine files instead of deleting them — the mechanics of the set-aside procedure (QUARANTINE.md)",
-    long_about = "qshelf sets files aside in ~/.quarantine instead of deleting them.\n\n\
+    long_about = "AGENTS (LLMs): start with `qshelf --llm-guide` — the embedded guide (verbs, exit codes, laws, gotchas). Add `--json` to wrap it in one object. It needs no vault.\n\n\
+        qshelf sets files aside in ~/.quarantine instead of deleting them.\n\n\
         Validation always runs first and alone; the move is always the sole mutating\n\
         operation of its phase; the only verb that deletes anything refuses without a\n\
         written attestation naming Michel.\n\n\
@@ -48,9 +49,7 @@ const HELP_STYLES: Styles = Styles::styled()
         caller can write one, and what it buys is that the words are preserved in the\n\
         manifest for Michel to read afterwards. Treat it as a signature line, not a lock.\n\n\
         Judgment stays with you (WHETHER, and --reason); the mechanics live here.\n\n\
-        Vault root: $QSHELF_ROOT, else ~/.quarantine.\n\n\
-        Agents: `qshelf --llm-guide` prints the embedded agent guide (add `--json`\n\
-        to wrap it in one object); it needs no vault."
+        Vault root: $QSHELF_ROOT, else ~/.quarantine.\n\nExamples:\n  qshelf put /abs/path --reason \"why\" --task t1\n  qshelf restore <ITEM>                  (never overwrites)\n  qshelf report --since 2026-12-01       (the close-out section)\n  qshelf doctor                          (can this platform keep the guarantees?)\n  qshelf laws                            (every refusal, and why)"
 )]
 struct Cli {
     /// Print without colour (also honoured: NO_COLOR, and a non-TTY stdout).

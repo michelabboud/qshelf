@@ -101,6 +101,27 @@ pub fn front_door(s: &Style, unicode: bool, vault: &str) -> String {
     let _ = writeln!(b, "  {}", s.green("qshelf <command> [options]"));
     let _ = writeln!(b);
 
+    // Agents get the first block, not the last footnote: an LLM that
+    // lands here should find its guide before it has to guess verbs.
+    let _ = writeln!(b, "{}", head(s, "FOR AGENTS (LLMs)"));
+    for (cmd, what) in [
+        (
+            "qshelf --llm-guide",
+            "the embedded agent guide: verbs, exit codes, laws, gotchas",
+        ),
+        (
+            "qshelf --llm-guide --json",
+            "the same guide as one JSON object",
+        ),
+        (
+            "qshelf skill <DIR>",
+            "agent skill adapters (Claude/Codex/Muse) into a directory",
+        ),
+    ] {
+        let _ = writeln!(b, "  {} {}", col(s, cmd), s.dim(what));
+    }
+    let _ = writeln!(b);
+
     let _ = writeln!(b, "{}", head(s, "THE ONE YOU CAME FOR"));
     let _ = writeln!(
         b,
@@ -141,10 +162,6 @@ pub fn front_door(s: &Style, unicode: bool, vault: &str) -> String {
         (
             "qshelf man <DIR>",
             "write man pages (qshelf.1 + one per verb) into a directory",
-        ),
-        (
-            "qshelf skill <DIR>",
-            "write agent skill adapters (Claude/Codex/Muse) into a directory",
         ),
     ] {
         let _ = writeln!(b, "  {} {}", col(s, cmd), s.dim(what));
@@ -284,6 +301,7 @@ mod tests {
             "completions",
             "man",
             "skill",
+            "--llm-guide",
             "db",
         ] {
             assert!(
@@ -291,6 +309,18 @@ mod tests {
                 "front door never mentions `{verb}` — a verb nobody can find is a verb that does not exist"
             );
         }
+    }
+
+    #[test]
+    fn agents_come_first_on_the_front_door() {
+        let out = front_door(&Style::plain(), false, "/tmp/vault");
+        let agents = out.find("FOR AGENTS (LLMs)").expect("agents section");
+        let guide = out.find("qshelf --llm-guide").expect("llm-guide line");
+        let came_for = out.find("THE ONE YOU CAME FOR").expect("put section");
+        assert!(
+            agents < guide && guide < came_for,
+            "--llm-guide must be one of the first things an LLM sees"
+        );
     }
 
     #[test]

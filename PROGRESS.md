@@ -2,8 +2,10 @@
 
 **Resumed, 2026-12-09:** the macOS pause (2026-10-03, Michel: "pause the macos version for now") was lifted at Michel's word in the 2026-12-09 backlog approval ("all approved please go ahead"). [Report 0006](docs/reports/0006-macos-concurrency-open-finding.md) is resolved: lead 1 confirmed in CI logs and fixed in the harness, lead 2 refuted by the lanes passing, and the follow-on platform assumptions (temp_dir-as-/tmp, non-UTF-8 creation, /var canonicalization, the `mode_t` compile) fixed as measured. The macOS CI jobs are green, debug and release.
 
-**Current version:** 0.5.1 (2026-12-10) · **Status:** committed and pushed to `main`
-(tag `checkpoint/0.5.1`); the `v0.5.1` release (artifacts, SHA256SUMS) is not cut yet.
+**Current version:** 0.5.2 (2026-12-10) · **Status:** committed and pushed to `main`
+(tag `checkpoint/0.5.2`). 0.5.2 puts `--llm-guide` first on the front door and
+at the top of `--help`, with an Examples section. Previous: **0.5.1 released**
+(tag `v0.5.1`, artifacts and SHA256SUMS published).
 0.5.1 is the review release for 0.5.0: four Opus 5.5 reviewers (core, Unix,
 Windows, commands) found one Windows blocker (payload access) and data-safety
 issues on cross-filesystem moves; every finding is fixed with a test, built by
