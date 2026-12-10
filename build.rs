@@ -32,7 +32,10 @@ fn main() {
     let manifest_path = Path::new(&out_dir).join("qshelf-longpath.manifest");
     std::fs::write(&manifest_path, MANIFEST).expect("writing the long-path manifest");
 
-    // Quoted: an OUT_DIR under a profile path with spaces must survive.
+    // Unquoted path: rustc writes link arguments to a response file and
+    // quotes entries containing spaces itself. Embedding literal quotes
+    // here would pass them to mt.exe, which fails to parse the manifest
+    // path (LNK1327 on windows-latest).
     // /MANIFEST:EMBED rides along: rustc passes it for the shipped
     // binary (whose generated manifest then merges with ours), but NOT
     // for the `bin "qshelf" test` harness — and the linker rejects
@@ -40,7 +43,7 @@ fn main() {
     // Repeating /MANIFEST:EMBED on the shipped binary is harmless.
     println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
     println!(
-        "cargo:rustc-link-arg-bins=/MANIFESTINPUT:\"{}\"",
+        "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
         manifest_path.display()
     );
 }
