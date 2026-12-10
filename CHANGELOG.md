@@ -5,6 +5,17 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## [0.5.4] — 2026-12-10
+
+### Fixed
+
+- **The banner is back in `--help`.** 0.5.3 removed it to save height.
+  That was the wrong trade: hexe and troll open `--help` with their
+  banners too, and the page stays compact because of what follows the
+  banner — wrapped text, short verb rows, the 80-column cap — not
+  because the banner is gone. The agent line now sits between the
+  banner tagline and Usage.
+
 ## [0.5.3] — 2026-12-10
 
 ### Fixed
@@ -1149,6 +1160,7 @@ has no `--force` escape, which is deliberate.
   `INDEX.md`. The vault is local by law, which keeps us clear of NFS `flock`
   unreliability.
 
+[0.5.4]: https://github.com/michelabboud/qshelf/releases/tag/v0.5.4
 [0.5.3]: https://github.com/michelabboud/qshelf/releases/tag/v0.5.3
 [0.5.2]: https://github.com/michelabboud/qshelf/releases/tag/v0.5.2
 [0.5.1]: https://github.com/michelabboud/qshelf/releases/tag/v0.5.1

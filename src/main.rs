@@ -398,28 +398,27 @@ fn main() -> ExitCode {
         clap::ColorChoice::Auto
     };
 
-    // `--help` opens with a compact two-line header, not the block-art
-    // banner: the banner belongs to the bare front door, where it is the
-    // greeting. Help is a reference people read in terminals, logs, and
-    // pipes, so the first lines name the tool and point agents at their
-    // guide, then get out of the way. Hexe and troll do the same.
+    // `--help` opens with the banner, then the agent line, then clap's
+    // page. Hexe and troll open the same way: the banner introduces the
+    // tool, and the agent line sits above Usage so an LLM finds its
+    // guide before it reads the reference. What keeps the page compact
+    // is everything after the banner — wrapped text, short verb rows,
+    // an 80-column cap — not dropping the banner itself.
     //
     // It has to be attached here rather than in the `#[command(...)]`
-    // attribute because colour is a runtime fact (TTY, NO_COLOR,
-    // --no-color) and the attribute is a compile-time constant. The
-    // version is this binary's, read at compile time.
+    // attribute because colour and block art are runtime facts (TTY,
+    // NO_COLOR, --no-color, QSHELF_ASCII) and the attribute is a
+    // compile-time constant. The banner's own leading and trailing
+    // blank lines are trimmed: clap adds the one blank line before the
+    // about text, and the agent line follows the tagline directly.
     let help_style = Style::detect(no_color);
     let agents_line = format!(
-        "{} {}",
+        "  {} {}",
         help_style.green("qshelf --llm-guide"),
         help_style.dim("— agent guide; no vault needed (add --json)")
     );
-    let header = format!(
-        "{} {}\n{}",
-        help_style.bold("qshelf"),
-        help_style.dim(&format!("v{}", env!("CARGO_PKG_VERSION"))),
-        agents_line
-    );
+    let banner = help::banner(&help_style, help::unicode_art());
+    let header = format!("{}\n{}", banner.trim_matches('\n'), agents_line);
     let matches = <Cli as clap::CommandFactory>::command()
         .color(color)
         .before_help(header)

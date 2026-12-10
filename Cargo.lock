@@ -286,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "qshelf"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "clap",
  "clap_complete",
@@ -301,11 +301,11 @@ dependencies = [
 
 [[package]]
 name = "qshelf-os-api"
-version = "0.5.3"
+version = "0.5.4"
 
 [[package]]
 name = "qshelf-os-unix"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "libc",
  "qshelf-os-api",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "qshelf-os-windows"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "qshelf-os-api",
  "windows-sys",

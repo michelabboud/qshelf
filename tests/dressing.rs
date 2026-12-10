@@ -2,9 +2,8 @@
 //!
 //! These run the built executable rather than calling `help::` directly,
 //! because the thing being tested is what an operator actually sees: the
-//! compact header is attached to clap's command in `main`, so a unit test
-//! of the `help` module cannot prove it reaches `--help` at all. The
-//! block-art banner belongs to the bare front door, not to help.
+//! banner and the agent line are attached to clap's command in `main`,
+//! so a unit test of the `help` module cannot prove they reach `--help`.
 
 use std::process::Command;
 
@@ -30,17 +29,20 @@ fn stdout_of(cmd: &mut Command) -> String {
 }
 
 #[test]
-fn help_opens_with_a_compact_header_not_the_banner() {
+fn help_carries_the_banner_and_the_agent_line() {
     let out = stdout_of(qshelf().arg("--help"));
     assert!(
-        !out.contains('█'),
-        "--help must not carry the block-art banner; it belongs to the front door"
+        out.contains('█'),
+        "--help lost its banner; it is where most people meet the tool"
     );
+    assert!(out.contains(env!("CARGO_PKG_VERSION")));
+    // The agent line must be findable before the reference proper.
+    let guide = out.find("qshelf --llm-guide").expect("agent line");
+    let usage = out.find("Usage:").expect("usage line");
     assert!(
-        out.starts_with(&format!("qshelf v{}", env!("CARGO_PKG_VERSION"))),
-        "--help must open with the tool and its version:\n{out}"
+        guide < usage,
+        "the agent line must come before Usage:\n{out}"
     );
-    assert!(out.contains("qshelf --llm-guide"));
     // And it is still a help screen, not just decoration.
     assert!(out.contains("Commands:"));
     assert!(out.contains("--no-color"));

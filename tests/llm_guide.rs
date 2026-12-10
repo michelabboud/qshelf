@@ -88,11 +88,11 @@ fn help_is_a_compact_reference_page_with_the_guide_first() {
     let out = vault.run(["--help"]);
     out.assert_ok();
     let page = visible(&out.stdout);
-    // No block art in help: the banner belongs to the bare front door.
-    assert!(!page.contains('█'), "help carries the banner:\n{page}");
+    // The banner opens help, as it opens the front door.
+    assert!(page.contains('█'), "help lost its banner:\n{page}");
     assert!(
-        page.starts_with(&format!("qshelf v{}", env!("CARGO_PKG_VERSION"))),
-        "help must open with the tool and its version:\n{page}"
+        page.contains(&format!("qshelf v{}", env!("CARGO_PKG_VERSION"))),
+        "help must name the tool and its version:\n{page}"
     );
     let guide = page.find("qshelf --llm-guide").expect("guide line");
     let usage = page.find("Usage:").expect("usage line");
