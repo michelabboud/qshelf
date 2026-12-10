@@ -155,6 +155,13 @@ fn print_human(args: &Args, items: &[ReportItem]) {
             String::new()
         },
     );
+    let retention = retention_buckets(items, today_days());
+    if retention.total() > 0 {
+        println!(
+            "\nRetention (in this window) — still set aside: {} fresh (<7d) · {} aged (7-30d) · {} old (31-90d) · {} ancient (>90d)",
+            retention.fresh, retention.aged_7_30, retention.old_31_90, retention.ancient_over_90
+        );
+    }
     println!();
     for item in items {
         match &item.manifest_error {
@@ -187,6 +194,11 @@ fn print_human(args: &Args, items: &[ReportItem]) {
 
 fn print_json(args: &Args, items: &[ReportItem]) -> Result<()> {
     let (inbox, held, closed, db) = counts(items);
+    let retention = retention_buckets(items, today_days());
+    let retention_json = format!(
+        "\"retention\":{{\"fresh\":{},\"aged_7_30\":{},\"old_31_90\":{},\"ancient_over_90\":{}}}",
+        retention.fresh, retention.aged_7_30, retention.old_31_90, retention.ancient_over_90
+    );
     let opt_str = |v: &Option<String>| match v {
         Some(s) => json_string(s),
         None => "null".to_string(),
@@ -218,7 +230,193 @@ fn print_json(args: &Args, items: &[ReportItem]) -> Result<()> {
             opt_str(&item.manifest_error),
         ));
     }
-    out.push_str("]}");
+    out.push_str(&format!("],{retention_json}}}"));
     println!("{out}");
     Ok(())
+}
+
+/// Age buckets for items still set aside (inbox/held) in the window:
+/// fresh under a week, aged to a month, old to a quarter, ancient past
+/// that. The close-out view of "what have we been carrying, and for how
+/// long" — retention is a risk the same way size is.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Retention {
+    fresh: usize,
+    aged_7_30: usize,
+    old_31_90: usize,
+    ancient_over_90: usize,
+}
+
+impl Retention {
+    fn total(&self) -> usize {
+        self.fresh + self.aged_7_30 + self.old_31_90 + self.ancient_over_90
+    }
+}
+
+fn retention_buckets(items: &[ReportItem], today_days: i64) -> Retention {
+    let mut retention = Retention::default();
+    for item in items {
+        if !matches!(item.state, State::Inbox | State::Held) {
+            continue;
+        }
+        let Some(days) = item.when.as_deref().and_then(parse_date_days) else {
+            continue;
+        };
+        let age = today_days - days;
+        if age < 0 {
+            // Future-dated (clock skew or a hand-edited manifest): not
+            // evidence of anything about retention — skip, do not call
+            // it fresh.
+            continue;
+        }
+        if age < 7 {
+            retention.fresh += 1;
+        } else if age <= 30 {
+            retention.aged_7_30 += 1;
+        } else if age <= 90 {
+            retention.old_31_90 += 1;
+        } else {
+            retention.ancient_over_90 += 1;
+        }
+    }
+    retention
+}
+
+/// Days since the Unix epoch for a `YYYY-MM-DD[THH:MM:SSZ]` date prefix.
+/// Howard Hinnant's days-from-civil algorithm; no date dependency for one
+/// subtraction.
+fn parse_date_days(text: &str) -> Option<i64> {
+    let mut parts = text.splitn(3, '-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: i64 = parts.next()?.parse().ok()?;
+    let day_text = parts.next()?.split('T').next()?;
+    let day: i64 = day_text.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Reject impossible dates (Feb 30, Apr 31) instead of rolling them
+    // into the next month: the algorithm below would silently map them
+    // to Mar 2 / May 1 and bucket the item wrong.
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if day > days_in_month {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+fn today_days() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86_400) as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(state: State, when: &str) -> ReportItem {
+        ReportItem {
+            name: "x".to_string(),
+            state,
+            manifest_error: None,
+            from: None,
+            reason: None,
+            when: Some(when.to_string()),
+            outcome: None,
+        }
+    }
+
+    #[test]
+    fn retention_buckets_by_age_and_state() {
+        let today = parse_date_days("2026-12-09").unwrap();
+        let items = vec![
+            item(State::Inbox, "2026-12-09"),
+            item(State::Held, "2026-11-20"),
+            item(State::Inbox, "2026-09-30"),
+            item(State::Held, "2026-08-01"),
+            item(State::Closed, "2020-01-01"),
+        ];
+        let retention = retention_buckets(&items, today);
+        assert_eq!(retention.fresh, 1);
+        assert_eq!(retention.aged_7_30, 1);
+        assert_eq!(retention.old_31_90, 1);
+        assert_eq!(retention.ancient_over_90, 1);
+        assert_eq!(retention.total(), 4, "closed items are not retention");
+    }
+
+    #[test]
+    fn date_parser_known_days() {
+        assert_eq!(parse_date_days("1970-01-01"), Some(0));
+        assert_eq!(parse_date_days("1970-01-02T00:00:00Z"), Some(1));
+        assert_eq!(parse_date_days("not-a-date"), None);
+        assert_eq!(parse_date_days("2026-13-40"), None);
+    }
+
+    #[test]
+    fn date_parser_handles_leap_years_and_eras() {
+        // 2000 is a leap year (divisible by 400); 1900 is not (divisible
+        // by 100 only). Feb 29 exists in one, not the other.
+        assert!(parse_date_days("2000-02-29").is_some());
+        assert!(parse_date_days("2024-02-29").is_some());
+        assert_eq!(parse_date_days("1900-02-29"), None);
+        assert_eq!(parse_date_days("2023-02-29"), None);
+        // Impossible dates are rejected, not rolled into next month.
+        assert_eq!(parse_date_days("2026-02-30"), None);
+        assert_eq!(parse_date_days("2026-04-31"), None);
+        // Jan/Feb exercise the month<=2 year decrement (era math):
+        // 2024-01-01 is exactly 31 days before 2024-02-01.
+        let jan = parse_date_days("2024-01-01").unwrap();
+        let feb = parse_date_days("2024-02-01").unwrap();
+        assert_eq!(feb - jan, 31);
+        let dec31 = parse_date_days("2023-12-31").unwrap();
+        assert_eq!(jan - dec31, 1);
+    }
+
+    #[test]
+    fn retention_bucket_boundaries_are_exact() {
+        let today = parse_date_days("2026-12-09").unwrap();
+        // Ages 6/7, 30/31, 90/91 sit on bucket edges; a future-dated item
+        // is skipped, not counted fresh.
+        let cases = [
+            ("2026-12-03", "fresh"),     // age 6
+            ("2026-12-02", "aged_7_30"), // age 7
+            ("2026-11-09", "aged_7_30"), // age 30
+            ("2026-11-08", "old_31_90"), // age 31
+            ("2026-09-10", "old_31_90"), // age 90
+            ("2026-09-09", "ancient"),   // age 91
+            ("2026-12-10", "skip"),      // age -1 (future)
+        ];
+        for (when, bucket) in cases {
+            let items = vec![item(State::Inbox, when)];
+            let r = retention_buckets(&items, today);
+            let got = match (r.fresh, r.aged_7_30, r.old_31_90, r.ancient_over_90) {
+                (1, 0, 0, 0) => "fresh",
+                (0, 1, 0, 0) => "aged_7_30",
+                (0, 0, 1, 0) => "old_31_90",
+                (0, 0, 0, 1) => "ancient",
+                (0, 0, 0, 0) => "skip",
+                other => panic!("{when}: impossible bucket spread {other:?}"),
+            };
+            assert_eq!(got, bucket, "{when}");
+        }
+    }
 }

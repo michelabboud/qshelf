@@ -135,6 +135,26 @@ jobs:
       - name: cargo clippy -D warnings
         run: cargo clippy --all-targets --all-features -- -D warnings
 
+      # The install scripts are user-facing code with no compiler. A syntax
+      # error in either would ship silently — parse both here.
+      - name: Install scripts must parse
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/install.sh
+          sh -n scripts/install.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck scripts/install.sh
+          else
+            echo "shellcheck not installed; bash -n only"
+          fi
+          if command -v pwsh >/dev/null 2>&1; then
+            pwsh -NoProfile -Command "\$t=\$null; \$e=\$null; [System.Management.Automation.Language.Parser]::ParseFile('scripts/install.ps1', [ref]\$t, [ref]\$e) | Out-Null; if (\$e) { \$e | ForEach-Object { \$_.Message }; exit 1 }"
+            echo "install.ps1 parses."
+          else
+            echo "::warning::pwsh not available; install.ps1 parse check skipped"
+          fi
+
   # ------------------------------------------------------------------- test --
   test:
     name: test — ${{ matrix.os }} / ${{ matrix.profile }}
@@ -330,3 +350,39 @@ jobs:
           shopt -s nullglob
           files=(dist/*.tar.gz dist/*.zip dist/*.sha256)
           gh release upload "${GITHUB_REF_NAME}" "${files[@]}" --clobber
+
+  # ---------------------------------------------------------------- checksums --
+  # One SHA256SUMS for the whole release, written only after every matrix
+  # job has uploaded its archive: the per-archive sidecars ride along as
+  # before, and this is the single file an installer (or a human) verifies
+  # all four archives against. Runs last so the file can never describe a
+  # release that is still being uploaded.
+  checksums:
+    name: release — SHA256SUMS
+    if: github.ref_type == 'tag'
+    needs: [release]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download every archive and write SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh release download "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" \
+            --pattern 'qshelf-*.tar.gz' --pattern 'qshelf-*.zip' --dir dist
+          cd dist
+          sha256sum qshelf-* | sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 4 || { echo "::error::expected 4 archives, got $(wc -l < SHA256SUMS)"; exit 1; }
+
+      - name: Attach SHA256SUMS to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release upload "${GITHUB_REF_NAME}" dist/SHA256SUMS --clobber --repo "${GITHUB_REPOSITORY}"

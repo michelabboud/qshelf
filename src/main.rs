@@ -83,6 +83,12 @@ enum Command {
     Report(ReportArgs),
     /// Print shell completions for this CLI to stdout.
     Completions(CompletionsArgs),
+    /// Write man pages (qshelf.1 and one per verb) into a directory.
+    Man(ManArgs),
+    /// Check that this platform can keep the vault's guarantees:
+    /// filesystem, owner-only access, drift, temp and symlink probes.
+    /// Read-only about the vault; exit nonzero on any failing check.
+    Doctor(DoctorArgs),
     /// Copy a database into db/ (SQLite file, or --pg with pg_dump). The
     /// source is never moved or written.
     Db(DbArgs),
@@ -198,9 +204,21 @@ struct DbArgs {
 }
 
 #[derive(Args, Debug)]
+struct DoctorArgs {
+    #[arg(long, help = "emit the report as JSON")]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
 struct CompletionsArgs {
     /// Which shell to generate for.
     shell: clap_complete::Shell,
+}
+
+#[derive(Args, Debug)]
+struct ManArgs {
+    /// Directory to write the pages into (created if missing).
+    dir: PathBuf,
 }
 
 #[derive(Args, Debug)]
@@ -362,11 +380,22 @@ fn run(cli: Cli, style: Style) -> Result<(), Error> {
     // `Completions` needs no vault either: it is generated from the CLI
     // definition alone, and a user installing completions on a fresh
     // machine has no vault yet by definition.
+    if let Command::Doctor(args) = &command {
+        return cmd::doctor::run(&style, args.json);
+    }
+
     if let Command::Completions(args) = &command {
         use clap::CommandFactory;
         let mut cmd = Cli::command();
         clap_complete::generate(args.shell, &mut cmd, "qshelf", &mut std::io::stdout());
         return Ok(());
+    }
+
+    // `Man` needs no vault either, for the completions reason: pages are
+    // generated from the CLI definition alone, typically at install time
+    // on a machine that has no vault yet.
+    if let Command::Man(args) = &command {
+        return write_man_pages(&args.dir);
     }
 
     let by = match &command {
@@ -469,10 +498,46 @@ fn run(cli: Cli, style: Style) -> Result<(), Error> {
             },
         ),
         Command::Reindex(args) => cmd::reindex::run(&ctx, args.drop),
-        Command::Laws | Command::Completions(_) => {
+        Command::Laws | Command::Completions(_) | Command::Man(_) | Command::Doctor(_) => {
             unreachable!("handled before the vault is opened")
         }
     }
+}
+
+/// Write `qshelf.1` plus one page per verb into `dir`, generated from the
+/// clap tree the parser uses — the pages cannot drift from the CLI.
+fn write_man_pages(dir: &std::path::Path) -> Result<(), Error> {
+    use clap::CommandFactory;
+    use qshelf::error::IoContext as _;
+
+    std::fs::create_dir_all(dir).ctx(format!("creating man page directory {}", dir.display()))?;
+
+    let cmd = Cli::command().bin_name("qshelf");
+    let version = env!("CARGO_PKG_VERSION");
+    let mut pages: Vec<(String, clap::Command)> = vec![("qshelf.1".to_string(), cmd.clone())];
+    for sub in cmd.get_subcommands() {
+        if sub.get_name() == "help" {
+            continue;
+        }
+        let page = sub
+            .clone()
+            .bin_name(format!("qshelf {}", sub.get_name()))
+            .display_name(format!("qshelf-{}", sub.get_name()))
+            .version(version);
+        pages.push((format!("qshelf-{}.1", sub.get_name()), page));
+    }
+
+    for (file, page_cmd) in &pages {
+        let mut buf: Vec<u8> = Vec::new();
+        clap_mangen::Man::new(page_cmd.clone())
+            .render(&mut buf)
+            .ctx(format!("rendering man page {file}"))?;
+        let path = dir.join(file);
+        std::fs::write(&path, &buf).ctx(format!("writing {}", path.display()))?;
+        println!("wrote {}", path.display());
+    }
+    println!("{} man page(s) in {}", pages.len(), dir.display());
+    Ok(())
 }
 
 fn print_laws(style: &Style) {

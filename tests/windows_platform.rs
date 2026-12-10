@@ -175,3 +175,128 @@ fn a_windows_legal_hostile_name_round_trips_and_quotes_in_powershell() {
     vault.run(["restore", &item]).assert_ok();
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "x");
 }
+
+fn icacls(path: &std::path::Path, args: &[&str]) {
+    let status = std::process::Command::new("icacls")
+        .arg(path)
+        .args(args)
+        .status()
+        .expect("running icacls (test-only DACL tool)");
+    assert!(
+        status.success(),
+        "icacls {args:?} failed on {}",
+        path.display()
+    );
+}
+
+/// Windows equivalent of q2 (`q2_an_unreadable_payload_also_refuses_the_deletion`):
+/// a payload the owner cannot read cannot be shown to be what was approved,
+/// so deletion is refused entirely. Deny Everyone read+traverse on the
+/// payload directory; WRITE_DAC stays with the owner so the fixture can be
+/// restored before asserting on the payload.
+#[test]
+fn a_dacl_denied_payload_refuses_deletion_entirely() {
+    let vault = TestVault::new("win-q2-denied");
+    vault.write("a.txt", "the approved bytes");
+    vault.run(["put", "a.txt", "--reason", "x"]).assert_ok();
+    let item = vault.only_item("inbox");
+
+    let payload = vault.item_dir("inbox", &item).join("payload");
+    icacls(&payload, &["/deny", "*S-1-1-0:(RX)"]);
+
+    let out = vault.run([
+        "close",
+        &item,
+        "--outcome",
+        "deleted",
+        "--approved",
+        "Michel approved this on 2026-08-15",
+    ]);
+    icacls(&payload, &["/remove:d", "*S-1-1-0"]);
+
+    assert_ne!(
+        out.code, 0,
+        "an unreadable payload must refuse: {}",
+        out.stdout
+    );
+    assert_eq!(
+        std::fs::read_to_string(payload.join("a.txt")).unwrap(),
+        "the approved bytes",
+        "NOTHING may be deleted"
+    );
+    assert_eq!(vault.only_item("inbox"), item, "the item did not move");
+}
+
+/// Windows equivalent of r3: the forced cross-volume copy verifies and
+/// publishes, then removing the source fails. Both halves of the delete
+/// check are denied: DELETE on the source file AND FILE_DELETE_CHILD on
+/// its parent — either alone can be bypassed by the other, because
+/// DeleteFileW by path is authorized by file DELETE *or* parent
+/// FILE_DELETE_CHILD. MANIFEST.md must survive alongside the published
+/// payload — provenance never dies before its payload.
+#[test]
+fn a_denied_source_removal_never_loses_the_manifest() {
+    let vault = TestVault::new("win-r3-denied");
+
+    let source = vault.work.join("precious.txt");
+    std::fs::write(&source, "precious and published").unwrap();
+    icacls(&source, &["/deny", "*S-1-1-0:(D)"]);
+    icacls(&vault.work, &["/deny", "*S-1-1-0:(DC)"]);
+
+    let out = vault
+        .qshelf()
+        .env("QSHELF_FORCE_EXDEV", "1")
+        .args([
+            "put",
+            source.to_str().unwrap(),
+            "--reason",
+            "the source cannot be removed",
+        ])
+        .output()
+        .unwrap();
+    icacls(&vault.work, &["/remove:d", "*S-1-1-0"]);
+    icacls(&source, &["/remove:d", "*S-1-1-0"]);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "the source removal should have failed: {stderr}"
+    );
+
+    let items = vault.items("inbox");
+    assert_eq!(items.len(), 1, "the item must survive: {items:?}");
+    let item = &items[0];
+    assert!(
+        vault.item_dir("inbox", item).join("MANIFEST.md").exists(),
+        "MANIFEST.md was deleted while a published payload existed:\n{stderr}"
+    );
+    assert!(
+        vault.payload_path("inbox", item, "precious.txt").exists(),
+        "the published copy should still be there"
+    );
+
+    let list = vault.run(["list"]);
+    list.assert_ok();
+    assert!(
+        !list.stdout.contains("manifest is unreadable"),
+        "the item is an orphan:\n{}",
+        list.stdout
+    );
+
+    // The Published state is source AND payload: the original must still
+    // be there (a removal that deleted it yet errored would otherwise
+    // pass), and the message must say what exists where.
+    assert!(
+        source.exists(),
+        "the source must survive the failed removal"
+    );
+    assert!(
+        stderr.contains("THE COPY ALREADY HAPPENED"),
+        "the failure must name the true state:\n{stderr}"
+    );
+    assert!(
+        stderr.to_lowercase().contains("manifest"),
+        "the failure must say the record survives:\n{stderr}"
+    );
+}

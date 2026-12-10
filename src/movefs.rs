@@ -348,6 +348,23 @@ pub fn verify_entries(
                 actual: got.sha256.clone().unwrap_or_else(|| "(none)".into()),
             });
         }
+        // Mode recorded at quarantine time, when the manifest carries one.
+        // `got.mode` is portable bits from a fresh describe: exact on
+        // Unix, the readonly fabrication on Windows (see PortableMode).
+        if let (Some(recorded), Some(current)) = (want.mode, got.mode) {
+            let mode = crate::platform::PortableMode {
+                bits: current,
+                readonly: current & 0o222 == 0,
+            };
+            if !mode.matches_recorded(recorded) {
+                return Err(Error::Integrity {
+                    law,
+                    subject: want.rel.clone(),
+                    expected: format!("{:04o}", recorded),
+                    actual: format!("{:04o}", current),
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -722,12 +739,14 @@ mod tests {
             kind: EntryKind::File,
             size: 10,
             sha256: Some("a".repeat(64)),
+            mode: None,
         }];
         let actual = vec![PayloadEntry {
             rel: "y/a".into(),
             kind: EntryKind::File,
             size: 11,
             sha256: Some("a".repeat(64)),
+            mode: None,
         }];
         let err = verify_entries(&expected, &actual, laws::COPY_VERIFY_FAILED).unwrap_err();
         assert_eq!(err.law().unwrap().id, laws::COPY_VERIFY_FAILED.id);
@@ -748,12 +767,14 @@ mod tests {
                 kind: EntryKind::Dir,
                 size: 0,
                 sha256: None,
+                mode: None,
             },
             PayloadEntry {
                 rel: "old/a".into(),
                 kind: EntryKind::File,
                 size: 1,
                 sha256: Some("b".repeat(64)),
+                mode: None,
             },
         ];
         let actual = vec![
@@ -762,12 +783,14 @@ mod tests {
                 kind: EntryKind::Dir,
                 size: 0,
                 sha256: None,
+                mode: None,
             },
             PayloadEntry {
                 rel: "new/a".into(),
                 kind: EntryKind::File,
                 size: 1,
                 sha256: Some("b".repeat(64)),
+                mode: None,
             },
         ];
         assert!(verify_entries(&expected, &actual, laws::COPY_VERIFY_FAILED).is_ok());

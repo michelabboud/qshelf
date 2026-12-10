@@ -5,6 +5,73 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## [0.5.0] — 2026-12-09
+
+### Added
+
+- **`qshelf doctor`** — proves the platform can keep the vault's guarantees:
+  filesystem type, owner-only access, INDEX.md drift by item name, derived
+  ledger schema, temp writability and symlink creation. Read-only about the
+  vault; exits nonzero only on a failing check; `--json` for agents.
+- **FAT-family vault refusal** (new law `vault-filesystem-unsupported`) —
+  a vault root on FAT12/16/32, exFAT or MS-DOS filesystems is refused before
+  anything is created, on all three OSes: Linux reads the mount table
+  (longest covering mountpoint, later overmounts win), macOS and the BSDs
+  ask `statfs`, Windows asks the volume. FAT has neither ACLs nor stable
+  file identity, so neither guarantee can be kept there (ADR 0009).
+- **Payload modes in manifests** — every payload entry now records its
+  portable mode at quarantine time (appended fifth column, so legacy
+  four-column rows still parse and simply skip the check). Restore and
+  approved deletion verify mode alongside bytes and hashes; a chmodded
+  shelved payload refuses with `payload-integrity`. On Windows the
+  comparison is the readonly bit, the one attribute NTFS metadata carries.
+- **Incremental `reindex`** — the ledger (schema v3) fingerprints each
+  manifest by `(mtime, size, inode, ctime)`, stat taken before the read, so
+  unchanged rows are kept instead of rewritten and a manifest changed
+  mid-read is caught on the next pass. A ledger file that is not readable
+  as SQLite at all is now replaced by plain `reindex` (said out loud),
+  not only by `reindex --drop`.
+- **`qshelf man <DIR>`** — writes `qshelf.1` plus one page per verb into a
+  directory, generated from the CLI definition like `completions` (new
+  dependencies `clap_mangen` and `roff`, vetted in
+  [report 0009](docs/reports/0009-clap-mangen-vetting.md)).
+- **Install scripts and a release-wide `SHA256SUMS`** — `scripts/install.sh`
+  (Linux/macOS) and `scripts/install.ps1` (Windows) download the matching
+  release archive, verify its SHA-256 before installing anything, and put
+  the binary in `~/.local/bin` / `%LOCALAPPDATA%\Programs\qshelf`.
+  Homebrew and winget definitions are kept under `packaging/` ready to
+  publish (owner taps needed; placeholders fail closed until filled).
+- **Retention ages in `report`** — items still set aside in the window are
+  bucketed fresh (<7d), aged (7–30d), old (31–90d) and ancient (>90d), in
+  both the human section and JSON. **`status`** now also names INDEX.md
+  drift by item name, not just by row count.
+
+### Changed
+
+- Windows release builds opt into long paths via a linker `/MANIFESTINPUT`
+  (`build.rs`, MSVC targets with a shipped binary only), and `doctor`
+  reports the registry policy honestly for builds without the manifest.
+- `doctor`'s temp and symlink probes now work inside exclusively created
+  private directories instead of predictable pid-named paths in shared
+  temp, so a pre-planted file there can no longer be truncated or deleted
+  by a doctor run.
+
+### Fixed
+
+- The FAT refusal list missed the Linux kernel's `vfat` spelling, so a
+  FAT32 USB vault was accepted on Linux; the shared `is_fat_family` helper
+  now covers every OS spelling (`vfat`, `msdos`, `FAT32`, `exFAT`, …).
+- `reindex` recorded manifest rows with a stat taken after the read,
+  which could pin stale content under a fresh fingerprint forever; the
+  stat now precedes the read on every path, and the fingerprint includes
+  inode + ctime so same-size edits with preserved mtime cannot hide.
+- `install.ps1`'s SHA256SUMS fallback never fired under PowerShell 7
+  (its fetch throws `HttpRequestException`, not 5.1's `WebException`)
+  and its PATH update crashed on a user with no PATH value yet; the
+  release `checksums` CI job uploaded without `--repo` and so never
+  attached `SHA256SUMS`. All three fixed; verification itself was and
+  stays mandatory before install.
+
 ## [0.4.1] — 2026-12-09
 
 ### Fixed
@@ -867,6 +934,7 @@ has no `--force` escape, which is deliberate.
   `INDEX.md`. The vault is local by law, which keeps us clear of NFS `flock`
   unreliability.
 
+[0.5.0]: https://github.com/michelabboud/qshelf/releases/tag/v0.5.0
 [0.4.1]: https://github.com/michelabboud/qshelf/releases/tag/v0.4.1
 [0.4.0]: https://github.com/michelabboud/qshelf/releases/tag/v0.4.0
 [0.3.8]: https://github.com/michelabboud/qshelf/releases/tag/v0.3.8

@@ -12,7 +12,7 @@ name = "qshelf"
 # and the git tag is derived from it. `cargo install` reads THIS field, not
 # VERSION, so a drift here makes every installed binary misreport itself
 # (that was the 0.2.2 defect). CI gates all three against each other.
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.89"
 authors = ["Michel Abboud <29182417+michelabboud@users.noreply.github.com>"]
@@ -28,6 +28,9 @@ clap = { version = "4.6.6", features = ["derive"] }
 # Shell completions generated from the clap tree (`qshelf completions`).
 # Vetted 2026-12-09 — see docs/reports/0007-clap-complete-vetting.md.
 clap_complete = "4.6.12"
+# Man pages generated from the clap tree (`qshelf man <DIR>`).
+# Vetted 2026-12-09 — see docs/reports/0009-clap-mangen-vetting.md.
+clap_mangen = "0.3.4"
 # SHA-256 for payload integrity. Same report.
 sha2 = "0.11.0"
 # The derived, rebuildable SQLite index (see `qshelf reindex`). `bundled`

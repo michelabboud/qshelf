@@ -131,6 +131,10 @@ pub fn front_door(s: &Style, unicode: bool, vault: &str) -> String {
         ),
         ("qshelf laws", "every law this tool enforces, and why"),
         (
+            "qshelf doctor",
+            "prove this platform can keep the vault's guarantees",
+        ),
+        (
             "qshelf completions <SHELL>",
             "print shell completions (bash/zsh/fish/…) to stdout",
         ),
@@ -268,6 +272,7 @@ mod tests {
             "report",
             "reindex",
             "laws",
+            "doctor",
             "completions",
             "db",
         ] {

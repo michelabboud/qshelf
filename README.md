@@ -60,6 +60,27 @@ The division of labour is deliberate:
 
 ## Install
 
+From a GitHub release — download, verify SHA-256 against the release's
+`SHA256SUMS`, install. No build, no sudo:
+
+```bash
+# Linux / macOS
+curl -fsSL https://raw.githubusercontent.com/michelabboud/qshelf/main/scripts/install.sh | sh
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/michelabboud/qshelf/main/scripts/install.ps1 | iex
+```
+
+Both accept a pinned version — `install.sh v0.5.0`, or for PowerShell
+`& ([scriptblock]::Create((irm …/install.ps1))) -Version v0.5.0` (the
+plain `irm | iex` form cannot take parameters) — and install to
+`~/.local/bin` / `%LOCALAPPDATA%\Programs\qshelf`. Homebrew and
+winget definitions are kept in [`packaging/`](packaging/) ready to publish.
+
+From source instead:
+
 ```bash
 cargo install --path .
 qshelf status
@@ -69,12 +90,13 @@ Requires Rust **1.89** or newer (`std::fs::File::lock` was stabilised there)
 and a C compiler at build time (the vendored SQLite). Nothing extra is needed
 at runtime.
 
-Direct dependencies, each vetted: `clap`, `clap_complete`, and `sha2`
+Direct dependencies, each vetted: `clap` and `sha2`
 ([report 0001](docs/reports/0001-dependency-vetting.md)), `rusqlite`
 ([report 0004](docs/reports/0004-rusqlite-vetting.md)), `clap_complete`
-([report 0007](docs/reports/0007-clap-complete-vetting.md)), and the OS
-crates' own `libc` ([report 0005](docs/reports/0005-libc-vetting.md)) and
-`windows-sys` ([report 0008](docs/reports/0008-windows-sys-vetting.md),
+([report 0007](docs/reports/0007-clap-complete-vetting.md)), `clap_mangen`
+and `roff` ([report 0009](docs/reports/0009-clap-mangen-vetting.md)), and
+the OS crates' own `libc` ([report 0005](docs/reports/0005-libc-vetting.md))
+and `windows-sys` ([report 0008](docs/reports/0008-windows-sys-vetting.md),
 already transitive via clap before it became direct).
 
 **Supported platforms: Linux, macOS and Windows** — in three honest tiers,
@@ -122,6 +144,8 @@ load-bearing. `QSHELF_ASCII=1` swaps the block art for a plain wordmark.
 | `report --since <DATE> [--until <DATE>]` | The close-out "Quarantined" section, generated from the manifests so it cannot drift from the vault. |
 | `reindex [--drop]` | Rebuild the derived SQLite index from the manifests. |
 | `completions <SHELL>` | Print shell completions (bash/zsh/fish/powershell/elvish) generated from the CLI definition. |
+| `man <DIR>` | Write the man pages (`qshelf.1`, one per verb) into a directory, generated from the CLI definition. |
+| `doctor [--json]` | Check this platform can keep the vault's guarantees: filesystem, owner-only access, INDEX drift, temp and symlink probes. Read-only; exits nonzero on a failing check. |
 | `laws` | Every rule the tool enforces, and where it is written down. |
 
 Full walkthrough: [docs/guides/usage.md](docs/guides/usage.md).

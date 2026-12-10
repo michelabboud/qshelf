@@ -18,6 +18,6 @@ pub use qshelf_os_windows::*;
 compile_error!("qshelf supports Linux, macOS and other Unixes, and Windows");
 
 pub use qshelf_os_api::{
-    FileId, NoReplaceMethod, PortableMode, RenameOutcome, component_eq, path_starts_with_folded,
-    paths_equal_folded,
+    FileId, NoReplaceMethod, PortableMode, RenameOutcome, component_eq, is_fat_family,
+    path_starts_with_folded, paths_equal_folded,
 };

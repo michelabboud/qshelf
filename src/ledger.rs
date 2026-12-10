@@ -33,7 +33,7 @@ use crate::vault::{State, Vault};
 /// Bump this whenever [`DDL`] changes — the fingerprint test below fails until
 /// you do, which is the point: a schema that drifts without a version is a
 /// schema nobody can migrate.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// File name inside the vault root.
 pub const FILE_NAME: &str = "ledger.db";
@@ -54,7 +54,11 @@ CREATE TABLE IF NOT EXISTS items (
     task           TEXT NOT NULL,
     system         TEXT NOT NULL,
     entry_count    INTEGER NOT NULL,
-    manifest_path  TEXT NOT NULL
+    manifest_path  TEXT NOT NULL,
+    manifest_mtime_ns INTEGER NOT NULL DEFAULT 0,
+    manifest_size  INTEGER NOT NULL DEFAULT 0,
+    manifest_ino   INTEGER NOT NULL DEFAULT 0,
+    manifest_ctime_ns INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS items_by_state ON items (state);
 CREATE INDEX IF NOT EXISTS items_by_original_path ON items (original_path);
@@ -78,12 +82,69 @@ pub struct Row {
     pub system: String,
     pub entry_count: i64,
     pub manifest_path: String,
+    /// Stat fingerprint of the manifest this row was built from, so
+    /// `reindex` can keep rows whose manifests have not changed since
+    /// they were read (incremental rebuild). Taken BEFORE the manifest
+    /// is read: a manifest changed mid-read then mismatches the stat on
+    /// the next reindex and is refreshed, never stale-kept. The inode
+    /// and ctime are in the fingerprint because `(mtime, size)` alone
+    /// stale-keeps a same-size edit whose mtime was preserved
+    /// (`cp -p`, `touch -r`) — ctime cannot be wound back, and an
+    /// atomic replace (an outcome rename) always lands on a new inode.
+    pub manifest_mtime_ns: i64,
+    pub manifest_size: i64,
+    pub manifest_ino: i64,
+    pub manifest_ctime_ns: i64,
+}
+
+/// The stat fingerprint of one manifest file. All-zero when the file
+/// cannot be stated, which simply never matches a kept row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ManifestStat {
+    pub mtime_ns: i64,
+    pub size: i64,
+    pub ino: i64,
+    pub ctime_ns: i64,
+}
+
+pub fn manifest_stat(path: &Path) -> ManifestStat {
+    let (ino, ctime_ns) = crate::platform::stat_identity(path);
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+                .unwrap_or(0);
+            ManifestStat {
+                mtime_ns,
+                size: meta.len() as i64,
+                ino: ino as i64,
+                ctime_ns,
+            }
+        }
+        Err(_) => ManifestStat::default(),
+    }
 }
 
 impl Row {
     /// Build a row from an item's manifest. The manifest is the input, always —
     /// never the other way round.
     pub fn from_manifest(item_name: &str, state: State, manifest: &Manifest, path: &Path) -> Row {
+        let stat = manifest_stat(path);
+        Row::from_manifest_stat(item_name, state, manifest, path, stat)
+    }
+
+    /// Like [`Row::from_manifest`] with a stat fingerprint taken by the
+    /// caller BEFORE reading the manifest (incremental reindex).
+    pub fn from_manifest_stat(
+        item_name: &str,
+        state: State,
+        manifest: &Manifest,
+        path: &Path,
+        stat: ManifestStat,
+    ) -> Row {
         Row {
             item: item_name.to_string(),
             state: state.dir_name().to_string(),
@@ -99,6 +160,10 @@ impl Row {
             system: manifest.system.clone(),
             entry_count: manifest.entries.len() as i64,
             manifest_path: path.display().to_string(),
+            manifest_mtime_ns: stat.mtime_ns,
+            manifest_size: stat.size,
+            manifest_ino: stat.ino,
+            manifest_ctime_ns: stat.ctime_ns,
         }
     }
 }
@@ -131,6 +196,10 @@ fn row_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         system: row.get(11)?,
         entry_count: row.get(12)?,
         manifest_path: row.get(13)?,
+        manifest_mtime_ns: row.get(14)?,
+        manifest_size: row.get(15)?,
+        manifest_ino: row.get(16)?,
+        manifest_ctime_ns: row.get(17)?,
     })
 }
 
@@ -148,6 +217,27 @@ impl Ledger {
         ledger.ensure_schema()?;
         ledger.restrict()?;
         Ok(ledger)
+    }
+
+    /// Open strictly read-only: no schema creation, no tightening, no
+    /// file creation. For surfaces that must inspect without altering
+    /// (`doctor`). A missing file is an error the caller phrases.
+    pub fn open_readonly(vault_root: &Path) -> Result<Ledger> {
+        let path = vault_root.join(FILE_NAME);
+        let connection =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| sql_error("opening read-only", &path, e))?;
+        Ok(Ledger { connection, path })
+    }
+
+    /// The `user_version` stored in a ledger file, read without opening it
+    /// for mutation. `None` when the file is absent or unreadable as SQLite.
+    pub fn schema_version_of(path: &Path) -> Option<i64> {
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+        connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .ok()
     }
 
     /// In-memory, for tests and for a dry query.
@@ -249,15 +339,20 @@ impl Ledger {
         self.connection
             .execute(
                 "INSERT INTO items (item, state, original_path, size, sha256, reason, by_whom, \
-                 quarantined_at, mtime, outcome, task, system, entry_count, manifest_path) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+                 quarantined_at, mtime, outcome, task, system, entry_count, manifest_path, \
+                 manifest_mtime_ns, manifest_size, manifest_ino, manifest_ctime_ns) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18) \
                  ON CONFLICT(item) DO UPDATE SET \
                  state = excluded.state, original_path = excluded.original_path, \
                  size = excluded.size, sha256 = excluded.sha256, reason = excluded.reason, \
                  by_whom = excluded.by_whom, quarantined_at = excluded.quarantined_at, \
                  mtime = excluded.mtime, outcome = excluded.outcome, task = excluded.task, \
                  system = excluded.system, entry_count = excluded.entry_count, \
-                 manifest_path = excluded.manifest_path",
+                 manifest_path = excluded.manifest_path, \
+                 manifest_mtime_ns = excluded.manifest_mtime_ns, \
+                 manifest_size = excluded.manifest_size, \
+                 manifest_ino = excluded.manifest_ino, \
+                 manifest_ctime_ns = excluded.manifest_ctime_ns",
                 params![
                     row.item,
                     row.state,
@@ -273,6 +368,10 @@ impl Ledger {
                     row.system,
                     row.entry_count,
                     row.manifest_path,
+                    row.manifest_mtime_ns,
+                    row.manifest_size,
+                    row.manifest_ino,
+                    row.manifest_ctime_ns,
                 ],
             )
             .map_err(|e| sql_error("writing a row to", &self.path, e))?;
@@ -286,7 +385,8 @@ impl Ledger {
             .connection
             .prepare(
                 "SELECT item, state, original_path, size, sha256, reason, by_whom, \
-                 quarantined_at, mtime, outcome, task, system, entry_count, manifest_path \
+                 quarantined_at, mtime, outcome, task, system, entry_count, manifest_path, \
+                 manifest_mtime_ns, manifest_size, manifest_ino, manifest_ctime_ns \
                  FROM items ORDER BY item",
             )
             .map_err(|e| sql_error("querying", &self.path, e))?;
@@ -330,7 +430,8 @@ impl Ledger {
     pub fn search(&self, filter: &SearchFilter) -> Result<Vec<Row>> {
         let mut sql = String::from(
             "SELECT item, state, original_path, size, sha256, reason, by_whom, \
-             quarantined_at, mtime, outcome, task, system, entry_count, manifest_path \
+             quarantined_at, mtime, outcome, task, system, entry_count, manifest_path, \
+             manifest_mtime_ns, manifest_size, manifest_ino, manifest_ctime_ns \
              FROM items",
         );
         let mut clauses: Vec<&str> = Vec::new();
@@ -401,36 +502,86 @@ fn sql_error(doing: &str, path: &Path, e: rusqlite::Error) -> Error {
     ))
 }
 
-/// Walk the vault and rebuild every row from the manifests on disk.
+/// What one rebuild did, for the report line. `written` is the row count
+/// afterwards (kept + refreshed); `kept` rows were not re-read because
+/// their manifest fingerprint still matched.
+#[derive(Debug, Default)]
+pub struct RebuildStats {
+    pub written: usize,
+    pub kept: usize,
+    pub refreshed: usize,
+    pub removed: usize,
+    pub unreadable: Vec<String>,
+}
+
+/// Walk the vault and reconcile every row with the manifests on disk.
 ///
 /// This is the function that keeps the database honest: everything it writes
-/// comes from a `MANIFEST.md`, so nothing can exist only in SQL. Returns the
-/// rows written and the items whose manifests could not be read (which are
-/// reported, not swallowed — a manifest that will not parse is a real problem,
-/// just not this function's to solve).
-pub fn rebuild(vault: &Vault, ledger: &Ledger) -> Result<(usize, Vec<String>)> {
-    ledger.clear()?;
-    let mut written = 0;
-    let mut unreadable = Vec::new();
+/// comes from a `MANIFEST.md`, so nothing can exist only in SQL. Incremental
+/// since schema 2: a row whose manifest fingerprint (stat taken BEFORE the
+/// read) still matches is kept without parsing the manifest again; changed,
+/// new and state-moved manifests are refreshed; rows for items no longer on
+/// disk are removed. Unreadable manifests are reported, not swallowed — a
+/// manifest that will not parse is a real problem, just not this function's
+/// to solve — and their stale rows are forgotten, as the old clear-and-
+/// rewrite rebuild left them out.
+pub fn rebuild(vault: &Vault, ledger: &Ledger) -> Result<RebuildStats> {
+    use std::collections::{HashMap, HashSet};
+
+    let existing: HashMap<String, Row> = ledger
+        .all()?
+        .into_iter()
+        .map(|row| (row.item.clone(), row))
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut stats = RebuildStats::default();
 
     for state in State::ALL {
         for item in vault.items_in(state)? {
+            seen.insert(item.name.clone());
             let manifest_path = item.manifest_path();
+            // Stat BEFORE reading: the fingerprint describes the bytes we
+            // are about to read, so a mid-read change is caught next time.
+            let stat = manifest_stat(&manifest_path);
+            let unchanged = existing.get(&item.name).is_some_and(|row| {
+                row.manifest_mtime_ns == stat.mtime_ns
+                    && row.manifest_size == stat.size
+                    && row.manifest_ino == stat.ino
+                    && row.manifest_ctime_ns == stat.ctime_ns
+                    && row.state == state.dir_name()
+            });
+            if unchanged {
+                stats.kept += 1;
+                continue;
+            }
             match Manifest::load(&manifest_path) {
                 Ok(manifest) => {
-                    ledger.upsert(&Row::from_manifest(
+                    ledger.upsert(&Row::from_manifest_stat(
                         &item.name,
                         state,
                         &manifest,
                         &manifest_path,
+                        stat,
                     ))?;
-                    written += 1;
+                    stats.refreshed += 1;
                 }
-                Err(e) => unreadable.push(format!("{}: {e}", item.name)),
+                Err(e) => {
+                    if existing.contains_key(&item.name) {
+                        ledger.forget(&item.name)?;
+                    }
+                    stats.unreadable.push(format!("{}: {e}", item.name));
+                }
             }
         }
     }
-    Ok((written, unreadable))
+    for name in existing.keys() {
+        if !seen.contains(name) {
+            ledger.forget(name)?;
+            stats.removed += 1;
+        }
+    }
+    stats.written = stats.kept + stats.refreshed;
+    Ok(stats)
 }
 
 /// Record an item's current state, best-effort.
@@ -448,13 +599,21 @@ pub fn record(vault: &Vault, item_name: &str, state: State, manifest_path: &Path
 }
 
 fn try_record(vault: &Vault, item_name: &str, state: State, manifest_path: &Path) -> Result<()> {
+    // Stat BEFORE reading, same invariant as rebuild: the fingerprint
+    // stored must describe the file as read. Stat-after-load let a
+    // concurrent outcome rename between load and stat store the old
+    // row content under the new file's fingerprint, which every later
+    // rebuild then stale-kept. Stat-first makes any mid-window change
+    // mismatch the stored fingerprint and get refreshed next reindex.
+    let stat = manifest_stat(manifest_path);
     let manifest = Manifest::load(manifest_path)?;
     let ledger = Ledger::open(vault.root())?;
-    ledger.upsert(&Row::from_manifest(
+    ledger.upsert(&Row::from_manifest_stat(
         item_name,
         state,
         &manifest,
         manifest_path,
+        stat,
     ))
 }
 
@@ -482,20 +641,21 @@ mod tests {
         assert_eq!(
             (SCHEMA_VERSION, fingerprint.as_str()),
             (
-                1,
-                "59891f6faabb1cf257772327f330398b231a9a5a0de8123c29ac6fba434b4116"
+                3,
+                "d2f156882458d8137f49d5067536c69df1c56cf8972227d2f0c443ef011f0fdb"
             ),
             "the schema changed — bump SCHEMA_VERSION and update this fingerprint deliberately"
         );
-        // v0.2.1 changed the DDL text (adding IF NOT EXISTS) without changing
-        // the schema it produces: identical columns, identical indexes. An
-        // existing database is therefore still exactly right, so SCHEMA_VERSION
-        // deliberately stayed at 1 and only the fingerprint moved. A change
-        // that altered the shape would have to bump the version instead — this
-        // is the judgement the test exists to force, not a rubber stamp.
+        // Schema 2 (0.5.0, unreleased) added the manifest stat fingerprint
+        // columns for incremental reindex; schema 3 widened that
+        // fingerprint with inode + ctime — a real shape change, so the
+        // version moved
+        // with the fingerprint. (The v0.2.1 re-pin at version 1 was a
+        // text-only DDL change and stays the cautionary tale: only shape
+        // changes bump, and this judgement is what the test forces.)
         assert_eq!(
-            SCHEMA_VERSION, 1,
-            "the fingerprint above was re-pinned for a text-only DDL change"
+            SCHEMA_VERSION, 3,
+            "the fingerprint above was re-pinned for the schema-3 fingerprint columns"
         );
     }
 
@@ -526,6 +686,10 @@ mod tests {
             system: "x".into(),
             entry_count: 1,
             manifest_path: "/vault/inbox/x/MANIFEST.md".into(),
+            manifest_mtime_ns: 0,
+            manifest_size: 0,
+            manifest_ino: 0,
+            manifest_ctime_ns: 0,
         }
     }
 

@@ -130,9 +130,23 @@ fn reindex_reconstructs_the_database_exactly_from_the_manifests() {
     let reindex = vault.run(["reindex"]);
     reindex.assert_ok();
     assert!(
-        reindex.stdout.contains("3 rebuilt from manifests"),
+        reindex
+            .stdout
+            .contains("3 indexed (0 unchanged, 3 refreshed)"),
         "{}",
         reindex.stdout
+    );
+
+    // A second reindex on a settled vault keeps every row without
+    // re-reading a manifest: the stat fingerprints still match.
+    let again = vault.run(["reindex"]);
+    again.assert_ok();
+    assert!(
+        again
+            .stdout
+            .contains("3 indexed (3 unchanged, 0 refreshed)"),
+        "unchanged manifests must be kept, not re-read:\n{}",
+        again.stdout
     );
 
     // Every query answers identically.
@@ -181,6 +195,26 @@ fn reindex_drop_replaces_a_damaged_file() {
     );
 
     vault.run(["reindex", "--drop"]).assert_ok();
+    let status = vault.run(["status"]);
+    assert!(
+        status.stdout.contains("index: 3 rows · in step"),
+        "{}",
+        status.stdout
+    );
+}
+
+#[test]
+fn plain_reindex_repairs_a_damaged_file_without_drop() {
+    let vault = TestVault::new("ledger-repair");
+    populate(&vault);
+    std::fs::write(db_path(&vault), "not sqlite at all").unwrap();
+
+    // No --drop: the repair promise is that this verb replaces a ledger
+    // it cannot read, with the replacement said out loud.
+    let out = vault.run(["reindex"]);
+    out.assert_ok();
+    assert!(out.stdout.contains("damaged"), "{}", out.stdout);
+
     let status = vault.run(["status"]);
     assert!(
         status.stdout.contains("index: 3 rows · in step"),
@@ -283,7 +317,7 @@ fn reindexing_an_empty_vault_is_a_no_op_that_says_so() {
     let out = vault.run(["reindex"]);
     out.assert_ok();
     assert!(
-        out.stdout.contains("0 rebuilt from manifests"),
+        out.stdout.contains("0 indexed (0 unchanged, 0 refreshed)"),
         "{}",
         out.stdout
     );
@@ -306,7 +340,7 @@ fn an_unreadable_manifest_is_named_by_reindex_rather_than_skipped_silently() {
     assert!(out.stdout.contains("unreadable"), "{}", out.stdout);
     assert!(out.stdout.contains(&held), "{}", out.stdout);
     assert!(
-        out.stdout.contains("2 rebuilt from manifests"),
+        out.stdout.contains("2 indexed (0 unchanged, 2 refreshed)"),
         "the readable ones are still indexed: {}",
         out.stdout
     );

@@ -102,14 +102,18 @@ impl Manifest {
         }
 
         out.push_str("\n## Payload manifest\n\n");
-        out.push_str("| rel | kind | size | sha256 |\n|---|---|---|---|\n");
+        out.push_str("| rel | kind | size | sha256 | mode |\n|---|---|---|---|---|\n");
         for entry in &self.entries {
             out.push_str(&format!(
-                "| {} | {} | {} | {} |\n",
+                "| {} | {} | {} | {} | {} |\n",
                 encode_field(&entry.rel),
                 entry.kind.as_str(),
                 entry.size,
-                entry.sha256.as_deref().unwrap_or("—")
+                entry.sha256.as_deref().unwrap_or("—"),
+                entry
+                    .mode
+                    .map(|bits| format!("{bits:04o}"))
+                    .unwrap_or_else(|| "—".to_string())
             ));
         }
         out
@@ -318,7 +322,13 @@ fn parse_entry_row(line: &str) -> Option<PayloadEntry> {
         .split('|')
         .map(|c| c.trim())
         .collect();
-    if cells.len() != 4 || cells[0] == "rel" || cells[0].starts_with("---") {
+    // Four columns in manifests written before modes were recorded, five
+    // since. The mode column is LAST so a 0.5.0 reader copes with legacy
+    // rows; note the asymmetry honestly — a pre-0.5 reader required
+    // exactly four cells and drops five-column rows outright, so a
+    // downgrade restore fails entry-count verification (fail-closed)
+    // rather than silently accepting modes it cannot see.
+    if !(4..=5).contains(&cells.len()) || cells[0] == "rel" || cells[0].starts_with("---") {
         return None;
     }
     let kind = EntryKind::parse(cells[1])?;
@@ -329,6 +339,15 @@ fn parse_entry_row(line: &str) -> Option<PayloadEntry> {
         sha256: match cells[3] {
             "—" | "" => None,
             hash => Some(hash.to_string()),
+        },
+        // A dash means "no mode recorded" (legitimate). Anything else
+        // must parse as octal: a garbage cell voids the whole row
+        // instead of silently disabling the mode check — the entry
+        // count then mismatches on verify and the restore refuses.
+        mode: match cells.get(4) {
+            None => None,
+            Some(&"—") | Some(&"") => None,
+            Some(&octal) => Some(u32::from_str_radix(octal, 8).ok()?),
         },
     })
 }
@@ -554,6 +573,7 @@ mod tests {
                 kind: EntryKind::File,
                 size: 956,
                 sha256: Some("a".repeat(64)),
+                mode: None,
             }],
         }
     }
@@ -623,6 +643,20 @@ mod tests {
         // them. Same dead-field shape as `approved` before round 3.
         assert_eq!(loaded.task, original.task);
         assert_eq!(loaded.system, original.system);
+    }
+
+    #[test]
+    fn entry_rows_parse_with_and_without_the_mode_column() {
+        // Manifests written before modes were recorded have four columns;
+        // both shapes must load, with `None` for the missing mode.
+        let legacy =
+            parse_entry_row("| .env | file | 956 | abc123 |").expect("four-column row parses");
+        assert_eq!(legacy.mode, None);
+        let current = parse_entry_row("| .env | file | 956 | abc123 | 0600 |")
+            .expect("five-column row parses");
+        assert_eq!(current.mode, Some(0o600));
+        let dash = parse_entry_row("| .env | file | 956 | abc123 | — |").expect("dash mode parses");
+        assert_eq!(dash.mode, None);
     }
 
     #[test]
@@ -714,6 +748,7 @@ mod tests {
             kind: EntryKind::File,
             size: 3,
             sha256: Some("c".repeat(64)),
+            mode: None,
         }];
         let path = dir.join("MANIFEST.md");
         manifest.write_to(&path).unwrap();

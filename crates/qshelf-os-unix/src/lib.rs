@@ -525,6 +525,23 @@ pub fn set_owner_only(path: &Path, is_dir: bool) -> io::Result<()> {
 }
 
 /// Whether nothing but the owner may touch `path` (by mode bits).
+/// `(inode, ctime_ns)` of the file at `path`, or `(0, 0)` when it cannot
+/// be stated. Part of the ledger's manifest fingerprint: ctime changes on
+/// any content or metadata write and cannot be wound back with
+/// `touch -r`, and inode changes when a writer replaces the file
+/// atomically (`set_outcome` renames) — together they catch the
+/// same-size, preserved-mtime edit that `(mtime, size)` alone would
+/// stale-keep forever.
+pub fn stat_identity(path: &Path) -> (u64, i64) {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let ctime_ns = meta.ctime().saturating_mul(1_000_000_000) + meta.ctime_nsec();
+            (meta.ino(), ctime_ns)
+        }
+        Err(_) => (0, 0),
+    }
+}
+
 pub fn owner_only_ok(path: &Path) -> io::Result<bool> {
     let meta = std::fs::symlink_metadata(path)?;
     Ok(meta.permissions().mode() & 0o077 == 0)
@@ -609,6 +626,142 @@ pub fn is_fully_qualified(path: &Path) -> bool {
 /// Why a single file name is not legal on this OS, if it is not. Every
 /// Unix name without a NUL is legal.
 pub fn illegal_name_reason(_name: &OsStr) -> Option<&'static str> {
+    None
+}
+
+/// The filesystem type holding `path` (`ext4`, `vfat`, ...), when the OS
+/// will say. Linux reads `/proc/self/mountinfo` and takes the longest
+/// matching mountpoint, so a not-yet-created vault root still resolves to
+/// the filesystem it would be created on. macOS and the BSDs answer from
+/// `statfs(2)`'s `f_fstypename`. Anything else returns `None` (doctor
+/// reports the check as skipped there rather than guessing).
+pub fn filesystem_name(path: &Path) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        filesystem_name_linux(path)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        filesystem_name_statfs(path)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn filesystem_name_linux(path: &Path) -> Option<String> {
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    fstype_for_mountinfo(&mounts, &path.to_string_lossy())
+}
+
+/// The fstype of the longest mountpoint covering `target` in mountinfo
+/// text. Later entries win ties: a stacked overmount at the same
+/// mountpoint appears later and is the effective filesystem. Malformed
+/// lines are skipped, never fatal to the whole lookup.
+#[cfg(target_os = "linux")]
+fn fstype_for_mountinfo(mounts: &str, target: &str) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    for line in mounts.lines() {
+        let mut fields = line.split_whitespace();
+        // mountinfo: id parent major:minor root mountpoint options... - fstype ...
+        let _id = fields.next();
+        let _parent = fields.next();
+        let _dev = fields.next();
+        let _root = fields.next();
+        let Some(mountpoint_field) = fields.next() else {
+            continue;
+        };
+        let mountpoint = unescape_mountinfo(mountpoint_field);
+        let mut after_sep = false;
+        let mut fstype = None;
+        for tok in fields {
+            if after_sep {
+                fstype = Some(tok.to_string());
+                break;
+            }
+            if tok == "-" {
+                after_sep = true;
+            }
+        }
+        let Some(fstype) = fstype else { continue };
+        let covers = mountpoint == "/"
+            || target == mountpoint
+            || target
+                .strip_prefix(&mountpoint)
+                .is_some_and(|rest| rest.starts_with('/'));
+        if covers
+            && best
+                .as_ref()
+                .is_none_or(|(len, _)| mountpoint.len() >= *len)
+        {
+            best = Some((mountpoint.len(), fstype));
+        }
+    }
+    best.map(|(_, fstype)| fstype)
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+fn filesystem_name_statfs(path: &Path) -> Option<String> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stf: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut stf) } != 0 {
+        return None;
+    }
+    let raw = stf.f_fstypename;
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let bytes: Vec<u8> = raw[..end].iter().map(|&b| b as u8).collect();
+    let name = String::from_utf8_lossy(&bytes).into_owned();
+    if name.is_empty() { None } else { Some(name) }
+}
+
+/// mountinfo escapes space/tab/newline/backslash as `\040` etc.
+#[cfg(target_os = "linux")]
+fn unescape_mountinfo(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && let Ok(code) =
+                u32::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 4]).unwrap_or(""), 8)
+            && code < 128
+        {
+            out.push(code as u8);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Windows-only registry policy; Unix has no 260-character path ceiling
+/// to opt out of. Always `None` here (doctor skips the check).
+pub fn long_paths_enabled() -> Option<bool> {
     None
 }
 
@@ -843,5 +996,61 @@ mod tests {
             .unwrap();
         handle.join().unwrap().unwrap();
         assert!(!tree.exists(), "the deep tree is gone");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod mountinfo_tests {
+    use super::fstype_for_mountinfo;
+
+    const MOUNTS: &str = "\
+// shorter prefixes must not win over longer ones
+25 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw
+26 25 8:2 / /home rw,relatime - xfs /dev/sda2 rw
+27 25 8:3 / /mnt/usb rw - vfat /dev/sdb1 rw
+28 25 8:4 / /mnt/my\\040drive rw - exfat /dev/sdc1 rw
+garbage line with too few fields
+29 25 8:5 / /mnt/usb rw - tmpfs tmpfs rw
+";
+
+    #[test]
+    fn longest_matching_mountpoint_wins() {
+        assert_eq!(
+            fstype_for_mountinfo(MOUNTS, "/home/michel/.quarantine").as_deref(),
+            Some("xfs")
+        );
+        assert_eq!(
+            fstype_for_mountinfo(MOUNTS, "/etc").as_deref(),
+            Some("ext4")
+        );
+    }
+
+    #[test]
+    fn boundary_check_rejects_sibling_prefixes() {
+        // /mnt/usb2 is not under the /mnt/usb mount; it falls back to tmpfs
+        // only via the later /mnt/usb line not covering it — root ext4 wins
+        // here because /mnt/usb does not cover /mnt/usb2.
+        assert_eq!(
+            fstype_for_mountinfo(MOUNTS, "/mnt/usb2/vault").as_deref(),
+            Some("ext4")
+        );
+    }
+
+    #[test]
+    fn later_overmount_of_same_length_wins_and_malformed_lines_skip() {
+        // tmpfs overmounts vfat at /mnt/usb; the garbage line before it
+        // must not abort the lookup.
+        assert_eq!(
+            fstype_for_mountinfo(MOUNTS, "/mnt/usb/vault").as_deref(),
+            Some("tmpfs")
+        );
+    }
+
+    #[test]
+    fn escaped_space_in_mountpoint_matches() {
+        assert_eq!(
+            fstype_for_mountinfo(MOUNTS, "/mnt/my drive/vault").as_deref(),
+            Some("exfat")
+        );
     }
 }

@@ -8,6 +8,7 @@
 
 pub mod close;
 pub mod db;
+pub mod doctor;
 pub mod list;
 pub mod put;
 pub mod query;

@@ -212,6 +212,18 @@ pub fn rows(vault: &Vault) -> Result<Vec<String>> {
     }
 }
 
+/// The item names INDEX.md's rows claim, as a set. Row shape is
+/// `date · item · path · by · status` (see [`Entry::render`]), so the
+/// item is the second `SEP` cell. Rows that do not split that way
+/// contribute nothing — they still count in `rows().len()`, so a
+/// malformed row shows up as count drift even when the sets match.
+pub fn row_item_names(rows: &[String]) -> std::collections::HashSet<String> {
+    rows.iter()
+        .filter_map(|line| line.split(SEP).nth(1))
+        .map(|cell| cell.trim().to_string())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

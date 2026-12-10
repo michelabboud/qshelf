@@ -99,7 +99,20 @@ pub fn run(ctx: &Ctx, json: bool, disk: bool) -> Result<()> {
         None => String::new(),
     };
 
-    let ledger_rows = index::rows(&ctx.vault)?.len();
+    let index_rows = index::rows(&ctx.vault)?;
+    let ledger_rows = index_rows.len();
+    // INDEX.md drift by NAME, not just count: a missing row for A plus a
+    // duplicate for B kept the counts equal while the records disagreed.
+    // Only manifest-bearing dirs count as disk items here — a stray
+    // directory without a manifest can never gain an INDEX row, so
+    // counting it would raise a DRIFT alarm `reindex` cannot clear.
+    let disk_manifest_names: std::collections::HashSet<String> = on_disk
+        .iter()
+        .filter(|(_, path)| path.exists())
+        .map(|(name, _)| name.clone())
+        .collect();
+    let index_md_drift = ledger_rows != disk_manifest_names.len()
+        || index::row_item_names(&index_rows) != disk_manifest_names;
 
     let db_path = ctx.vault.root().join(crate::ledger::FILE_NAME);
     let index_state = if db_path.exists() {
@@ -148,6 +161,7 @@ pub fn run(ctx: &Ctx, json: bool, disk: bool) -> Result<()> {
             &oldest,
             &oldest_reason,
             ledger_rows,
+            index_md_drift,
             &index_state,
             &largest,
         );
@@ -216,6 +230,16 @@ pub fn run(ctx: &Ctx, json: bool, disk: bool) -> Result<()> {
         if ledger_rows == 1 { "" } else { "s" },
         ctx.vault.index_path().display()
     );
+    if index_md_drift {
+        println!(
+            "  {} {}",
+            style.dim("index.md:"),
+            style.yellow(&format!(
+                "{ledger_rows} rows for {} manifest-bearing items on disk — DRIFT from the manifests (INDEX.md is a secondary record; the manifests are the truth)",
+                disk_manifest_names.len()
+            ))
+        );
+    }
 
     // The derived index: present or absent, and whether it agrees with the
     // filesystem. Disagreement is not an error — it is a `reindex` away — but
@@ -290,6 +314,7 @@ fn print_json(
     oldest: &Option<(String, i64)>,
     oldest_reason: &str,
     ledger_rows: usize,
+    index_md_drift: bool,
     index_state: &IndexState,
     largest: &[&(State, String, u64)],
 ) -> Result<()> {
@@ -343,7 +368,7 @@ fn print_json(
         s
     };
     println!(
-        "{{\"version\":{},\"root\":{},\"states\":{{{states}}},\"total_items\":{total_items},\"total_bytes\":{total_bytes},\"oldest_inbox\":{oldest_json},\"ledger_rows\":{ledger_rows},\"index\":{{\"state\":{},\"rows\":{index_rows},\"unreadable_manifests\":{unreadable_manifests},\"error\":{index_error}}},\"warn\":{}{largest_json}}}",
+        "{{\"version\":{},\"root\":{},\"states\":{{{states}}},\"total_items\":{total_items},\"total_bytes\":{total_bytes},\"oldest_inbox\":{oldest_json},\"ledger_rows\":{ledger_rows},\"index_md_drift\":{index_md_drift},\"index\":{{\"state\":{},\"rows\":{index_rows},\"unreadable_manifests\":{unreadable_manifests},\"error\":{index_error}}},\"warn\":{}{largest_json}}}",
         json_string(env!("CARGO_PKG_VERSION")),
         json_string(&ctx.vault.root().display().to_string()),
         json_string(index_state.as_str()),

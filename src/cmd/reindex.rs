@@ -28,13 +28,56 @@ pub fn run(ctx: &Ctx, drop_file: bool) -> Result<()> {
         std::fs::remove_file(&path)
             .map_err(|e| Error::io(format!("removing {}", path.display()), e))?;
         detail(style, "dropped", "the existing file was deleted first");
+    } else if path.exists() && ledger::Ledger::schema_version_of(&path).is_none() {
+        // Present but not readable as SQLite at all (truncated/corrupt):
+        // this verb's header promises repair without --drop, and the
+        // ledger is derived, so replace it here rather than failing at
+        // Ledger::open below with instructions to run this same verb.
+        std::fs::remove_file(&path)
+            .map_err(|e| Error::io(format!("removing {}", path.display()), e))?;
+        detail(
+            style,
+            "damaged",
+            "the existing file was not a readable ledger — deleted and rebuilt",
+        );
+    } else if let Some(version) = ledger::Ledger::schema_version_of(&path)
+        && version != ledger::SCHEMA_VERSION
+    {
+        // The ledger is derived (ADR 0004): a schema upgrade drops and
+        // rebuilds it rather than sending the operator to do by hand what
+        // this verb exists to do.
+        std::fs::remove_file(&path)
+            .map_err(|e| Error::io(format!("removing {}", path.display()), e))?;
+        detail(
+            style,
+            "schema",
+            &format!(
+                "v{version} upgraded to v{}: rebuilt from scratch",
+                ledger::SCHEMA_VERSION
+            ),
+        );
     }
 
     let db = Ledger::open(ctx.vault.root())?;
-    let (written, unreadable) = ledger::rebuild(&ctx.vault, &db)?;
+    let stats = ledger::rebuild(&ctx.vault, &db)?;
+    let (written, unreadable) = (stats.written, &stats.unreadable);
 
-    detail(style, "rows", &format!("{written} rebuilt from manifests"));
-    for problem in &unreadable {
+    detail(
+        style,
+        "rows",
+        &format!(
+            "{written} indexed ({} unchanged, {} refreshed)",
+            stats.kept, stats.refreshed
+        ),
+    );
+    if stats.removed > 0 {
+        detail(
+            style,
+            "removed",
+            &format!("{} row(s) for items no longer on disk", stats.removed),
+        );
+    }
+    for problem in unreadable {
         println!("  {} {problem}", style.red("unreadable"));
     }
     if !unreadable.is_empty() {

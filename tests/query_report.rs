@@ -200,3 +200,41 @@ fn malformed_date_bounds_are_named_not_silently_empty() {
     assert_eq!(out.code, 1, "stderr: {}", out.stderr);
     assert!(out.stderr.contains("before"), "{}", out.stderr);
 }
+
+#[test]
+fn report_retention_counts_ancient_open_items() {
+    let vault = TestVault::new("report-retention");
+    vault.write("old.txt", "old bytes");
+    vault
+        .run(["put", "old.txt", "--reason", "age me", "--task", "t"])
+        .assert_ok();
+    let item = vault.items("inbox")[0].clone();
+    // Backdate the manifest's `when:` to 2020; report reads manifests, so
+    // the item lands in the ancient retention bucket.
+    let manifest = vault.item_dir("inbox", &item).join("MANIFEST.md");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut rewrite_landed = false;
+    for line in &mut lines {
+        if let Some(rest) = line.strip_prefix("- when: ") {
+            rewrite_landed = true;
+            let date = rest.split('T').next().unwrap_or(rest);
+            *line = format!("- when: 2020{}T00:00:00Z", &date[4..]);
+        }
+    }
+    assert!(rewrite_landed, "the when-line rewrite must land:\n{text}");
+    std::fs::write(&manifest, lines.join("\n") + "\n").unwrap();
+
+    let out = vault.run(["report", "--since", "2019-01-01", "--json"]);
+    out.assert_ok();
+    assert!(
+        out.stdout.contains("\"ancient_over_90\":1"),
+        "retention must count the backdated open item:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("\"fresh\":0"),
+        "nothing fresh remains:\n{}",
+        out.stdout
+    );
+}

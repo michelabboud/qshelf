@@ -64,6 +64,12 @@ pub struct PayloadEntry {
     /// `Some` for files (content hash) and symlinks (hash of the target
     /// string); `None` for directories and special files.
     pub sha256: Option<String>,
+    /// Portable mode bits recorded at quarantine time (`0`o600` style on
+    /// Unix; the readonly fabrication on Windows), verified on the way
+    /// back out. `None` only for manifests written before modes were
+    /// recorded — verification then skips the mode check, as it always
+    /// skipped it.
+    pub mode: Option<u32>,
 }
 
 /// Stream a file through SHA-256.
@@ -121,6 +127,7 @@ pub fn describe(root: &Path) -> Result<Vec<PayloadEntry>> {
             kind: EntryKind::Dir,
             size: 0,
             sha256: None,
+            mode: Some(crate::platform::portable_mode_of(&meta).bits),
         });
         walk(root, &name, &mut out)?;
     } else {
@@ -146,6 +153,7 @@ pub fn describe_payload_dir(payload: &Path) -> Result<Vec<PayloadEntry>> {
                 kind: EntryKind::Dir,
                 size: 0,
                 sha256: None,
+                mode: Some(crate::platform::portable_mode_of(&meta).bits),
             });
             walk(&child, &name, &mut out)?;
         } else {
@@ -175,6 +183,7 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<PayloadEntry>) -> Result<()> {
                     kind: EntryKind::Dir,
                     size: 0,
                     sha256: None,
+                    mode: Some(crate::platform::portable_mode_of(&meta).bits),
                 });
                 stack.push((child, rel));
             } else {
@@ -196,6 +205,7 @@ fn entry_for(path: &Path, rel: String) -> Result<PayloadEntry> {
             kind: EntryKind::Symlink,
             size: bytes.len() as u64,
             sha256: Some(sha256_bytes(&bytes)),
+            mode: Some(crate::platform::portable_mode_of(&meta).bits),
         });
     }
     if file_type.is_file() {
@@ -204,6 +214,7 @@ fn entry_for(path: &Path, rel: String) -> Result<PayloadEntry> {
             kind: EntryKind::File,
             size: meta.len(),
             sha256: Some(sha256_file(path)?),
+            mode: Some(crate::platform::portable_mode_of(&meta).bits),
         });
     }
     Ok(PayloadEntry {
@@ -211,6 +222,7 @@ fn entry_for(path: &Path, rel: String) -> Result<PayloadEntry> {
         kind: EntryKind::Other,
         size: 0,
         sha256: None,
+        mode: Some(crate::platform::portable_mode_of(&meta).bits),
     })
 }
 

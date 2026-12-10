@@ -166,7 +166,7 @@ impl Vault {
     /// destructive operation at all. So a root is only adopted if it is `/`-
     /// safe, is not a home directory, and is either absent, empty, or already
     /// recognisably a vault.
-    fn check_root_is_adoptable(&self) -> Result<()> {
+    pub(crate) fn check_root_is_adoptable(&self) -> Result<()> {
         // Structural refusals first — these hold no matter what the directory
         // contains, because they are about WHERE a vault may live at all.
         if self.root.parent().is_none() {
@@ -220,6 +220,20 @@ impl Vault {
         if let Some(repo) = repo_root(&canonical) {
             return Err(Error::refused(laws::VAULT_ROOT_IN_REPO, &self.root)
                 .with_detail(format!("it is inside the repository at {}", repo.display())));
+        }
+
+        // FAT-family filesystems (the USB-stick default) have neither ACLs
+        // nor stable file indexes: the two guarantees the vault rests on
+        // cannot be kept there (ADR 0009). Asked on the canonical path so
+        // a not-yet-created root resolves to the volume it would land on.
+        if let Some(fs_name) = crate::platform::filesystem_name(&canonical)
+            && crate::platform::is_fat_family(&fs_name)
+        {
+            return Err(Error::refused(laws::VAULT_FILESYSTEM, &self.root).with_detail(
+                format!(
+                    "the vault would live on a {fs_name} filesystem — use NTFS, ext4, APFS or another ACL-capable filesystem"
+                ),
+            ));
         }
 
         // A dangling parent symlink reaches `create_dir_all` and surfaces a raw
@@ -458,6 +472,16 @@ impl Vault {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// A vault handle that touches nothing: no layout assertion, no
+    /// tightening, no sentinel. For read-only surfaces that must inspect
+    /// the root the way it lies (`doctor`).
+    pub(crate) fn at_root(root: PathBuf) -> Self {
+        Vault {
+            root,
+            warnings: Vec::new(),
+        }
     }
 
     pub fn warnings(&self) -> &[String] {

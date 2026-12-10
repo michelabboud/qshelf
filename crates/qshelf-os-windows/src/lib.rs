@@ -592,6 +592,31 @@ pub fn set_owner_only(path: &Path, _is_dir: bool) -> io::Result<()> {
 /// string form: an allow ACE whose principal is neither the Owner
 /// Rights SID, the owner's own SID, nor SYSTEM means the vault is not
 /// owner-only.
+/// `(file_index, ctime_ns)` stand-in of the file at `path`, or `(0, 0)`
+/// when it cannot be stated. Windows has no ctime; mtime stands in. The
+/// file index still changes when a writer replaces the file atomically,
+/// which is the race the ledger fingerprint guards (see the Unix twin).
+pub fn stat_identity(path: &Path) -> (u64, i64) {
+    // mtime stands in for the ctime Unix has; the identity word is the
+    // file index folded with the volume serial, from the same held-handle
+    // identity the swap checks use (std's `MetadataExt::file_index` is
+    // still unstable, so go through `identity_of_path`).
+    let ino = match identity_of_path(path) {
+        Ok(id) => {
+            let w = id.words();
+            w[1] ^ w[2].rotate_left(32) ^ w[0]
+        }
+        Err(_) => 0,
+    };
+    let ctime_ns = std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    (ino, ctime_ns)
+}
+
 pub fn owner_only_ok(path: &Path) -> io::Result<bool> {
     let w = wide(path);
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
@@ -984,6 +1009,92 @@ pub fn illegal_name_reason(name: &OsStr) -> Option<&'static str> {
         return Some("the name is a reserved device name");
     }
     None
+}
+
+/// The filesystem type holding `path` (`NTFS`, `FAT32`, ...), from
+/// `GetVolumeInformationW` on the path's volume root. `None` when the
+/// volume cannot be asked (a path whose root does not exist yet still
+/// resolves through its drive).
+pub fn filesystem_name(path: &Path) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+    // Volume root: walk up to the ancestor that carries a drive prefix
+    // and a root dir (`C:\\`), so a not-yet-created vault asks about the
+    // volume it would be created on.
+    let mut root = path.to_path_buf();
+    loop {
+        let s = root.to_string_lossy();
+        if s.len() <= 3 && s.ends_with(':') {
+            root.push("\\");
+            break;
+        }
+        if s.ends_with(":\\") || s.ends_with(":/") || s == "\\\\" {
+            break;
+        }
+        match root.parent() {
+            Some(parent) => root = parent.to_path_buf(),
+            None => break,
+        }
+    }
+    let w = wide(&root);
+    let mut name_buf = vec![0u16; 64];
+    // SAFETY: buffers outlive the call; null out-params are documented.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            w.as_ptr(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            name_buf.as_mut_ptr(),
+            name_buf.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let end = name_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(name_buf.len());
+    let name = String::from_utf16_lossy(&name_buf[..end]);
+    (!name.is_empty()).then_some(name)
+}
+
+/// Whether the registry's LongPathsEnabled policy is on, when it can be
+/// read. qshelf ships a longPathAware manifest, so `Some(false)` is a
+/// warning about other tools, not a qshelf failure — doctor reports it.
+pub fn long_paths_enabled() -> Option<bool> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, REG_DWORD, RRF_RT_REG_DWORD, RegGetValueW,
+    };
+    let key: Vec<u16> = "SYSTEM\\CurrentControlSet\\Control\\FileSystem"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let value: Vec<u16> = "LongPathsEnabled"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut dword: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let mut kind: u32 = 0;
+    // SAFETY: buffers outlive the call; out-pointers are valid.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            &mut kind as *mut u32,
+            std::ptr::addr_of_mut!(dword).cast(),
+            &mut size,
+        )
+    };
+    if rc != 0 || kind != REG_DWORD {
+        return None;
+    }
+    Some(dword != 0)
 }
 
 /// The acting user, for attribution lines.

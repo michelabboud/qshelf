@@ -385,3 +385,35 @@ fn a_file_whose_name_contains_a_newline_can_be_quarantined_and_restored() {
         "hostile but precious"
     );
 }
+
+#[test]
+fn a_payload_whose_mode_changed_since_quarantine_is_refused_on_restore() {
+    // The manifest records each entry's mode at put time; a payload file
+    // chmodded (or readonly-flipped on Windows) while shelved must fail
+    // verification on the way back out, exactly like a changed hash.
+    let vault = TestVault::new("mode-tamper");
+    vault.write("a.txt", "mode matters");
+    vault.run(["put", "a.txt", "--reason", "x"]).assert_ok();
+    let item = vault.only_item("inbox");
+    let payload = vault.payload_path("inbox", &item, "a.txt");
+    let flipped = qshelf::platform::PortableMode {
+        bits: 0o400,
+        readonly: true,
+    };
+    qshelf::platform::restore_mode_path(&payload, &flipped).unwrap();
+    // Integrity failures exit 3, distinct from refusals (2).
+    let out = vault.run(["restore", &item]);
+    assert_eq!(out.code, 3, "stderr:\n{}", out.stderr);
+    assert!(
+        out.stderr.contains("law: payload-integrity"),
+        "{}",
+        out.stderr
+    );
+    // Unix prints the recorded bits (0400); Windows fabricates recorded/
+    // actual from the readonly attribute, so the flipped payload reads
+    // 0444 there. Both must name the mode that failed verification.
+    let expected_mode = if cfg!(windows) { "0444" } else { "0400" };
+    assert!(out.stderr.contains(expected_mode), "{}", out.stderr);
+    // The refusal changed nothing: the payload is still shelved.
+    assert!(payload.exists());
+}

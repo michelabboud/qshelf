@@ -200,6 +200,13 @@ law!(
 );
 
 law!(
+    VAULT_FILESYSTEM,
+    "vault-filesystem-unsupported",
+    "ADR 0009 (platform tiers)",
+    "this vault would live on a FAT-family filesystem, which has no access control lists and no stable file identity, so neither the privacy nor the identity guarantee can be kept there"
+);
+
+law!(
     SOURCE_SWAPPED,
     "source-swapped",
     "Rule 32 (evaluated validation must still describe the thing being acted on)",
@@ -233,6 +240,7 @@ pub const ALL: &[Law] = &[
     VAULT_ROOT_UNSAFE,
     VAULT_ROOT_IN_TMP,
     VAULT_ROOT_IN_REPO,
+    VAULT_FILESYSTEM,
     SOURCE_SWAPPED,
 ];
 

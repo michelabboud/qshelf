@@ -83,6 +83,56 @@ impl PortableMode {
     pub fn grants_to_others(&self) -> bool {
         self.bits & 0o077 != 0
     }
+
+    /// Whether this mode matches a recorded mode value (the manifest's
+    /// `mode` column, written by `portable_mode_of` at quarantine time).
+    /// Unix compares the recorded bits exactly; Windows compares only the
+    /// readonly bit, the one attribute NTFS metadata carries.
+    pub fn matches_recorded(&self, recorded_bits: u32) -> bool {
+        if cfg!(windows) {
+            self.readonly == (recorded_bits & 0o222 == 0)
+        } else {
+            self.bits == recorded_bits
+        }
+    }
+}
+
+/// Whether a filesystem type name (as reported by the OS: Linux
+/// `vfat`, macOS `msdos`, Windows `FAT32`/`exFAT`, BSD `msdosfs`) is in
+/// the FAT family — no ACLs, no stable file identity, so the vault
+/// cannot live there (see the `vault-filesystem-unsupported` law).
+/// Comparison is case-insensitive and ignores surrounding whitespace;
+/// the name spellings are the complication, not the capitalisation.
+pub fn is_fat_family(fs_name: &str) -> bool {
+    let upper = fs_name.trim().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "FAT" | "FAT12" | "FAT16" | "FAT32" | "VFAT" | "EXFAT" | "MSDOS" | "MSDOSFS"
+    )
+}
+
+#[cfg(test)]
+mod fat_family_tests {
+    use super::is_fat_family;
+
+    #[test]
+    fn every_os_spelling_of_fat_is_refused() {
+        for name in [
+            "vfat", "VFAT", "FAT", "FAT12", "FAT16", "FAT32", "exFAT", "EXFAT", "msdos", "msdosfs",
+            " fat32 ",
+        ] {
+            assert!(is_fat_family(name), "{name} must read as FAT family");
+        }
+    }
+
+    #[test]
+    fn acl_capable_filesystems_are_not_refused() {
+        for name in [
+            "ext4", "xfs", "btrfs", "apfs", "hfs", "NTFS", "ReFS", "tmpfs", "zfs", "",
+        ] {
+            assert!(!is_fat_family(name), "{name} must not read as FAT family");
+        }
+    }
 }
 
 /// Whether the running filesystem family treats names case-insensitively:
