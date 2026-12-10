@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+#
+# Default-locale manifest — see michelabboud.qshelf.yaml for the release step.
+# Vaults Windows-side belong on NTFS (or ReFS) — see README.
+PackageIdentifier: michelabboud.qshelf
+PackageVersion: 0.5.0 # PLACEHOLDER — keep in step with the version manifest
+PackageLocale: en-US
+Publisher: Michel Abboud
+Author: Michel Abboud
+PackageName: qshelf
+License: MIT
+LicenseUrl: https://github.com/michelabboud/qshelf/blob/main/LICENSE
+ShortDescription: Quarantine files instead of deleting them
+Description: >-
+  qshelf sets files aside in a quarantine vault instead of deleting them:
+  validated first, moved atomically where the platform allows, recorded
+  in a signed-off manifest, and restorable by construction. Deletion is
+  a separate verb that refuses without a written attestation.
+PackageUrl: https://github.com/michelabboud/qshelf
+ReleaseNotesUrl: https://github.com/michelabboud/qshelf/blob/main/CHANGELOG.md
+Tags:
+  - quarantine
+  - safety
+  - cli
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0
