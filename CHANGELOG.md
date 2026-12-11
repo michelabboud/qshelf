@@ -5,6 +5,23 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## [0.5.5] — 2026-12-10
+
+### Fixed
+
+- **`--help` is redesigned as a grouped long page.** Banner first,
+  then FOR AGENTS (LLMs), WHAT IT DOES, the verb groups (SET ASIDE,
+  LOOK, VAULT CARE, EXTRAS), GLOBAL OPTIONS, EXAMPLES, EXIT CODES,
+  and WHERE THINGS LIVE. Bare `qshelf` and `-h` print the short
+  front door; `--help` and `qshelf help` print the long page.
+  Per-verb flags stay at `qshelf help <verb>`.
+- **Every help surface now stays within 80 columns.** A code review
+  found the cap only guarded the top page: `close --help` printed a
+  278-column line, `put --help` 139, and the front door 100. clap's
+  `wrap_help` feature is enabled (vetting report 0010), front-door
+  rows are shortened, and a test audits every verb's `-h`, `--help`,
+  and `help <verb>` pages plus both curated pages.
+
 ## [0.5.4] — 2026-12-10
 
 ### Fixed
@@ -1160,6 +1177,7 @@ has no `--force` escape, which is deliberate.
   `INDEX.md`. The vault is local by law, which keeps us clear of NFS `flock`
   unreliability.
 
+[0.5.5]: https://github.com/michelabboud/qshelf/releases/tag/v0.5.5
 [0.5.4]: https://github.com/michelabboud/qshelf/releases/tag/v0.5.4
 [0.5.3]: https://github.com/michelabboud/qshelf/releases/tag/v0.5.3
 [0.5.2]: https://github.com/michelabboud/qshelf/releases/tag/v0.5.2

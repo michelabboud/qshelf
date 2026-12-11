@@ -2,8 +2,8 @@
 //!
 //! These run the built executable rather than calling `help::` directly,
 //! because the thing being tested is what an operator actually sees: the
-//! banner and the agent line are attached to clap's command in `main`,
-//! so a unit test of the `help` module cannot prove they reach `--help`.
+//! curated pages are rendered in `main` before clap runs, so a unit test
+//! of the `help` module cannot prove they reach `--help` at all.
 
 use std::process::Command;
 
@@ -29,23 +29,70 @@ fn stdout_of(cmd: &mut Command) -> String {
 }
 
 #[test]
-fn help_carries_the_banner_and_the_agent_line() {
+fn help_carries_the_banner_the_agents_and_the_groups() {
     let out = stdout_of(qshelf().arg("--help"));
     assert!(
         out.contains('█'),
         "--help lost its banner; it is where most people meet the tool"
     );
     assert!(out.contains(env!("CARGO_PKG_VERSION")));
-    // The agent line must be findable before the reference proper.
+    // The agent guide must be findable before the verb groups.
     let guide = out.find("qshelf --llm-guide").expect("agent line");
-    let usage = out.find("Usage:").expect("usage line");
+    let groups = out.find("SET ASIDE").expect("verb groups");
     assert!(
-        guide < usage,
-        "the agent line must come before Usage:\n{out}"
+        guide < groups,
+        "the agent guide must come before the verbs:\n{out}"
     );
     // And it is still a help screen, not just decoration.
-    assert!(out.contains("Commands:"));
+    assert!(out.contains("GLOBAL OPTIONS"));
     assert!(out.contains("--no-color"));
+    assert!(out.contains("EXIT CODES"));
+}
+
+#[test]
+fn every_help_surface_stays_within_80_columns() {
+    // The regression this guards: the top page was capped at 80 while
+    // verb pages ran to 278 columns, and the front door to 100. Every
+    // surface a user can open gets the same audit.
+    let mut cases: Vec<Vec<&str>> = vec![vec!["--help"], vec!["-h"], vec!["help"], vec![]];
+    for verb in [
+        "put",
+        "list",
+        "restore",
+        "hold",
+        "close",
+        "status",
+        "review",
+        "query",
+        "report",
+        "completions",
+        "man",
+        "skill",
+        "doctor",
+        "db",
+        "reindex",
+        "laws",
+    ] {
+        cases.push(vec![verb, "--help"]);
+        cases.push(vec![verb, "-h"]);
+        cases.push(vec!["help", verb]);
+    }
+    for args in cases {
+        let out = stdout_of(qshelf().args(&args));
+        for line in out.lines() {
+            // The vault path is the user's data, printed verbatim; its
+            // length is the runner's temp dir, not our text.
+            if line.contains("qshelf-it-dressing-never-created") {
+                continue;
+            }
+            assert!(
+                line.chars().count() <= 80,
+                "`qshelf {}` line over 80 columns ({}): {line:?}",
+                args.join(" "),
+                line.chars().count()
+            );
+        }
+    }
 }
 
 #[test]

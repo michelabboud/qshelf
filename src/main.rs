@@ -360,17 +360,28 @@ fn main() -> ExitCode {
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let no_color = argv.iter().any(|a| a == "--no-color");
 
-    // `--llm-guide` is intercepted before clap, the way troll and genie do
-    // it: the guide must print before any vault exists, never error on a
-    // missing verb, and work in a bare invocation. Only the exact forms
-    // (optionally beside `--no-color`) are intercepted; anything else
-    // falls through to clap and errors as an unknown argument there.
+    // The pre-clap pages are intercepted before clap, the way troll and
+    // genie do it: they must print before any vault exists, never error
+    // on a missing verb, and work in a bare invocation. Only the exact
+    // forms (optionally beside `--no-color`) are intercepted; anything
+    // else falls through to clap and errors as an unknown argument
+    // there. The forms are:
+    //
+    // - `--llm-guide` (and its `--json` wrap): the agent guide;
+    // - `--help` as the first token, and bare `help`: the long curated
+    //   page (`help::long_help`). clap ignores tokens after `--help`
+    //   today, so taking the first token changes nothing there;
+    // - `-h` as the first token: the short front door, so `-h` stays a
+    //   summary of the same map the way clap's own short help is.
+    //
+    // Everything else — `qshelf help <verb>`, `qshelf <verb> --help`,
+    // errors — is clap's, wrapped to the terminal by `wrap_help`.
+    let rest: Vec<&str> = argv[1..]
+        .iter()
+        .filter(|a| a.to_str() != Some("--no-color"))
+        .filter_map(|a| a.to_str())
+        .collect();
     {
-        let rest: Vec<&str> = argv[1..]
-            .iter()
-            .filter(|a| a.to_str() != Some("--no-color"))
-            .filter_map(|a| a.to_str())
-            .collect();
         let guide = format!(
             "qshelf {} — LLM guide\n\n{}",
             env!("CARGO_PKG_VERSION"),
@@ -392,36 +403,29 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
     }
+    let help_style = Style::detect(no_color);
+    if rest.first() == Some(&"--help") || rest == ["help"] {
+        print!(
+            "{}",
+            help::long_help(&help_style, help::unicode_art(), &vault_label())
+        );
+        return ExitCode::SUCCESS;
+    }
+    if rest.first() == Some(&"-h") {
+        print!(
+            "{}",
+            help::front_door(&help_style, help::unicode_art(), &vault_label())
+        );
+        return ExitCode::SUCCESS;
+    }
     let color = if no_color {
         clap::ColorChoice::Never
     } else {
         clap::ColorChoice::Auto
     };
 
-    // `--help` opens with the banner, then the agent line, then clap's
-    // page. Hexe and troll open the same way: the banner introduces the
-    // tool, and the agent line sits above Usage so an LLM finds its
-    // guide before it reads the reference. What keeps the page compact
-    // is everything after the banner — wrapped text, short verb rows,
-    // an 80-column cap — not dropping the banner itself.
-    //
-    // It has to be attached here rather than in the `#[command(...)]`
-    // attribute because colour and block art are runtime facts (TTY,
-    // NO_COLOR, --no-color, QSHELF_ASCII) and the attribute is a
-    // compile-time constant. The banner's own leading and trailing
-    // blank lines are trimmed: clap adds the one blank line before the
-    // about text, and the agent line follows the tagline directly.
-    let help_style = Style::detect(no_color);
-    let agents_line = format!(
-        "  {} {}",
-        help_style.green("qshelf --llm-guide"),
-        help_style.dim("— agent guide; no vault needed (add --json)")
-    );
-    let banner = help::banner(&help_style, help::unicode_art());
-    let header = format!("{}\n{}", banner.trim_matches('\n'), agents_line);
     let matches = <Cli as clap::CommandFactory>::command()
         .color(color)
-        .before_help(header)
         .get_matches_from(argv);
     let cli = match <Cli as clap::FromArgMatches>::from_arg_matches(&matches) {
         Ok(cli) => cli,
@@ -444,6 +448,16 @@ fn main() -> ExitCode {
     }
 }
 
+/// The vault root as a display string for the curated pages. Resolved,
+/// never opened: the pages must render on a machine where the vault
+/// cannot be created, and an unresolvable root is reported in place
+/// rather than raised.
+fn vault_label() -> String {
+    Vault::resolve_root()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|e| format!("unresolved — {e}"))
+}
+
 fn run(cli: Cli, style: Style) -> Result<(), Error> {
     // Bare `qshelf`: the front door. Like `laws` it must render on a machine
     // where the vault cannot be created — a first run that fails to even
@@ -451,10 +465,10 @@ fn run(cli: Cli, style: Style) -> Result<(), Error> {
     // so the root is resolved, never opened, and an unresolvable one is
     // reported in place rather than raised.
     let Some(command) = cli.command else {
-        let vault = Vault::resolve_root()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|e| format!("unresolved — {e}"));
-        print!("{}", help::front_door(&style, help::unicode_art(), &vault));
+        print!(
+            "{}",
+            help::front_door(&style, help::unicode_art(), &vault_label())
+        );
         return Ok(());
     };
 

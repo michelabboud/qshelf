@@ -83,49 +83,75 @@ fn visible(s: &str) -> String {
 }
 
 #[test]
-fn help_is_a_compact_reference_page_with_the_guide_first() {
+fn help_is_a_grouped_long_page_with_the_guide_first() {
     let vault = TestVault::new("help-layout");
-    let out = vault.run(["--help"]);
-    out.assert_ok();
-    let page = visible(&out.stdout);
-    // The banner opens help, as it opens the front door.
-    assert!(page.contains('█'), "help lost its banner:\n{page}");
-    assert!(
-        page.contains(&format!("qshelf v{}", env!("CARGO_PKG_VERSION"))),
-        "help must name the tool and its version:\n{page}"
-    );
-    let guide = page.find("qshelf --llm-guide").expect("guide line");
-    let usage = page.find("Usage:").expect("usage line");
-    assert!(guide < usage, "the guide must come before Usage:\n{page}");
-    for needle in ["Examples:", "Exit codes:", "qshelf put", "qshelf doctor"] {
-        assert!(page.contains(needle), "missing `{needle}`:\n{page}");
-    }
-    // One screen, one width: no line runs past the reference page width.
-    for line in page.lines() {
+    for form in [["--help"], ["help"]] {
+        let out = vault.run(form);
+        out.assert_ok();
+        let page = visible(&out.stdout);
+        // The banner opens help, as it opens the front door.
+        assert!(page.contains('█'), "help lost its banner:\n{page}");
         assert!(
-            line.chars().count() <= 80,
-            "help line over 80 columns ({}): {line:?}",
-            line.chars().count()
+            page.contains(&format!("qshelf v{}", env!("CARGO_PKG_VERSION"))),
+            "help must name the tool and its version:\n{page}"
         );
+        let guide = page.find("qshelf --llm-guide").expect("guide line");
+        let groups = page.find("SET ASIDE").expect("verb groups");
+        assert!(
+            guide < groups,
+            "the guide must come before the verbs:\n{page}"
+        );
+        for needle in [
+            "FOR AGENTS (LLMs)",
+            "WHAT IT DOES",
+            "LOOK",
+            "VAULT CARE",
+            "GLOBAL OPTIONS",
+            "EXAMPLES",
+            "EXIT CODES",
+            "qshelf put",
+            "qshelf doctor",
+            "qshelf close",
+        ] {
+            assert!(page.contains(needle), "missing `{needle}`:\n{page}");
+        }
+        // One page, one width: no line runs past 80 columns. The vault
+        // path is user data printed verbatim, so its line is exempt.
+        for line in page.lines() {
+            if line.trim_start().starts_with("vault") {
+                continue;
+            }
+            assert!(
+                line.chars().count() <= 80,
+                "help line over 80 columns ({}): {line:?}",
+                line.chars().count()
+            );
+        }
     }
 }
 
 #[test]
-fn short_help_keeps_the_guide_first_without_the_long_text() {
+fn short_help_is_the_front_door_not_the_long_page() {
     let vault = TestVault::new("help-short");
     let out = vault.run(["-h"]);
     out.assert_ok();
     let page = visible(&out.stdout);
     let guide = page.find("qshelf --llm-guide").expect("guide line");
-    let usage = page.find("Usage:").expect("usage line");
-    assert!(guide < usage, "the guide must come before Usage:\n{page}");
-    // The long paragraphs and Examples belong to --help only.
-    assert!(!page.contains("Examples:"), "short help grew long:\n{page}");
+    let came_for = page.find("THE ONE YOU CAME FOR").expect("put section");
+    assert!(guide < came_for, "the guide must come first:\n{page}");
+    // The long page's extra sections belong to --help only.
     assert!(
-        !page.contains("AGENTS (LLMs)"),
+        !page.contains("EXIT CODES"),
+        "short help grew long:\n{page}"
+    );
+    assert!(
+        !page.contains("GLOBAL OPTIONS"),
         "short help grew long:\n{page}"
     );
     for line in page.lines() {
+        if line.trim_start().starts_with("vault") {
+            continue;
+        }
         assert!(
             line.chars().count() <= 80,
             "help line over 80 columns ({}): {line:?}",
