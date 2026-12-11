@@ -2,8 +2,10 @@
 
 **Resumed, 2026-12-09:** the macOS pause (2026-10-03, Michel: "pause the macos version for now") was lifted at Michel's word in the 2026-12-09 backlog approval ("all approved please go ahead"). [Report 0006](docs/reports/0006-macos-concurrency-open-finding.md) is resolved: lead 1 confirmed in CI logs and fixed in the harness, lead 2 refuted by the lanes passing, and the follow-on platform assumptions (temp_dir-as-/tmp, non-UTF-8 creation, /var canonicalization, the `mode_t` compile) fixed as measured. The macOS CI jobs are green, debug and release.
 
-**Current version:** 0.5.5 (2026-12-10) · **Status:** committed and pushed to `main`
-(tag `checkpoint/0.5.5`). 0.5.5 redesigns `--help` as a grouped long page
+**Current version:** 0.5.6 (2026-12-11) · **Status:** committed and pushed to `main`
+(tag `checkpoint/0.5.6`), published on crates.io with its three platform crates.
+0.5.6 makes the crates publishable and rewrites the README for crates.io
+(plain lists, absolute links). Previous: **0.5.5** redesigns `--help` as a grouped long page
 (agents first, exit codes last) and caps every help surface at 80 columns
 via clap `wrap_help` (report 0010). Previous: **0.5.4** restores the banner
 in `--help`. Previous: **0.5.3** makes

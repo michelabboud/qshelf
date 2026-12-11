@@ -1,10 +1,11 @@
 [package]
 name = "qshelf-os-api"
-version = "0.5.5"
+version = "0.5.6"
 edition = "2024"
 rust-version = "1.89"
 description = "OS-neutral types shared by qshelf's per-OS crates"
 license = "MIT"
-publish = false
+repository = "https://github.com/michelabboud/qshelf"
+homepage = "https://github.com/michelabboud/qshelf"
 
 [dependencies]

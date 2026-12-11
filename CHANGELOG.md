@@ -5,6 +5,21 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## [0.5.6] — 2026-12-11
+
+### Changed
+
+- **Published on crates.io.** `cargo install qshelf` now works. The
+  three platform crates (`qshelf-os-api`, `qshelf-os-unix`,
+  `qshelf-os-windows`) are published beside it, because a crates.io
+  package cannot depend on a path. The binary pins them with an exact
+  `=0.5.6` requirement, so the four always move together. The manifests
+  gained homepage, documentation, keywords and categories.
+- **The README is rewritten for crates.io.** Tables became plain lists,
+  because crates.io renders wide tables badly. Every link is absolute,
+  because relative links break on crates.io. `cargo install qshelf` is
+  the first install route. No behaviour changed.
+
 ## [0.5.5] — 2026-12-10
 
 ### Fixed
