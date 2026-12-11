@@ -1192,6 +1192,7 @@ has no `--force` escape, which is deliberate.
   `INDEX.md`. The vault is local by law, which keeps us clear of NFS `flock`
   unreliability.
 
+[0.5.6]: https://github.com/michelabboud/qshelf/releases/tag/v0.5.6
 [0.5.5]: https://github.com/michelabboud/qshelf/releases/tag/v0.5.5
 [0.5.4]: https://github.com/michelabboud/qshelf/releases/tag/v0.5.4
 [0.5.3]: https://github.com/michelabboud/qshelf/releases/tag/v0.5.3
