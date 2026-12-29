@@ -166,6 +166,10 @@ pub fn front_door(s: &Style, unicode: bool, vault: &str) -> String {
     }
     let _ = writeln!(b);
 
+    let _ = writeln!(
+        b,
+        "  qshelf close --keep-days 3    Preview inbox cleanup, keeping 72 hours"
+    );
     let _ = writeln!(b, "{}", head(s, "THE ONE THAT DESTROYS"));
     let _ = writeln!(
         b,

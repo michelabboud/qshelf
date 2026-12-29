@@ -341,7 +341,7 @@ fn retention_buckets(items: &[ReportItem], today_days: i64) -> Retention {
 /// Days since the Unix epoch for a `YYYY-MM-DD[THH:MM:SSZ]` date prefix.
 /// Howard Hinnant's days-from-civil algorithm; no date dependency for one
 /// subtraction.
-fn parse_date_days(text: &str) -> Option<i64> {
+pub(super) fn parse_date_days(text: &str) -> Option<i64> {
     let mut parts = text.splitn(3, '-');
     let year_text = parts.next()?;
     // The documented format is a four-digit year. Anything else is not

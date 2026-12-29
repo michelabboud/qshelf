@@ -165,3 +165,29 @@ not evidence.
 Without the binary, §2 by hand is a first-class way to drive the same vault:
 manifests written by hand load identically, and hand moves between state
 directories are the lifecycle. Absence of the tool never licenses `rm`.
+
+## Retention
+
+Run `qshelf close --keep-days 3` to preview an inbox cleanup. The normal
+vault layout and permissions checks still run. The preview leaves items
+unchanged. Each eligible line gives an item and its logical bytes. A keep
+line explains a skip. The final lines give totals, UTC cutoff and plan digest.
+
+Choose 1 to 36500 rolling 24-hour days. The manifest quarantine time and
+modification times of the item, manifest, payload and every payload entry
+must all precede the cutoff. An uncertain time, a link, a name or hash
+mismatch, a pending approval or an ambiguous state keeps the item. Held,
+database and closed shelves stay outside this operation.
+
+Name filters catch common session, database, backup and sensitive names.
+They cannot identify all private content. Check the inventory against
+recovery obligations and ownership. Repeat the preview with one
+`--exclude ITEM` per additional exact inbox name to protect.
+
+Only with specific approval for permanent deletion, repeat those arguments
+and add `--plan DIGEST --outcome deleted --approved "<Michel's words>"`.
+The digest binds the vault, window length, exclusions and eligible manifests.
+A changed selection requires another preview. Each close rechecks the item
+and preserves its audit record. A failure stops the batch. Inspect the
+remaining items and any pending approval before previewing again. Already
+deleted payloads cannot be recovered through qshelf.

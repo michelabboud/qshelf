@@ -327,8 +327,22 @@ struct ItemArgs {
 
 #[derive(Args, Debug)]
 struct CloseArgs {
-    /// Item directory name, as shown by `qshelf list`.
-    item: String,
+    /// Item directory name. Omit for an inbox retention preview.
+    #[arg(required_unless_present = "keep_days", conflicts_with = "keep_days")]
+    item: Option<String>,
+
+    /// Preview verified inbox items strictly older than N rolling 24h days.
+    /// Apply only with --plan, --outcome deleted and --approved together.
+    #[arg(long, value_parser=clap::value_parser!(u32).range(1..=36500))]
+    keep_days: Option<u32>,
+
+    /// Repeat to protect additional exact item names in both invocations.
+    #[arg(long, requires = "keep_days")]
+    exclude: Vec<String>,
+
+    /// Digest of the reviewed retention preview. Recheck before deletion.
+    #[arg(long, requires = "keep_days")]
+    plan: Option<String>,
 
     /// `deleted` to destroy the payload. Omit to close an item whose payload
     /// has already been restored.
@@ -558,14 +572,24 @@ fn run(cli: Cli, style: Style) -> Result<(), Error> {
             },
         ),
         Command::Hold(args) => cmd::close::hold(&ctx, &args.item),
-        Command::Close(args) => cmd::close::close(
-            &ctx,
-            cmd::close::CloseArgs {
-                item: args.item,
-                outcome: args.outcome,
-                approved: args.approved,
-            },
-        ),
+        Command::Close(args) => match args.keep_days {
+            Some(days) => cmd::retention::run(
+                &ctx,
+                days,
+                args.exclude,
+                args.plan,
+                args.outcome,
+                args.approved,
+            ),
+            None => cmd::close::close(
+                &ctx,
+                cmd::close::CloseArgs {
+                    item: args.item.expect("clap requires item without --keep-days"),
+                    outcome: args.outcome,
+                    approved: args.approved,
+                },
+            ),
+        },
         Command::Status(args) => cmd::status::run(&ctx, args.json, args.disk),
         Command::Review(args) => {
             let state = match args.state.as_deref() {

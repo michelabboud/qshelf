@@ -26,6 +26,7 @@ qshelf sets files aside in a quarantine vault (`~/.quarantine`) instead of delet
 - `review [--state inbox|held]` — walk shelved items one at a time from stdin: restore, hold, or leave. Never offers deletion.
 - `restore <ITEM> [--to <PATH>] [--dry-run]` — verify payload (hash + mode) against its manifest, then move it back. Never overwrites.
 - `hold <ITEM>` — reviewed and deliberately kept, still recoverable.
+- `close --keep-days N [--exclude ITEM]...` previews inbox items older than N × 24h. Review eligible names and byte counts for sensitive data. Apply only with specific owner approval by repeating the preview arguments plus `--plan DIGEST --outcome deleted --approved TEXT`. Stop on errors and preview again. Earlier closes persist.
 - `close <ITEM> --outcome deleted|destroyed --approved <TEXT>` — the only destroying verb. Refuses when the payload no longer matches its manifest, and records the attestation.
 - `status [--json] [--disk]` — the whole vault on one screen: counts, sizes, INDEX.md drift by name, derived-ledger agreement, warning channel.
 - `query [--system S] [--task T] [--state S] [--outcome X] [--since D] [--until D] [--json]` — ask the derived index. Read-only; refuses without an index rather than faking one, and says when rows disagree with the manifests.

@@ -15,6 +15,7 @@ pub mod query;
 pub mod reindex;
 pub mod report;
 pub mod restore;
+pub mod retention;
 pub mod review;
 pub mod size;
 pub mod status;

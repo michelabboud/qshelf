@@ -914,6 +914,28 @@ fn remove_partial(dest: &Path) {
 /// integrity comparison itself. There is no way to express "delete without
 /// verifying" using this function.
 pub fn delete_payload(auth: crate::validate::DeletionAuthorization) -> Result<()> {
+    delete_payload_before(auth, None)
+}
+
+// Moves allow a new root name. A retention preview authorizes exact names.
+pub(crate) fn verify_retention_entries(
+    expected: &[PayloadEntry],
+    actual: &[PayloadEntry],
+) -> Result<()> {
+    verify_entries(expected, actual, laws::PAYLOAD_INTEGRITY)?;
+    if expected.iter().zip(actual).any(|(a, b)| a.rel != b.rel) {
+        return Err(Error::refused_str(
+            laws::PAYLOAD_INTEGRITY,
+            "renamed payload",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn delete_payload_before(
+    auth: crate::validate::DeletionAuthorization,
+    cutoff: Option<i64>,
+) -> Result<()> {
     let payload = auth.payload().to_path_buf();
 
     /// Test hook: rewrite ONE FILE INSIDE THE PAYLOAD that is about to be
@@ -987,7 +1009,20 @@ pub fn delete_payload(auth: crate::validate::DeletionAuthorization) -> Result<()
     };
     let before = stamp()?;
     let actual = hash::describe_payload_dir(&payload)?;
-    verify_entries(auth.entries(), &actual, laws::PAYLOAD_INTEGRITY)?;
+    if let Some(limit) = cutoff {
+        verify_retention_entries(auth.entries(), &actual)?;
+        if before
+            .iter()
+            .any(|entry| entry.mtime_ns >= i128::from(limit) * 1_000_000_000)
+        {
+            return Err(Error::refused_str(
+                laws::ITEM_STATE,
+                "recently modified payload",
+            ));
+        }
+    } else {
+        verify_entries(auth.entries(), &actual, laws::PAYLOAD_INTEGRITY)?;
+    }
     let after = stamp()?;
     if before != after {
         return Err(Error::Integrity {

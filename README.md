@@ -119,6 +119,12 @@ the fly.
 
 **The only destructive verb**
 
+- `qshelf close --keep-days 3` previews verified inbox items older than
+  72 hours. Review each eligible name and byte count. Repeat with
+  `--exclude <ITEM>` for each additional item to protect. To apply, repeat
+  the same preview arguments with `--plan <digest> --outcome deleted
+  --approved "<Michel's words>"`. This permanently deletes the selected
+  payloads. Each close keeps its manifest. See [retention](https://github.com/michelabboud/qshelf/blob/main/QUARANTINE.md#retention).
 - `qshelf close <ITEM> --outcome deleted --approved <TEXT>` deletes a payload.
   It refuses without a written attestation naming the human owner, and it
   records those words verbatim in the manifest.

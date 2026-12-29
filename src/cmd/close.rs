@@ -68,6 +68,14 @@ pub struct CloseArgs {
 }
 
 pub fn close(ctx: &Ctx, args: CloseArgs) -> Result<()> {
+    close_checked(ctx, args, None)
+}
+
+pub(super) fn close_checked(
+    ctx: &Ctx,
+    args: CloseArgs,
+    guard: Option<&super::retention::Candidate>,
+) -> Result<()> {
     let style = &ctx.style;
 
     // ---- Phase 1: validation, read-only ----------------------------------
@@ -79,6 +87,9 @@ pub fn close(ctx: &Ctx, args: CloseArgs) -> Result<()> {
     }
     // Refuse before reading anything else if the manifest is unreadable: an
     // item whose provenance cannot be read is never one we delete.
+    if let Some(candidate) = guard {
+        candidate.check(ctx, &item)?;
+    }
     let manifest = Manifest::load(&item.manifest_path())?;
     let payload_empty = item.payload_is_empty()?;
 
@@ -176,6 +187,9 @@ pub fn close(ctx: &Ctx, args: CloseArgs) -> Result<()> {
         "deletion approved {}, pending — the payload was still present when this was written",
         manifest::today()
     );
+    if let Some(candidate) = guard {
+        candidate.check(ctx, &item)?;
+    }
     Manifest::set_outcome(&item.manifest_path(), &pending, Some(approval))
         .map_err(|e| ctx.vault.explain_if_vanished(&item, State::Closed, e))?;
     Manifest::append_note(&item.manifest_path(), &verification)
@@ -183,7 +197,10 @@ pub fn close(ctx: &Ctx, args: CloseArgs) -> Result<()> {
 
     // The sole destructive operation of this phase: the payload directory and
     // nothing else. MANIFEST.md is untouched and survives in closed/ forever.
-    crate::movefs::delete_payload(deletion)?;
+    match guard {
+        Some(c) => crate::movefs::delete_payload_before(deletion, Some(c.cutoff))?,
+        None => crate::movefs::delete_payload(deletion)?,
+    }
 
     let outcome = format!("deleted with Michel's approval {}", manifest::today());
     Manifest::set_outcome(&item.manifest_path(), &outcome, None).inspect_err(|_| {
