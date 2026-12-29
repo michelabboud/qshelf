@@ -29,11 +29,11 @@ fn fresh_root(vault: &TestVault) -> String {
 }
 
 #[test]
-fn creating_a_vault_on_fat_or_ram_is_refused() {
+fn creating_a_vault_on_fat_ram_or_opaque_local_volumes_is_refused() {
     let vault = TestVault::new("fslaw-create");
     vault.write("a.txt", "x");
     let root = fresh_root(&vault);
-    for fs_name in ["vfat", "exfat", "tmpfs", "ramfs"] {
+    for fs_name in ["vfat", "exfat", "tmpfs", "ramfs", "fuseblk", "drvfs"] {
         let out = vault.run_env(
             &[(FS_ENV, fs_name), ("QSHELF_ROOT", &root)],
             ["put", "a.txt", "--reason", "x"],
@@ -49,8 +49,8 @@ fn creating_a_vault_on_fat_or_ram_is_refused() {
 }
 
 #[test]
-fn an_existing_vault_on_fat_or_ram_warns_and_every_verb_still_works() {
-    for fs_name in ["exfat", "tmpfs"] {
+fn an_existing_vault_on_an_unsafe_volume_warns_and_every_verb_still_works() {
+    for fs_name in ["exfat", "tmpfs", "fuseblk", "drvfs"] {
         let vault = TestVault::new(&format!("fslaw-existing-{fs_name}"));
         // Shelve three items while the filesystem is "fine", as a 0.4.x
         // qshelf would have.
@@ -111,17 +111,17 @@ fn an_existing_vault_on_fat_or_ram_warns_and_every_verb_still_works() {
 }
 
 #[test]
-fn a_network_or_passthrough_mount_is_named_when_a_vault_is_created_there() {
-    let vault = TestVault::new("fslaw-drvfs");
+fn a_network_mount_is_named_when_a_vault_is_created_there() {
+    let vault = TestVault::new("fslaw-cifs");
     vault.write("a.txt", "x");
     let root = fresh_root(&vault);
     let out = vault.run_env(
-        &[(FS_ENV, "drvfs"), ("QSHELF_ROOT", &root)],
+        &[(FS_ENV, "cifs"), ("QSHELF_ROOT", &root)],
         ["put", "a.txt", "--reason", "x"],
     );
     out.assert_ok();
     assert!(
-        out.stderr.contains("drvfs") && out.stderr.contains("cannot see"),
+        out.stderr.contains("cifs") && out.stderr.contains("cannot see"),
         "{}",
         out.stderr
     );

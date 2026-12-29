@@ -115,6 +115,14 @@ fn check_root(root: &std::path::Path, checks: &mut Vec<Check>) {
                     "{name} — RAM-backed: everything set aside here is lost at the next reboot, and it is held in memory meanwhile; move the vault to a disk filesystem"
                 ),
             ),
+            FsClass::OpaqueVolume => push(
+                checks,
+                "filesystem",
+                Level::Fail,
+                format!(
+                    "{name} may hide a FAT volume. Use a native local filesystem for new vaults. Existing vaults remain accessible"
+                ),
+            ),
             FsClass::NetworkOrVirtual => push(
                 checks,
                 "filesystem",
@@ -331,7 +339,9 @@ enum FsClass {
     Fat,
     /// tmpfs/ramfs: the vault would vanish at reboot (I4).
     RamBacked,
-    /// Network or virtual (NFS, SMB, 9p, WSL drvfs, FUSE): the kernel
+    /// A local volume whose backing format cannot be verified.
+    OpaqueVolume,
+    /// Network or virtual (NFS, SMB, 9p, FUSE): the kernel
     /// semantics the moves rely on may not hold (I4).
     NetworkOrVirtual,
     Local,
@@ -346,6 +356,8 @@ fn classify_filesystem(name: &str) -> FsClass {
         FsClass::Fat
     } else if crate::platform::is_ram_backed(name) {
         FsClass::RamBacked
+    } else if crate::platform::opaque_local_volume(name) {
+        FsClass::OpaqueVolume
     } else if crate::platform::is_network_or_virtual(name) {
         FsClass::NetworkOrVirtual
     } else {
@@ -633,17 +645,11 @@ mod tests {
     fn filesystems_are_classified_for_the_vault_guarantees() {
         assert_eq!(classify_filesystem("tmpfs"), FsClass::RamBacked);
         assert_eq!(classify_filesystem("ramfs"), FsClass::RamBacked);
-        for net in [
-            "nfs",
-            "nfs4",
-            "cifs",
-            "smb3",
-            "9p",
-            "drvfs",
-            "fuseblk",
-            "fuse.sshfs",
-        ] {
+        for net in ["nfs", "nfs4", "cifs", "smb3", "9p", "fuse.sshfs"] {
             assert_eq!(classify_filesystem(net), FsClass::NetworkOrVirtual, "{net}");
+        }
+        for opaque in ["drvfs", "fuseblk"] {
+            assert_eq!(classify_filesystem(opaque), FsClass::OpaqueVolume);
         }
         assert_eq!(classify_filesystem("vfat"), FsClass::Fat);
         for local in ["ext4", "xfs", "btrfs", "zfs", "apfs", "NTFS", "ReFS"] {

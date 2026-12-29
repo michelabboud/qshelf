@@ -23,9 +23,17 @@ pub use qshelf_os_api::{
     paths_equal_folded,
 };
 
-// The core lane's platform hooks, implemented per OS (Unix: real; Windows:
-// minimal with `TODO(lane-c)` markers). Listed here so the surface the rest
-// of the crate relies on is visible in one place:
+/// Local passthrough drivers can hide a FAT volume behind a generic
+/// driver name. WSL reports Windows drives as drvfs or 9p with a drvfs
+/// tag. The Linux probe normalizes the latter before this check.
+pub(crate) fn opaque_local_volume(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "drvfs" | "fuseblk"
+    )
+}
+
+// Platform hooks implemented by the Unix and Windows crates:
 //
 // * `secure_payload(path) -> io::Result<()>` — hook 1, on every payload
 //   entry right after it lands in the vault (`movefs::move_path`, both

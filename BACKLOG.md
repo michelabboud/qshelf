@@ -1,5 +1,19 @@
 # Backlog
 
+## Disposition on 2026-12-29
+
+1. The usage guide covers creation-only refusal and RAM-backed roots.
+   ADR 0016 covers opaque local mounts.
+2. Doctor and status distinguish an inaccessible ledger from damage.
+   The doctor integration test covers both messages.
+3. Required-directory flush failures are injected before and after publication.
+4. WSL drive detection, opaque fuseblk refusal and native macOS ACL reporting
+   are implemented. ACL restoration across filesystems remains manual.
+5. Windows uses the platform crate and handle operations in ADR 0013.
+   The earlier lane placeholder is gone.
+
+## Original entries from 2026-12-10
+
 Dated one-liners for everything deferred or spotted and not done. Each line
 carries its date, its source and its status; a line leaves only by being done
 or by Michel's word.

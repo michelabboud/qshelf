@@ -87,6 +87,12 @@ binds creation only (ADR 0011): a vault that already lives there warns
 loudly on every run and every verb keeps working, restore included, so
 you can move its contents out. `qshelf doctor` names your filesystem and
 warns on network or passthrough mounts it cannot vouch for.
+On Linux, new vaults also refuse Windows drives mounted via WSL
+(`drvfs`, including host drives identified under `9p`) and unresolved
+`fuseblk` mounts. Use a local ext4 vault or native Windows storage.
+Existing vaults remain accessible with a warning. See ADR 0016.
+On macOS, the inventory records extended ACL presence. A copy across
+filesystems may lose that ACL, so check destination permissions.
 The temp law likewise covers the platform's own temp roots: `/tmp` and
 the canonical system temp directory (macOS `$TMPDIR` included), plus
 `%TMP%`/`%TEMP%` on Windows. `QSHELF_DENY_PREFIXES` splits on `:` on
@@ -762,7 +768,7 @@ any time with `qshelf laws`.
 | `not-in-vault` | the path is already inside the vault | use `restore`, `hold`, or `close` to move it between states, not `put` |
 | `not-vault-root` | the vault root itself is never a quarantine target | not applicable — this path is structurally excluded |
 | `not-in-tmp` | quarantine never involves the system temp directory (`/tmp`, macOS `$TMPDIR`, `%TEMP%` on Windows); a reboot or cleanup eats it, so nothing there is safely kept or safely taken | move the file out of temp first if it is worth keeping, or just delete it — temp was never durable |
-| `vault-filesystem-unsupported` | a new vault would be created on a FAT-family filesystem (no ACLs, no stable file identity) or a RAM-backed one (emptied at reboot); an existing vault there only warns | move the vault to NTFS, ext4, APFS or another ACL-capable filesystem (`qshelf doctor` names the current one) |
+| `vault-filesystem-unsupported` | a new vault would be created on a FAT-family filesystem (no ACLs, no stable file identity) or a RAM-backed one (emptied at reboot), or on drvfs or opaque fuseblk. Existing vaults warn | move the vault to NTFS, ext4, APFS or another ACL-capable filesystem (`qshelf doctor` names the current one) |
 | `not-in-git-dir` | paths inside a `.git` directory are repository internals | repair the repository with `git`, never by moving files out of `.git` by hand |
 | `no-transcripts` | transcripts and session stores are a standing exclusion, never quarantined or removed | leave them where they are |
 | `denied-prefix` | the path sits under a prefix the operator added to `QSHELF_DENY_PREFIXES` | respect the operator's own added restriction, or unset it if it no longer applies |
@@ -817,3 +823,16 @@ sole mutating command, then write `MANIFEST.md` by hand following the
 template in `QUARANTINE.md` §2. `qshelf` is a mechanisation of that
 procedure, not a replacement for understanding it — the document is the
 source of truth if the two ever disagree.
+
+## Handwritten recovery records
+
+When one directory contains several recovery destinations, keep the original
+MANIFEST.md and the individual restore instructions. A held or db directory
+with no canonical original path can have a separate private INVENTORY.md.
+The first line is `# qshelf inventory SHA256`, replacing SHA256 with the
+lowercase SHA-256 of the original MANIFEST.md. Use the normal manifest fields
+for the date, source checkout, author, size, reason and outcome. The catalog
+uses the identifier `@inventory:STATE:NAME`. Run `qshelf reindex` and check
+`qshelf status`. If the notes change, review them and refresh the binding.
+The catalog supplies no automatic restore path or authorization to delete.
+See ADR 0015.

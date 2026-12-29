@@ -2,7 +2,9 @@
 
 **Resumed, 2026-12-09:** the macOS pause (2026-10-03, Michel: "pause the macos version for now") was lifted at Michel's word in the 2026-12-09 backlog approval ("all approved please go ahead"). [Report 0006](docs/reports/0006-macos-concurrency-open-finding.md) is resolved: lead 1 confirmed in CI logs and fixed in the harness, lead 2 refuted by the lanes passing, and the follow-on platform assumptions (temp_dir-as-/tmp, non-UTF-8 creation, /var canonicalization, the `mode_t` compile) fixed as measured. The macOS CI jobs are green, debug and release.
 
-**Current version:** 0.5.8 (2026-12-29) addresses Rust 1.101 lint failures in CI run 52496122465.
+**Current version:** 0.5.9 (2026-12-29) covers opaque mounts, manual recovery inventories and directory flush regression tests. See ADRs 0015 and 0016.
+
+**Previous:** 0.5.8 (2026-12-29) addresses Rust 1.101 lint failures in CI run 52496122465.
 
 **Previous:** 0.5.7 (2026-12-29) adds reviewed retention batches through close. See ADR 0014.
 
@@ -201,3 +203,11 @@ next version, for Michel to pick from.
   documented, tagged, and installed. Same day as the `.env` deletion incident
   in `visual-forge-mcp` that motivated it, and the day Michel calibrated Rule
   32 to "in doubt, quarantine".
+
+## 2026-12-29 qualification
+
+The Linux workspace passed 357 tests under Rust 1.101 with strict Clippy.
+Two independent reviewers examined the filesystem and inventory changes.
+Reindex now retires the stale ordinary key on transition to manual inventory.
+Regression coverage checks both directions and invalidation when notes change.
+Platform qualification runs in the repository CI matrix.

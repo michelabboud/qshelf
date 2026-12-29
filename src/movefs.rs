@@ -195,7 +195,15 @@ pub fn move_path(
         }
     }
 
-    copy_verify_remove_held(&held, dest, expected, pinned, opts, &mut |_| {})?;
+    copy_verify_remove_held(
+        &held,
+        dest,
+        expected,
+        pinned,
+        opts,
+        &mut |_| {},
+        &crate::platform::sync_dir_required,
+    )?;
     Ok(MoveKind::CopyVerify)
 }
 
@@ -293,6 +301,7 @@ pub fn copy_verify_remove(
         pinned,
         MoveOptions::default(),
         &mut |_| {},
+        &crate::platform::sync_dir_required,
     )
 }
 
@@ -312,6 +321,7 @@ pub(crate) fn copy_verify_remove_observed(
         pinned,
         MoveOptions::default(),
         observe,
+        &crate::platform::sync_dir_required,
     )
 }
 
@@ -322,6 +332,7 @@ fn copy_verify_remove_held(
     pinned: FileIdentity,
     opts: MoveOptions,
     observe: &mut dyn FnMut(CopyStage),
+    sync_dir: &dyn Fn(&Path) -> std::io::Result<()>,
 ) -> Result<()> {
     let src = held.path.as_path();
     let parent = dest
@@ -350,7 +361,7 @@ fn copy_verify_remove_held(
     // could have predicted, and every cleanup below targets only it.
     let staging = wrapper.join(&name);
 
-    let top = match copy_tree(src, &staging) {
+    let top = match copy_tree(src, &staging, sync_dir) {
         Ok(top) => top,
         Err(e) => {
             discard_staging(&staging);
@@ -475,7 +486,7 @@ fn copy_verify_remove_held(
     }
     // U4: the source goes only once the copy's directory entry is on
     // stable storage. A failed flush keeps both.
-    crate::platform::sync_dir_required(parent).map_err(|e| {
+    sync_dir(parent).map_err(|e| {
         published(format!(
             "the copy's directory entry could not be flushed to disk ({e}), so the source was NOT removed"
         ))
@@ -496,7 +507,7 @@ fn copy_verify_remove_held(
              nothing that was not copied was deleted"
         ))
     })?;
-    if let Err(e) = crate::platform::sync_dir_required(src.parent().unwrap_or(Path::new("."))) {
+    if let Err(e) = sync_dir(src.parent().unwrap_or(Path::new("."))) {
         eprintln!(
             "warning: the removal of {} may not survive a power loss: flushing its directory failed: {e}",
             src.display()
@@ -683,7 +694,11 @@ type DeferredTop = Option<(crate::platform::PortableMode, fs::Metadata)>;
 ///
 /// The TOP directory's mode is not applied here but returned (U12): a
 /// read-only directory cannot be renamed into a new parent.
-fn copy_tree(src: &Path, dest: &Path) -> Result<DeferredTop> {
+fn copy_tree(
+    src: &Path,
+    dest: &Path,
+    sync_dir: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> Result<DeferredTop> {
     let mut deferred: DeferredTop = None;
     let mut stack = vec![CopyTask::Copy(src.to_path_buf(), dest.to_path_buf())];
     while let Some(task) = stack.pop() {
@@ -702,8 +717,7 @@ fn copy_tree(src: &Path, dest: &Path) -> Result<DeferredTop> {
                 // H3 + U4: fsync EVERY created directory, and require it, so
                 // a power loss after the source is removed cannot leave the
                 // published tree missing entries whose files were synced.
-                crate::platform::sync_dir_required(&dir_dest)
-                    .ctx(format!("flushing {} to disk", dir_dest.display()))?;
+                sync_dir(&dir_dest).ctx(format!("flushing {} to disk", dir_dest.display()))?;
                 continue;
             }
             CopyTask::Copy(src, dest) => (src, dest),
@@ -737,6 +751,19 @@ fn carry_xattrs(src: &Path, dest: &Path) {
 fn copy_one(src: &Path, dest: &Path, stack: &mut Vec<CopyTask>) -> Result<()> {
     let meta = fs::symlink_metadata(src).ctx(format!("stat {}", src.display()))?;
     let file_type = meta.file_type();
+
+    #[cfg(target_os = "macos")]
+    match crate::platform::has_extended_acl(src) {
+        Ok(true) => eprintln!(
+            "warning: the macOS ACL on {} will not be copied across filesystems",
+            src.display()
+        ),
+        Ok(false) => {}
+        Err(e) => eprintln!(
+            "warning: could not check the macOS ACL on {} ({e}). A copy may lose access rules",
+            src.display()
+        ),
+    }
 
     if file_type.is_symlink() {
         let target = fs::read_link(src).ctx(format!("reading symlink {}", src.display()))?;
@@ -1139,6 +1166,62 @@ mod tests {
         }
     }
 
+    // Exercise the actual copy and publication path. Only the chosen
+    // directory flush fails. Injection is local to this call, never an
+    // environment switch or a process-wide change to fsync.
+    #[test]
+    fn required_flush_failures_preserve_the_source_before_and_after_publication() {
+        for published in [false, true] {
+            let dir = scratch(if published {
+                "flush-parent"
+            } else {
+                "flush-child"
+            });
+            let src = dir.join("original");
+            let dest = dir.join("destination");
+            let file = Path::new("child").join("data");
+            fs::create_dir_all(src.join("child")).unwrap();
+            fs::write(src.join(&file), b"only copy").unwrap();
+            let flush = |path: &Path| {
+                let fail = if published {
+                    path == dir
+                } else {
+                    path.ends_with("child")
+                };
+                if fail {
+                    Err(std::io::Error::other("injected directory flush failure"))
+                } else {
+                    crate::platform::sync_dir_required(path)
+                }
+            };
+            let err = copy_verify_remove_held(
+                &HeldSource::open(&src).unwrap(),
+                &dest,
+                &hash::describe(&src).unwrap(),
+                ident(&src),
+                MoveOptions::default(),
+                &mut |_| {},
+                &flush,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("injected directory flush failure"),
+                "{err}"
+            );
+            assert_eq!(matches!(err, Error::Published { .. }), published);
+            assert_eq!(fs::read(src.join(&file)).unwrap(), b"only copy");
+            if published {
+                assert_eq!(fs::read(dest.join(&file)).unwrap(), b"only copy");
+            } else {
+                assert!(!dest.exists());
+            }
+            assert_eq!(
+                fs::read_dir(&dir).unwrap().count(),
+                1 + usize::from(published)
+            );
+        }
+    }
+
     #[test]
     fn a_hash_mismatch_aborts_with_the_original_untouched() {
         let dir = scratch("mismatch");
@@ -1363,7 +1446,7 @@ mod tests {
         let (src2, dest2) = (src.clone(), dest.clone());
         let handle = std::thread::Builder::new()
             .stack_size(256 * 1024)
-            .spawn(move || copy_tree(&src2, &dest2))
+            .spawn(move || copy_tree(&src2, &dest2, &crate::platform::sync_dir_required))
             .unwrap();
         handle.join().unwrap().unwrap();
         let mut copied = dest;

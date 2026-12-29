@@ -5,6 +5,15 @@ All notable changes to `qshelf`. Format follows
 [semantic versioning](https://semver.org/), with `VERSION` as the single source
 of truth and the git tag derived from it.
 
+## [0.5.9] — 2026-12-29
+
+### Changed
+
+- Refuse new vaults on opaque local Windows and FUSE block mounts. Existing
+  vaults keep access. Report macOS ACLs that a copy could lose.
+- Index manual recovery notes separately from actionable manifests.
+- Test required directory flush errors before and after publication.
+
 ## [0.5.8] — 2026-12-29
 
 ### Fixed
@@ -1205,6 +1214,7 @@ has no `--force` escape, which is deliberate.
   `INDEX.md`. The vault is local by law, which keeps us clear of NFS `flock`
   unreliability.
 
+[0.5.9]: https://github.com/michelabboud/qshelf/releases/tag/v0.5.9
 [0.5.8]: https://github.com/michelabboud/qshelf/tree/checkpoint/0.5.8
 [0.5.7]: https://github.com/michelabboud/qshelf/tree/checkpoint/0.5.7
 [0.5.6]: https://github.com/michelabboud/qshelf/releases/tag/v0.5.6

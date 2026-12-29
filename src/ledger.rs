@@ -319,10 +319,13 @@ impl Ledger {
             std::collections::HashMap::new();
         for state in crate::vault::State::ALL {
             for item in vault.items_in(state)? {
-                let manifest_path = item.manifest_path();
+                let (key, manifest_path) = item.index_source();
                 if manifest_path.exists() {
+                    if disk.contains_key(&key) {
+                        return Ok(false);
+                    }
                     disk.insert(
-                        item.name.clone(),
+                        key,
                         (
                             state.dir_name().to_string(),
                             manifest_stat(&manifest_path),
@@ -655,12 +658,12 @@ fn rebuild_observed(
 
     for state in State::ALL {
         for item in vault.items_in(state)? {
-            seen.insert(item.name.clone());
-            let manifest_path = item.manifest_path();
+            let (key, manifest_path) = item.index_source();
+            seen.insert(key.clone());
             // Stat BEFORE reading: the fingerprint describes the bytes we
             // are about to read, so a mid-read change is caught next time.
             let stat = manifest_stat(&manifest_path);
-            let unchanged = existing.get(&item.name).is_some_and(|row| {
+            let unchanged = existing.get(&key).is_some_and(|row| {
                 row.manifest_mtime_ns == stat.mtime_ns
                     && row.manifest_size == stat.size
                     && row.manifest_ino == stat.ino
@@ -678,7 +681,7 @@ fn rebuild_observed(
             match Manifest::load(&manifest_path) {
                 Ok(manifest) => {
                     ledger.upsert(&Row::from_manifest_stat(
-                        &item.name,
+                        &key,
                         state,
                         &manifest,
                         &manifest_path,
@@ -690,16 +693,13 @@ fn rebuild_observed(
                     // F10: an item a concurrent lane moved mid-read fails
                     // to load from where we found it; it is not unreadable,
                     // it is elsewhere. Only forget what is really gone.
-                    if vault
-                        .find_item(&item.name)
-                        .is_ok_and(|now| now.state != state)
-                    {
+                    if vault.find_item(&key).is_ok_and(|now| now.state != state) {
                         continue;
                     }
-                    if existing.contains_key(&item.name) {
-                        ledger.forget(&item.name)?;
+                    if existing.contains_key(&key) {
+                        ledger.forget(&key)?;
                     }
-                    stats.unreadable.push(format!("{}: {e}", item.name));
+                    stats.unreadable.push(format!("{key}: {e}"));
                 }
             }
         }
@@ -709,7 +709,11 @@ fn rebuild_observed(
         // F10: an item moved from a not-yet-scanned state into an
         // already-scanned one was seen nowhere, yet still exists. Look
         // again before forgetting its row; the next reindex refreshes it.
-        if !seen.contains(name) && vault.find_item(name).is_err() {
+        if !seen.contains(name)
+            && !vault
+                .find_item(name)
+                .is_ok_and(|item| item.index_source().0 == *name)
+        {
             ledger.forget(name)?;
             stats.removed += 1;
         }

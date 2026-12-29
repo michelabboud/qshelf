@@ -203,7 +203,7 @@ law!(
     VAULT_FILESYSTEM,
     "vault-filesystem-unsupported",
     "ADR 0009 (platform tiers)",
-    "this vault would be created on a filesystem that cannot keep it: FAT-family (no access control lists, no stable file identity, so neither the privacy nor the identity guarantee holds) or RAM-backed (emptied at the next reboot)"
+    "this vault would be created on a filesystem that cannot keep it: FAT-family (no access control lists, no stable file identity, so neither the privacy nor the identity guarantee holds), RAM-backed (emptied at the next reboot), or an opaque local volume (drvfs or fuseblk may hide FAT)"
 );
 
 law!(

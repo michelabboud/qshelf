@@ -461,3 +461,72 @@ fn incremental_reindex_refreshes_a_same_size_edit_and_a_state_change() {
         .unwrap();
     assert_eq!(state, "held", "the state change was refreshed");
 }
+
+#[test]
+fn held_inventory_is_bound_to_original_notes_and_never_authorizes_a_restore() {
+    let vault = TestVault::new("manual-inventory");
+    vault.run(["status"]).assert_ok();
+    let held = vault.item_dir("held", "shared");
+    std::fs::create_dir_all(&held).unwrap();
+    std::fs::write(held.join("MANIFEST.md"), "- original path: /old\n").unwrap();
+    vault.run(["reindex"]).assert_ok();
+    for state in ["held", "db"] {
+        let dir = vault.item_dir(state, "shared");
+        std::fs::create_dir_all(dir.join("payload")).unwrap();
+        let notes = dir.join("MANIFEST.md");
+        std::fs::write(&notes, "Hand recovery only").unwrap();
+        let digest = qshelf::hash::sha256_file(&notes).unwrap();
+        std::fs::write(dir.join("INVENTORY.md"),format!("# qshelf inventory {digest}\n- original path: /work\n- outcome: manual recovery only\n")).unwrap();
+        std::fs::write(dir.join("payload/file"), "preserve").unwrap();
+    }
+    vault.run(["reindex"]).assert_ok();
+    let status = vault.run(["status"]);
+    assert!(
+        status.stdout.contains("index: 2 rows · in step"),
+        "{}",
+        status.stdout
+    );
+    for name in ["shared", "@inventory:held:shared", "@inventory:db:shared"] {
+        assert_ne!(vault.run(["restore", name]).code, 0);
+        assert_ne!(
+            vault
+                .run([
+                    "close",
+                    name,
+                    "--outcome",
+                    "deleted",
+                    "--approved",
+                    "Michel test only"
+                ])
+                .code,
+            0
+        );
+    }
+    for state in ["held", "db"] {
+        assert_eq!(
+            std::fs::read_to_string(vault.item_dir(state, "shared").join("payload/file")).unwrap(),
+            "preserve"
+        );
+    }
+    std::fs::write(
+        vault.item_dir("held", "shared").join("MANIFEST.md"),
+        "changed",
+    )
+    .unwrap();
+    assert!(
+        vault
+            .run(["status", "--json"])
+            .stdout
+            .contains("\"state\":\"stale\"")
+    );
+    vault.run(["reindex"]).assert_ok();
+    assert!(vault.run(["status"]).stdout.contains("1 unreadable"));
+    std::fs::write(held.join("MANIFEST.md"), "- original path: /old\n").unwrap();
+    vault.run(["reindex"]).assert_ok();
+    assert!(
+        vault
+            .run(["status"])
+            .stdout
+            .contains("index: 2 rows · in step")
+    );
+}

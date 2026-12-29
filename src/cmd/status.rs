@@ -117,7 +117,7 @@ pub fn run(ctx: &Ctx, json: bool, disk: bool) -> Result<()> {
                 }
             }
         }
-        on_disk.extend(items.iter().map(|i| (i.name.clone(), i.manifest_path())));
+        on_disk.extend(items.iter().map(|i| i.index_source()));
         per_state.push((state, count, bytes));
     }
 

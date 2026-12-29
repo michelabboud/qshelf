@@ -51,6 +51,15 @@ fn settle(mut done: impl FnMut() -> bool) -> bool {
 
 /// The filesystem type the vault law judges `path` by.
 fn vault_filesystem(path: &Path) -> Option<String> {
+    let actual = crate::platform::filesystem_name(path);
+    // A warning-only test value must never downgrade a real refusal.
+    if actual.as_deref().is_some_and(|fs| {
+        crate::platform::is_fat_family(fs)
+            || crate::platform::is_ram_backed(fs)
+            || crate::platform::opaque_local_volume(fs)
+    }) {
+        return actual;
+    }
     if let Some(forced) = std::env::var_os(TEST_FILESYSTEM_ENV) {
         let forced = forced.to_string_lossy().into_owned();
         if crate::platform::is_fat_family(&forced)
@@ -60,7 +69,7 @@ fn vault_filesystem(path: &Path) -> Option<String> {
             return Some(forced);
         }
     }
-    crate::platform::filesystem_name(path)
+    actual
 }
 
 /// The strong, versioned sentinel that marks a directory as a qshelf vault.
@@ -127,6 +136,35 @@ pub struct Item {
 impl Item {
     pub fn manifest_path(&self) -> PathBuf {
         self.dir.join("MANIFEST.md")
+    }
+
+    /// A separate catalog entry may describe a legacy multi-path recovery.
+    /// Never use this pair for restore or deletion.
+    pub(crate) fn index_source(&self) -> (String, PathBuf) {
+        let original = self.manifest_path();
+        let inventory = self.dir.join("INVENTORY.md");
+        let plain = |p: &Path| {
+            fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
+                && crate::platform::link_count(p) == 1
+        };
+        if matches!(self.state, State::Held | State::Db)
+            && plain(&inventory)
+            && plain(&original)
+            && let Ok(raw) = fs::read_to_string(&original)
+            && !raw
+                .lines()
+                .any(|line| line.trim_start().starts_with("- original path:"))
+            && crate::manifest::Manifest::load(&original).is_err()
+            && let Ok(hash) = crate::hash::sha256_file(&original)
+            && let Ok(text) = fs::read_to_string(&inventory)
+            && text.lines().next() == Some(format!("# qshelf inventory {hash}").as_str())
+        {
+            return (
+                format!("@inventory:{}:{}", self.state.dir_name(), self.name),
+                inventory,
+            );
+        }
+        (self.name.clone(), original)
     }
 
     pub fn payload_dir(&self) -> PathBuf {
@@ -235,6 +273,11 @@ impl Vault {
                 "a filesystem of type {fs_name}, which is held in memory and emptied at the \
                  next reboot — a vault there is a deletion with extra steps"
             ))
+        } else if crate::platform::opaque_local_volume(&fs_name) {
+            Some(format!(
+                "an opaque {fs_name} mount. The backing filesystem could be FAT or exFAT. \
+                 Use a native local disk, or run qshelf on Windows to check a Windows drive"
+            ))
         } else {
             None
         };
@@ -250,10 +293,9 @@ impl Vault {
             )),
             None if creating && crate::platform::is_network_or_virtual(&fs_name) => {
                 warnings.push(format!(
-                    "creating the vault on a mount of type {fs_name}: the type name does not say what \
-                     really stores the bytes (a Windows-drive or FUSE mount may be FAT/exFAT \
-                     underneath, which qshelf cannot see from here). Check it is an \
-                     ACL-capable filesystem; `qshelf doctor` reports it too"
+                    "creating the vault on a mount of type {fs_name}. qshelf cannot see the \
+                     backing filesystem. Check its support for access control and stable file \
+                     identity with `qshelf doctor`"
                 ));
             }
             None => {}
@@ -641,7 +683,12 @@ impl Vault {
         // otherwise hand back the literal `..` — and `inbox/..` IS a directory,
         // which would make the vault root itself look like an item to every
         // verb including the deleting one.
-        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        if name.starts_with("@inventory:")
+            || name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+        {
             return Err(Error::refused_str(laws::ITEM_NAME_INVALID, name));
         }
         for state in State::ALL {

@@ -824,13 +824,28 @@ fn filesystem_name_linux(path: &Path) -> Option<String> {
 /// lines are skipped, never fatal to the whole lookup.
 #[cfg(target_os = "linux")]
 fn fstype_for_mountinfo(mounts: &str, target: &str) -> Option<String> {
-    let mut best: Option<(usize, String)> = None;
+    mount_type_with_udev(mounts, target, |major, minor| {
+        std::fs::read_to_string(format!("/run/udev/data/b{major}:{minor}")).ok()
+    })
+}
+
+// The mount source may be a user-controlled name. Never open it or read
+// the device. Use only the kernel's block device numbers, and use udev
+// only to identify a hazard. Missing or stale metadata must never turn an
+// opaque mount into a trusted local disk.
+#[cfg(target_os = "linux")]
+fn mount_type_with_udev(
+    mounts: &str,
+    target: &str,
+    read_device: impl FnOnce(u32, u32) -> Option<String>,
+) -> Option<String> {
+    let mut best: Option<(usize, String, &str)> = None;
     for line in mounts.lines() {
         let mut fields = line.split_whitespace();
         // mountinfo: id parent major:minor root mountpoint options... - fstype ...
         let _id = fields.next();
         let _parent = fields.next();
-        let _dev = fields.next();
+        let dev = fields.next().unwrap_or_default();
         let _root = fields.next();
         let Some(mountpoint_field) = fields.next() else {
             continue;
@@ -852,14 +867,17 @@ fn fstype_for_mountinfo(mounts: &str, target: &str) -> Option<String> {
         let Some(raw_type) = tail.first() else {
             continue;
         };
-        // U5: a WSL2 Windows-drive mount is `9p` with `aname=drvfs` in its
-        // super options. Naming it `drvfs` is the honest answer: the type
-        // of the Windows volume behind it (NTFS or exFAT) is not visible
-        // from here, so it is reported as unknown rather than as 9p.
+        // WSL2 normally identifies host drives by aname=drvfs. A
+        // drive-letter source is also unambiguous when options are hidden.
+        let drive_source = tail.get(1).is_some_and(|source| {
+            let source = unescape_mountinfo(source);
+            matches!(source.as_bytes(), [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic())
+        });
         let fstype = if *raw_type == "9p"
-            && tail
-                .get(2)
-                .is_some_and(|opts| opts.split([',', ';']).any(|o| o == "aname=drvfs"))
+            && (drive_source
+                || tail
+                    .get(2)
+                    .is_some_and(|opts| opts.split([',', ';']).any(|o| o == "aname=drvfs")))
         {
             "drvfs".to_string()
         } else {
@@ -873,12 +891,25 @@ fn fstype_for_mountinfo(mounts: &str, target: &str) -> Option<String> {
         if covers
             && best
                 .as_ref()
-                .is_none_or(|(len, _)| mountpoint.len() >= *len)
+                .is_none_or(|(len, _, _)| mountpoint.len() >= *len)
         {
-            best = Some((mountpoint.len(), fstype));
+            best = Some((mountpoint.len(), fstype, dev));
         }
     }
-    best.map(|(_, fstype)| fstype)
+    let (_, fs, dev) = best?;
+    if fs == "fuseblk"
+        && let Some((major, minor)) = dev.split_once(':')
+        && let (Ok(major), Ok(minor)) = (major.parse::<u32>(), minor.parse::<u32>())
+        && major != 0
+        && let Some(record) = read_device(major, minor)
+        && let Some(kind) = record
+            .lines()
+            .filter_map(|line| line.strip_prefix("E:ID_FS_TYPE="))
+            .find(|name| qshelf_os_api::is_fat_family(name))
+    {
+        return Some(kind.trim().to_ascii_lowercase());
+    }
+    Some(fs)
 }
 
 /// The deepest existing ancestor of `path` (itself when it exists).
@@ -1304,13 +1335,61 @@ pub fn xattr_names(path: &Path) -> io::Result<Vec<String>> {
     }
 }
 
+/// Darwin keeps ACLs outside the extended attribute namespace. Use the
+/// link variant of the system ACL API even for regular files, so a swapped
+/// leaf cannot redirect this check to its target.
+#[cfg(target_os = "macos")]
+pub fn has_extended_acl(path: &Path) -> io::Result<bool> {
+    use libc::{c_char, c_int, c_void};
+    // Darwin <sys/acl.h>. The acl_t and acl_entry_t values are opaque.
+    const ACL_TYPE_EXTENDED: c_int = 0x100;
+    const ACL_FIRST_ENTRY: c_int = 0;
+    unsafe extern "C" {
+        fn acl_get_link_np(path: *const c_char, kind: c_int) -> *mut c_void;
+        fn acl_get_entry(acl: *mut c_void, index: c_int, entry: *mut *mut c_void) -> c_int;
+        fn acl_free(acl: *mut c_void) -> c_int;
+    }
+
+    let path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+    // SAFETY: path remains a live C string for the call. Darwin returns
+    // either a null pointer or an ACL that the caller releases once.
+    let acl = unsafe { acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let err = io::Error::last_os_error();
+        // A missing FILESEC_ACL property is ENOENT. Filesystems without
+        // support for extended security have no ACL to report either.
+        return match err.raw_os_error() {
+            Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP) => Ok(false),
+            _ => Err(err),
+        };
+    }
+    let mut first = std::ptr::null_mut();
+    // SAFETY: acl is live, and first is a writable output slot. The
+    // entry belongs to the ACL and is never accessed after acl_free.
+    let found = unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &mut first) };
+    let err = io::Error::last_os_error();
+    // SAFETY: this is the sole release of the owned non-null ACL.
+    if unsafe { acl_free(acl) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    match found {
+        0 => Ok(true),
+        // On Darwin an out-of-range entry index means an empty ACL here.
+        _ if err.raw_os_error() == Some(libc::EINVAL) => Ok(false),
+        _ => Err(err),
+    }
+}
+
 /// What a byte copy would not carry for `path`: xattrs, an ACL, extra
 /// hard links, sparseness. Never follows a final symlink.
 pub fn extras_of(path: &Path) -> io::Result<EntryExtras> {
     let meta = std::fs::symlink_metadata(path)?;
     let xattrs = xattr_names(path)?;
-    // Linux stores POSIX ACLs as these two xattrs. macOS ACLs live
-    // outside the xattr namespace and are not detected (documented miss).
+    #[cfg(target_os = "macos")]
+    let acl = has_extended_acl(path)?;
+    // Linux stores POSIX ACLs as these two xattrs.
+    #[cfg(not(target_os = "macos"))]
     let acl = xattrs
         .iter()
         .any(|n| n == "system.posix_acl_access" || n == "system.posix_acl_default");
@@ -1936,6 +2015,34 @@ garbage line with too few fields
             Some("9p"),
             "a 9p mount that is not a Windows drive stays 9p"
         );
+    }
+
+    #[test]
+    fn wsl_drive_with_hidden_options_still_requires_windows_volume_checks() {
+        let mounts = r"55 1 0:15 / /drv rw - 9p E:\134 rw";
+        assert_eq!(
+            fstype_for_mountinfo(mounts, "/drv/vault").as_deref(),
+            Some("drvfs")
+        );
+    }
+
+    #[test]
+    fn fuseblk_uses_only_the_selected_device_and_only_to_identify_fat() {
+        let mounts =
+            "20 1 8:2 / / rw - fuseblk /dev/sda2 rw\n21 20 8:7 / /usb rw - fuseblk /dev/sda7 rw";
+        for (record, expected) in [
+            (Some("E:ID_FS_TYPE=exfat\n"), "exfat"),
+            (Some("E:ID_FS_TYPE=vfat\n"), "vfat"),
+            (Some("E:ID_FS_TYPE=ntfs\n"), "fuseblk"),
+            (Some("E:ID_FS_LABEL=exfat\n"), "fuseblk"),
+            (None, "fuseblk"),
+        ] {
+            let kind = super::mount_type_with_udev(mounts, "/usb/vault", |major, minor| {
+                assert_eq!((major, minor), (8, 7));
+                record.map(String::from)
+            });
+            assert_eq!(kind.as_deref(), Some(expected));
+        }
     }
 
     #[test]

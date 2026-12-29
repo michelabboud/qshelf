@@ -155,3 +155,36 @@ fn a_forced_fallback_restore_also_verifies_on_the_way_back() {
         "there and back again"
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_copy_reports_and_records_the_acl_without_following_links() {
+    let vault = TestVault::new("exdev-apple-acl");
+    let source = vault.write("acl.txt", "fixture");
+    let link = vault.work.join("link");
+    std::os::unix::fs::symlink(&source, &link).unwrap();
+    let status = std::process::Command::new("/bin/chmod")
+        .args(["+a", "everyone allow read"])
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not set a macOS ACL on the fixture");
+    assert!(qshelf::platform::extras_of(&source).unwrap().acl);
+    assert!(!qshelf::platform::extras_of(&link).unwrap().acl);
+    let out = vault.run_env(
+        &[("QSHELF_FORCE_EXDEV", "1")],
+        ["put", "acl.txt", "--reason", "copy with macOS ACL"],
+    );
+    out.assert_ok();
+    assert!(out.stderr.contains("macOS ACL"), "{}", out.stderr);
+    let item = vault.only_item("inbox");
+    let manifest =
+        qshelf::manifest::Manifest::load(&vault.item_dir("inbox", &item).join("MANIFEST.md"))
+            .unwrap();
+    assert!(
+        manifest
+            .entry_meta
+            .iter()
+            .any(|e| e.rel == "acl.txt" && e.extras.acl)
+    );
+}
