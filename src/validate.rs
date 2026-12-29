@@ -478,70 +478,6 @@ fn advisories(target: &Path, meta: &std::fs::Metadata) -> Vec<String> {
     notes
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::laws::Law;
-
-    fn law_of(err: &Error) -> Law {
-        err.law().expect("expected a law-bearing refusal")
-    }
-
-    #[test]
-    fn resolve_flattens_dot_dot_without_touching_a_symlinked_leaf() {
-        let dir = std::env::current_dir()
-            .unwrap()
-            .join("target/validate-tests");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-        std::fs::write(dir.join("real.txt"), b"x").unwrap();
-        crate::platform::create_symlink(&dir.join("real.txt"), &dir.join("link.txt")).unwrap();
-
-        let resolved = resolve(&dir.join("sub/../link.txt")).unwrap();
-        assert_eq!(resolved, dir.join("link.txt"));
-        assert!(
-            std::fs::symlink_metadata(&resolved)
-                .unwrap()
-                .file_type()
-                .is_symlink(),
-            "the leaf must stay a symlink so the law can refuse it"
-        );
-    }
-
-    #[test]
-    fn a_missing_parent_refuses_with_the_existence_law() {
-        let err = resolve(Path::new("/nonexistent-qshelf-dir/child")).unwrap_err();
-        assert_eq!(law_of(&err).id, laws::TARGET_MUST_EXIST.id);
-    }
-
-    #[test]
-    fn advisories_flag_logs_secrets_and_empty_files() {
-        let dir = std::env::current_dir()
-            .unwrap()
-            .join("target/validate-notes");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let env_file = dir.join(".env");
-        std::fs::write(&env_file, b"TOKEN=x").unwrap();
-        let notes = advisories(&env_file, &std::fs::metadata(&env_file).unwrap());
-        assert!(notes.iter().any(|n| n.contains("secret-bearing")));
-
-        let log = dir.join("service.log");
-        std::fs::write(&log, b"").unwrap();
-        let notes = advisories(&log, &std::fs::metadata(&log).unwrap());
-        assert!(notes.iter().any(|n| n.contains("Rule 28")));
-        assert!(notes.iter().any(|n| n.contains("0 bytes")));
-    }
-
-    #[test]
-    fn git_inspection_is_never_fatal_outside_a_repository() {
-        let info = inspect_git(Path::new("/etc/hostname"));
-        assert!(info.repo_root.is_none());
-        assert!(info.check_ignore.contains("not inside a git repository"));
-    }
-}
-
 /// Proof that a read-only inspection happened, and what it found.
 ///
 /// This is Rule 32 as a type rather than as a convention (Q12). The struct has
@@ -687,4 +623,68 @@ pub fn authorize_payload_deletion(
         entries: entries.to_vec(),
         _sealed: (),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::laws::Law;
+
+    fn law_of(err: &Error) -> Law {
+        err.law().expect("expected a law-bearing refusal")
+    }
+
+    #[test]
+    fn resolve_flattens_dot_dot_without_touching_a_symlinked_leaf() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target/validate-tests");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("real.txt"), b"x").unwrap();
+        crate::platform::create_symlink(&dir.join("real.txt"), &dir.join("link.txt")).unwrap();
+
+        let resolved = resolve(&dir.join("sub/../link.txt")).unwrap();
+        assert_eq!(resolved, dir.join("link.txt"));
+        assert!(
+            std::fs::symlink_metadata(&resolved)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the leaf must stay a symlink so the law can refuse it"
+        );
+    }
+
+    #[test]
+    fn a_missing_parent_refuses_with_the_existence_law() {
+        let err = resolve(Path::new("/nonexistent-qshelf-dir/child")).unwrap_err();
+        assert_eq!(law_of(&err).id, laws::TARGET_MUST_EXIST.id);
+    }
+
+    #[test]
+    fn advisories_flag_logs_secrets_and_empty_files() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target/validate-notes");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let env_file = dir.join(".env");
+        std::fs::write(&env_file, b"TOKEN=x").unwrap();
+        let notes = advisories(&env_file, &std::fs::metadata(&env_file).unwrap());
+        assert!(notes.iter().any(|n| n.contains("secret-bearing")));
+
+        let log = dir.join("service.log");
+        std::fs::write(&log, b"").unwrap();
+        let notes = advisories(&log, &std::fs::metadata(&log).unwrap());
+        assert!(notes.iter().any(|n| n.contains("Rule 28")));
+        assert!(notes.iter().any(|n| n.contains("0 bytes")));
+    }
+
+    #[test]
+    fn git_inspection_is_never_fatal_outside_a_repository() {
+        let info = inspect_git(Path::new("/etc/hostname"));
+        assert!(info.repo_root.is_none());
+        assert!(info.check_ignore.contains("not inside a git repository"));
+    }
 }

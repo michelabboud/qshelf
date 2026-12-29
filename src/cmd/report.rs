@@ -126,7 +126,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             .as_ref()
             .map(|p| p.date.clone())
             .or_else(|| copy.name.get(..10).map(str::to_string));
-        if !when.as_deref().is_some_and(&in_window) {
+        if !when.as_deref().is_some_and(in_window) {
             continue;
         }
         items.push(ReportItem {
