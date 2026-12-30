@@ -702,26 +702,41 @@ impl Vault {
         // A pasted inventory key must never authorize a physical item.
         // Allow an explicit ./name or an exact path inside this vault
         // for legacy directories. Never redirect a path to another state.
-        let explicit_path = name.starts_with(INVENTORY_PREFIX) && requested != physical_key(&name);
-        if explicit_path
-            && !State::ALL
-                .iter()
-                .any(|&s| self.state_dir(s).join(&name) == Path::new(requested))
-        {
+        let exact = State::ALL
+            .iter()
+            .any(|&state| self.state_dir(state).join(&name) == Path::new(requested));
+        if name.starts_with(INVENTORY_PREFIX) && requested != physical_key(&name) && !exact {
             return Err(Error::refused_str(laws::ITEM_NAME_INVALID, name));
         }
+        let mut found = None;
         for state in State::ALL {
             let dir = self.state_dir(state).join(&name);
-            if explicit_path && dir != Path::new(requested) {
+            if exact && dir != Path::new(requested) {
                 continue;
             }
-            // A symlink is not an item, for the same reason it is not a
-            // quarantine target: it is not the thing it points at.
-            if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-                return Ok(Item { name, state, dir });
+            // Do not resolve an ambiguous short name by state order.
+            // An inaccessible state cannot establish uniqueness either.
+            match fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.is_dir() => {
+                    if found.is_some() {
+                        return Err(
+                            Error::refused_str(laws::ITEM_NAME_INVALID, name).with_detail(
+                                "multiple states match this name, use the exact item path",
+                            ),
+                        );
+                    }
+                    found = Some(Item {
+                        name: name.clone(),
+                        state,
+                        dir,
+                    });
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::io(format!("checking {}", dir.display()), e)),
             }
         }
-        Err(Error::refused_str(laws::ITEM_MUST_EXIST, name))
+        found.ok_or_else(|| Error::refused_str(laws::ITEM_MUST_EXIST, name))
     }
 
     /// Claim a fresh item directory under `inbox/`.

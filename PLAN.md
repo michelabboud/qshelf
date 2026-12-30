@@ -32,3 +32,10 @@ strict workspace Clippy passed on Linux with 0.5.10. On the live vault,
 doctor saw 1,105 rows for 1,105 items. Status reported 1,104 SQLite rows
 plus the separate database copy, zero unreadable entries and no Markdown
 drift. No vault edits were needed.
+
+Astra 7875 and Neon 7877 flagged ambiguous and stale legacy names.
+Three additional tests reproduced the failures on 325d3b3. The corrected
+workspace passed 366 tests and strict Clippy in a clean target directory.
+An earlier run shared build output with the failing baseline. Its results
+are excluded. A short lookup now refuses duplicate physical names, and a
+valid row survives repeated rebuilds beside an unreadable duplicate.

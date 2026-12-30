@@ -654,6 +654,8 @@ fn rebuild_observed(
         .map(|row| (row.item.clone(), row))
         .collect();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut readable = HashSet::new();
+    let mut unreadable = HashSet::new();
     let mut stats = RebuildStats::default();
 
     for state in State::ALL {
@@ -675,6 +677,7 @@ fn rebuild_observed(
                     && row.manifest_path == manifest_path.display().to_string()
             });
             if unchanged {
+                readable.insert(key);
                 stats.kept += 1;
                 continue;
             }
@@ -687,6 +690,7 @@ fn rebuild_observed(
                         &manifest_path,
                         stat,
                     ))?;
+                    readable.insert(key);
                     stats.refreshed += 1;
                 }
                 Err(e) => {
@@ -700,14 +704,19 @@ fn rebuild_observed(
                     {
                         continue;
                     }
-                    if existing.contains_key(&key) {
-                        ledger.forget(&key)?;
-                    }
                     stats.unreadable.push(format!("{key}: {e}"));
+                    unreadable.insert(key);
                 }
             }
         }
         after_scan(state);
+    }
+    // A damaged duplicate in a later state must not evict the good
+    // row just observed. Decide only after scanning all states.
+    for key in unreadable.difference(&readable) {
+        if existing.contains_key(key) {
+            ledger.forget(key)?;
+        }
     }
     for name in existing.keys() {
         // F10: an item moved from a not-yet-scanned state into an

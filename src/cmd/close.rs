@@ -55,7 +55,13 @@ pub fn hold(ctx: &Ctx, item_name: &str) -> Result<()> {
         },
     );
     ledger::record(&ctx.vault, &held.name, State::Held, &held.manifest_path());
-    println!("{}", style.green(&format!("qshelf restore {}", held.name)));
+    println!(
+        "{}",
+        style.green(&format!(
+            "qshelf restore {}",
+            crate::vault::physical_key(&held.name)
+        ))
+    );
     Ok(())
 }
 

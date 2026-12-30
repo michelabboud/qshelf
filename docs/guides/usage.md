@@ -839,3 +839,7 @@ Use `./@inventory:…` for a real legacy Unix item whose name begins with
 the reserved prefix. A bare inventory key always refers to a catalog
 entry. Doctor and status accept older unambiguous name rows. For
 collisions, identify each item with its distinct catalog key. See ADR 0017.
+
+If several states contain the same physical item name, a short name
+cannot identify a payload. Inspect both manifests before using the exact
+item directory path. Reindexing never resolves a physical name conflict.

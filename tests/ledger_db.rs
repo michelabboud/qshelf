@@ -713,3 +713,100 @@ fn legacy_directory_and_same_spelling_inventory_have_separate_identities() {
             .any(|l| l.contains(&format!(" · {key} · ")) && l.ends_with("held"))
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn duplicate_legacy_names_cannot_select_a_payload_by_lookup_order() {
+    let vault = TestVault::new("duplicate-legacy");
+    let key = "@inventory:held:old";
+    for (state, file) in [("held", "first.txt"), ("inbox", "second.txt")] {
+        vault.write(file, state);
+        vault.run(["put", file, "--reason", "legacy"]).assert_ok();
+        let name = vault.only_item("inbox");
+        std::fs::rename(vault.item_dir("inbox", &name), vault.item_dir(state, key)).unwrap();
+    }
+    vault.run(["reindex"]).assert_ok();
+    let escaped = format!("./{key}");
+    let result = vault.run([
+        "close",
+        &escaped,
+        "--outcome",
+        "deleted",
+        "--approved",
+        "Michel test only",
+    ]);
+    assert_eq!(result.code, 2, "{}", result.stderr);
+    assert!(result.stderr.contains("item-name-invalid"));
+    for (state, file) in [("held", "first.txt"), ("inbox", "second.txt")] {
+        assert_eq!(
+            std::fs::read_to_string(vault.item_dir(state, key).join("payload").join(file)).unwrap(),
+            state
+        );
+    }
+}
+
+#[test]
+fn unreadable_duplicate_cannot_erase_the_readable_item() {
+    let vault = TestVault::new("duplicate-unreadable");
+    vault.write("file.txt", "data");
+    vault
+        .run(["put", "file.txt", "--reason", "keep"])
+        .assert_ok();
+    let name = vault.only_item("inbox");
+    std::fs::create_dir_all(vault.item_dir("db", &name)).unwrap();
+    for _ in 0..3 {
+        let result = vault.run(["reindex"]);
+        assert!(
+            result
+                .assert_ok()
+                .stdout
+                .contains(&format!("unreadable {name}:"))
+        );
+        let ledger = qshelf::ledger::Ledger::open_readonly(&vault.root).unwrap();
+        let rows = ledger.all().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, "inbox");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_hold_emits_a_usable_restore_and_preserves_truncated_rows() {
+    let vault = TestVault::new("legacy-hold");
+    vault.write("first.txt", "keep");
+    vault
+        .run(["put", "first.txt", "--reason", "keep"])
+        .assert_ok();
+    let key = "@inventory:held:legacy";
+    let name = vault.only_item("inbox");
+    std::fs::rename(vault.item_dir("inbox", &name), vault.item_dir("inbox", key)).unwrap();
+    let truncated = format!("2026-12-30 · ./{key}");
+    let markdown = vault
+        .index()
+        .replace(&format!(" · {name} · "), &format!(" · {key} · "));
+    std::fs::write(
+        vault.root.join("INDEX.md"),
+        format!("{markdown}\n{truncated}\n"),
+    )
+    .unwrap();
+    let held = vault.run(["hold", &format!("./{key}")]);
+    let undo = held
+        .assert_ok()
+        .stdout
+        .lines()
+        .find_map(|s| s.strip_prefix("qshelf restore "))
+        .unwrap();
+    assert_eq!(undo, format!("./{key}"));
+    vault.run(["restore", undo]).assert_ok();
+    assert!(vault.index().lines().any(|l| l == truncated));
+    assert!(
+        vault
+            .index()
+            .lines()
+            .any(|l| l.contains(&format!(" · {key} · ")) && l.ends_with("restored"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(vault.work.join("first.txt")).unwrap(),
+        "keep"
+    );
+}

@@ -105,13 +105,25 @@ pub fn set_status(vault: &Vault, item: &str, status: &str) -> Result<bool> {
             }
         };
 
-        // Only the explicit physical spelling may update a legacy name
-        // that looks like a read-only inventory key.
-        let key = crate::vault::physical_key(item);
+        let mut key = crate::vault::physical_key(item);
+        // An old bare row is safe to update only when it cannot also
+        // denote a catalog inventory. Prefer the escaped row when present.
+        if key != item && !text.lines().any(|line| row_key(line) == Some(key.as_str())) {
+            let mut expected = ExpectedRows::default();
+            for state in crate::vault::State::ALL {
+                for entry in vault.items_in(state)? {
+                    let (id, path) = entry.index_source();
+                    expected.manifest(&id, &path);
+                }
+            }
+            if expected.resolve(item) == Some(key.as_str()) {
+                key = item.to_owned();
+            }
+        }
         let mut found = false;
         let mut out = String::with_capacity(text.len());
         for line in text.lines() {
-            if is_row(line) && line.split(SEP).nth(1) == Some(key.as_str()) {
+            if row_key(line) == Some(key.as_str()) {
                 found = true;
                 out.push_str(&replace_status(line, status));
             } else {
@@ -142,6 +154,18 @@ fn is_row(line: &str) -> bool {
                 b.is_ascii_digit()
             }
         })
+}
+
+// A status update needs all five fields. Never replace the last
+// surviving field of a truncated row.
+fn row_key(line: &str) -> Option<&str> {
+    if !is_row(line) {
+        return None;
+    }
+    let mut fields = line.split(SEP);
+    let key = fields.nth(1)?.trim();
+    fields.nth(2)?;
+    Some(key)
 }
 
 /// Replace the last `·`-separated field of a row.
@@ -241,6 +265,14 @@ impl ExpectedRows {
         self.count
     }
 
+    fn resolve<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        if self.keys.contains(name) {
+            Some(name)
+        } else {
+            self.aliases.get(name)?.as_deref()
+        }
+    }
+
     pub(crate) fn drifts(&self, rows: &[String]) -> bool {
         if self.keys.len() != self.count || rows.len() != self.count {
             return true;
@@ -252,11 +284,7 @@ impl ExpectedRows {
             };
             // A canonical row wins over any legacy spelling. Never use
             // a duplicate row to stand in for a missing inventory.
-            let key = if self.keys.contains(name) {
-                name
-            } else if let Some(Some(key)) = self.aliases.get(name) {
-                key
-            } else {
+            let Some(key) = self.resolve(name) else {
                 return true;
             };
             if !remaining.remove(key) {
