@@ -94,3 +94,9 @@ an error classification gap. Only defer a missing manifest when its
 directory has also vanished. Parse and permission failures remain
 reportable and eligible for snapshot-checked removal, even after
 another move. Clear the retry marker when the retry budget is spent.
+
+Astra 7914 identified an independent retry condition. If a failed read
+is followed by a directory move, recheck the key once regardless of
+the read error. Only suppress the missing-file diagnostic. A real
+permission or parse failure remains visible and is never by itself
+grounds to defer deletion on the final pass.

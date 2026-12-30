@@ -671,12 +671,26 @@ fn rebuild_observed(
     rebuild_with_recheck(vault, ledger, after_scan, &mut |_| {})
 }
 
-// A parse failure or denied read is evidence even if the directory
-// moves later. Only a missing file in a vanished item indicates a race.
-fn missing_during_move(error: &Error, directory: &Path) -> bool {
-    matches!(error, Error::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound)
-        && matches!(std::fs::symlink_metadata(directory),
+// A vanished directory warrants another lookup, regardless of how
+// the read failed. Only a missing file explains away the read error.
+#[derive(Debug, PartialEq, Eq)]
+enum RecheckFailure {
+    MissingDuringMove,
+    UnreadableDuringMove,
+    Unreadable,
+}
+
+fn recheck_failure(error: &Error, directory: &Path) -> RecheckFailure {
+    if !matches!(std::fs::symlink_metadata(directory),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return RecheckFailure::Unreadable;
+    }
+    if matches!(error, Error::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound) {
+        RecheckFailure::MissingDuringMove
+    } else {
+        RecheckFailure::UnreadableDuringMove
+    }
 }
 
 fn rebuild_with_recheck(
@@ -778,10 +792,12 @@ fn rebuild_with_recheck(
                         retry.remove(&key);
                     }
                     Err(error) => {
-                        if missing_during_move(&error, &item.dir) {
-                            if attempt == 0 {
-                                retry.insert(key);
-                            } else {
+                        let failure = recheck_failure(&error, &item.dir);
+                        if attempt == 0 && failure != RecheckFailure::Unreadable {
+                            retry.insert(key.clone());
+                        }
+                        if failure == RecheckFailure::MissingDuringMove {
+                            if attempt == 1 {
                                 pending.remove(key.as_str());
                                 retry.remove(&key);
                             }
@@ -959,7 +975,7 @@ mod tests {
         std::fs::create_dir(&item).unwrap();
         let path = item.join("MANIFEST.md");
         let missing = Manifest::load(&path).unwrap_err();
-        assert!(!missing_during_move(&missing, &item));
+        assert_eq!(recheck_failure(&missing, &item), RecheckFailure::Unreadable);
         std::fs::write(&path, "damaged").unwrap();
         let damaged = Manifest::load(&path).unwrap_err();
         std::fs::rename(&item, vault.state_dir(State::Inbox).join("moving")).unwrap();
@@ -967,9 +983,18 @@ mod tests {
             "reading manifest",
             std::io::ErrorKind::PermissionDenied.into(),
         );
-        assert!(!missing_during_move(&damaged, &item));
-        assert!(!missing_during_move(&denied, &item));
-        assert!(missing_during_move(&missing, &item));
+        assert_eq!(
+            recheck_failure(&damaged, &item),
+            RecheckFailure::UnreadableDuringMove
+        );
+        assert_eq!(
+            recheck_failure(&denied, &item),
+            RecheckFailure::UnreadableDuringMove
+        );
+        assert_eq!(
+            recheck_failure(&missing, &item),
+            RecheckFailure::MissingDuringMove
+        );
         std::fs::remove_dir_all(vault.root()).unwrap();
     }
 
