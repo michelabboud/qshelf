@@ -819,19 +819,31 @@ fn copy_one(src: &Path, dest: &Path, stack: &mut Vec<CopyTask>) -> Result<()> {
     // Extended attributes before the mode: setting user xattrs needs write
     // permission, which a recorded 0400 would take away.
     carry_xattrs(src, dest);
-    if let Ok(extras) = crate::platform::extras_of(src) {
-        if let Some(links) = extras.hard_links {
+    // These warnings must survive independent ACL and xattr read errors.
+    #[cfg(unix)]
+    let (hard_links, sparse) = crate::platform::file_layout(&meta);
+    #[cfg(windows)]
+    let (hard_links, sparse) = match crate::platform::extras_of(src) {
+        Ok(extras) => (extras.hard_links, extras.sparse),
+        Err(error) => {
             eprintln!(
-                "warning: {} had {links} hard links; the copy across filesystems is a separate file",
+                "warning: could not check hard links or sparseness of {} ({error})",
                 src.display()
             );
+            (None, false)
         }
-        if extras.sparse {
-            eprintln!(
-                "warning: {} is sparse; the copy across filesystems is written in full",
-                src.display()
-            );
-        }
+    };
+    if let Some(links) = hard_links {
+        eprintln!(
+            "warning: {} had {links} hard links; the copy across filesystems is a separate file",
+            src.display()
+        );
+    }
+    if sparse {
+        eprintln!(
+            "warning: {} is sparse; the copy across filesystems is written in full",
+            src.display()
+        );
     }
     crate::platform::restore_mode_path(dest, &crate::platform::portable_mode_of(&meta))
         .ctx(format!("restoring the mode of {}", dest.display()))?;

@@ -105,22 +105,13 @@ pub fn set_status(vault: &Vault, item: &str, status: &str) -> Result<bool> {
             }
         };
 
-        let needle = format!("{SEP}{item}{SEP}");
+        // Only the explicit physical spelling may update a legacy name
+        // that looks like a read-only inventory key.
+        let key = crate::vault::physical_key(item);
         let mut found = false;
         let mut out = String::with_capacity(text.len());
         for line in text.lines() {
-            // `is_row` narrows this to genuine ledger rows, so hand-written
-            // prose in the ledger is never rewritten.
-            //
-            // L7, corrected: this does NOT protect a row whose original path
-            // embeds ` · <some-item> · ` — such a row IS a row, so `is_row` is
-            // true for it and its trailing field is still rewritten. The
-            // previous comment claimed a guarantee that was never there. The
-            // residual case needs an adversarial filename to bite, INDEX.md is
-            // the map rather than the truth, and `put` now encodes the path
-            // into the row — so the separator can no longer arrive from a file
-            // name at all. Documented rather than claimed.
-            if is_row(line) && line.contains(&needle) {
+            if is_row(line) && line.split(SEP).nth(1) == Some(key.as_str()) {
                 found = true;
                 out.push_str(&replace_status(line, status));
             } else {
@@ -209,6 +200,70 @@ pub fn rows(vault: &Vault) -> Result<Vec<String>> {
             format!("reading {}", path.display()),
             e,
         )),
+    }
+}
+
+/// The SQLite index always has one canonical key per item. Markdown
+/// can predate a hand-written inventory and still name its physical
+/// directory. Accept that spelling only for an unambiguous match.
+#[derive(Default)]
+pub(crate) struct ExpectedRows {
+    keys: std::collections::HashSet<String>,
+    aliases: std::collections::HashMap<String, Option<String>>,
+    count: usize,
+}
+
+impl ExpectedRows {
+    pub(crate) fn manifest(&mut self, key: &str, path: &Path) {
+        if !path.exists() {
+            return;
+        }
+        self.add(key.to_owned());
+        if let Some(name) = path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            && name != key
+        {
+            self.aliases
+                .entry(name.to_owned())
+                .and_modify(|target| *target = None)
+                .or_insert_with(|| Some(key.to_owned()));
+        }
+    }
+
+    pub(crate) fn add(&mut self, key: String) {
+        self.keys.insert(key);
+        self.count += 1;
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.count
+    }
+
+    pub(crate) fn drifts(&self, rows: &[String]) -> bool {
+        if self.keys.len() != self.count || rows.len() != self.count {
+            return true;
+        }
+        let mut remaining = self.keys.clone();
+        for row in rows {
+            let Some(name) = row.split(SEP).nth(1).map(str::trim) else {
+                return true;
+            };
+            // A canonical row wins over any legacy spelling. Never use
+            // a duplicate row to stand in for a missing inventory.
+            let key = if self.keys.contains(name) {
+                name
+            } else if let Some(Some(key)) = self.aliases.get(name) {
+                key
+            } else {
+                return true;
+            };
+            if !remaining.remove(key) {
+                return true;
+            }
+        }
+        false
     }
 }
 

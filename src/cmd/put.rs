@@ -293,14 +293,22 @@ fn capture_entry_meta(
             );
             None
         });
-        let extras = crate::platform::extras_of(&path).unwrap_or_else(|e| {
+        let (extras, acl_error) =
+            crate::platform::extras_with_acl_status(&path).unwrap_or_else(|e| {
+                eprintln!(
+                    "{} the extended metadata of {} could not be read ({e}); it is not recorded",
+                    ctx.style.yellow("warning:"),
+                    path.display()
+                );
+                Default::default()
+            });
+        if let Some(error) = acl_error {
             eprintln!(
-                "{} the extended metadata of {} could not be read ({e}); it is not recorded",
+                "{} the ACL of {} could not be checked ({error}). Its presence is unknown in the manifest",
                 ctx.style.yellow("warning:"),
                 path.display()
             );
-            Default::default()
-        });
+        }
         if security.is_some() || !extras.is_empty() {
             out.push(manifest::EntryMeta {
                 rel: entry.rel.clone(),

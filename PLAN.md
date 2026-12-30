@@ -10,3 +10,25 @@ Approved 2026-12-29. Baseline 16fe752.
    restore destination. Validate the procedure on isolated fixtures.
 3. Run workspace tests and strict linting. Independently review the changes
    and verify the checkpoint before publishing binaries and registry packages.
+
+## Review corrections for 0.5.10
+
+Approved 2026-12-30. Baseline a409b92. Review inputs are Astra 7863
+and Neon 7870.
+
+1. Align doctor, status and reindex on inventory identity, including
+   same-name items, unreadable manifests, legacy names and stale rows.
+   Test that an inventory cannot authorize restore or deletion.
+2. Classify FUSE block subtypes consistently. Keep real filesystem
+   protections in tests. Preserve metadata on macOS ACL query failures
+   and surface uncertainty without treating missing paths as empty ACLs.
+3. Validate on fixtures and read the live ledger without modifying it.
+   Review the pinned changes independently. Run workspace and platform
+   checks, publish the corrected crates and GitHub binaries after checks,
+   verify downloads and clean up temporary builds.
+
+The three new inventory cases failed against 0.5.9. All 363 tests and
+strict workspace Clippy passed on Linux with 0.5.10. On the live vault,
+doctor saw 1,105 rows for 1,105 items. Status reported 1,104 SQLite rows
+plus the separate database copy, zero unreadable entries and no Markdown
+drift. No vault edits were needed.

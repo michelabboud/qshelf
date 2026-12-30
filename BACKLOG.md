@@ -1,5 +1,9 @@
 # Backlog
 
+## Review corrections on 2026-12-30
+
+0.5.10 addresses the catalog identity, drift, mount classification and ACL reporting findings. See ADRs 0017 and 0018.
+
 ## Disposition on 2026-12-29
 
 1. The usage guide covers creation-only refusal and RAM-backed roots.

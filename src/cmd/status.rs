@@ -139,18 +139,15 @@ pub fn run(ctx: &Ctx, json: bool, disk: bool) -> Result<()> {
     // Only manifest-bearing dirs count as disk items here — a stray
     // directory without a manifest can never gain an INDEX row, so
     // counting it would raise a DRIFT alarm `reindex` cannot clear.
-    let disk_manifest_names: std::collections::HashSet<String> = on_disk
-        .iter()
-        .filter(|(_, path)| path.exists())
-        .map(|(name, _)| name.clone())
-        .collect();
-    // Expected INDEX rows: one per manifest-bearing item plus one per
-    // published db copy. Staging leftovers of an interrupted `qshelf db`
-    // never got a row and never will, so they are not drift (M5) — they
-    // are named on their own line below instead.
-    let mut expected_index_names = disk_manifest_names.clone();
-    expected_index_names.extend(db_listing.copies.iter().map(|c| c.name.clone()));
-    let index_md_drift = index::drifts(&index_rows, &expected_index_names);
+    let mut expected_index_names = index::ExpectedRows::default();
+    for (key, path) in &on_disk {
+        expected_index_names.manifest(key, path);
+    }
+    // Published database copies also have rows. Staging leftovers do not.
+    for copy in &db_listing.copies {
+        expected_index_names.add(copy.name.clone());
+    }
+    let index_md_drift = expected_index_names.drifts(&index_rows);
 
     let db_path = ctx.vault.root().join(crate::ledger::FILE_NAME);
     let index_state = derived_index_state(ctx, &db_path, &on_disk);

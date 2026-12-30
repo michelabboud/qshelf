@@ -530,3 +530,186 @@ fn held_inventory_is_bound_to_original_notes_and_never_authorizes_a_restore() {
             .contains("index: 2 rows · in step")
     );
 }
+
+/// The inventory has all the fields and hashes needed to restore a real
+/// payload. Only the authority boundary should prevent that operation.
+fn held_with_inventory(vault: &TestVault) -> String {
+    vault.write("manual.txt", "preserve");
+    vault
+        .run(["put", "manual.txt", "--reason", "manual inventory"])
+        .assert_ok();
+    let name = vault.only_item("inbox");
+    vault.run(["hold", &name]).assert_ok();
+    let dir = vault.item_dir("held", &name);
+    let manifest = vault.manifest("held", &name);
+    let notes = dir.join("MANIFEST.md");
+    std::fs::write(&notes, "Restore by hand only").unwrap();
+    let digest = qshelf::hash::sha256_file(&notes).unwrap();
+    std::fs::write(
+        dir.join("INVENTORY.md"),
+        format!("# qshelf inventory {digest}\n{manifest}"),
+    )
+    .unwrap();
+    vault.run(["reindex"]).assert_ok();
+    name
+}
+
+fn assert_markdown_drift(vault: &TestVault, drift: bool) {
+    let status = vault.run(["status", "--json"]);
+    status.assert_ok();
+    assert!(
+        status
+            .stdout
+            .contains(&format!("\"index_md_drift\":{drift}")),
+        "{}",
+        status.stdout
+    );
+    let doctor = vault.run(["doctor", "--json"]);
+    let level = if drift { "warn" } else { "pass" };
+    assert!(
+        doctor.stdout.contains(&format!(
+            "\"name\":\"INDEX.md drift\",\"level\":\"{level}\""
+        )),
+        "{}",
+        doctor.stdout
+    );
+}
+
+#[test]
+fn inventory_accepts_unambiguous_old_and_new_markdown_rows_but_never_authorizes_operations() {
+    let vault = TestVault::new("inventory-authority");
+    let name = held_with_inventory(&vault);
+    let key = format!("@inventory:held:{name}");
+    let path = vault.root.join("INDEX.md");
+    let old = vault.index();
+    assert_markdown_drift(&vault, false);
+    let updated = old.replace(&format!(" · {name} · "), &format!(" · {key} · "));
+    assert_ne!(updated, old);
+    std::fs::write(&path, &updated).unwrap();
+    assert_markdown_drift(&vault, false);
+    let dir = vault.item_dir("held", &name);
+    let payload = dir.join("payload");
+    let inventory = qshelf::manifest::Manifest::load(&dir.join("INVENTORY.md")).unwrap();
+    qshelf::movefs::verify_entries(
+        &inventory.entries,
+        &qshelf::hash::describe_payload_dir(&payload).unwrap(),
+        qshelf::laws::PAYLOAD_INTEGRITY,
+    )
+    .unwrap();
+    assert!(!std::path::Path::new(&inventory.original_path).exists());
+    for (needle, code, reason) in [
+        (name.as_str(), 1, "has no `original path:` line"),
+        (key.as_str(), 2, "item-name-invalid"),
+    ] {
+        for out in [
+            vault.run(["restore", needle]),
+            vault.run([
+                "close",
+                needle,
+                "--outcome",
+                "deleted",
+                "--approved",
+                "Michel test only",
+            ]),
+        ] {
+            assert_eq!(out.code, code, "{}", out.stderr);
+            assert!(out.stderr.contains(reason), "{}", out.stderr);
+        }
+    }
+    assert_eq!(vault.manifest("held", &name), "Restore by hand only");
+    assert_eq!(
+        std::fs::read_to_string(payload.join("manual.txt")).unwrap(),
+        "preserve"
+    );
+    assert!(!vault.work.join("manual.txt").exists());
+    assert_eq!(vault.index(), updated);
+    std::fs::write(path, format!("{old}\n{updated}")).unwrap();
+    assert_markdown_drift(&vault, true);
+}
+
+#[test]
+fn unreadable_db_is_not_a_move_to_a_same_named_held_inventory() {
+    let vault = TestVault::new("inventory-unreadable-db");
+    let name = held_with_inventory(&vault);
+    let db_item = vault.item_dir("db", &name);
+    std::fs::create_dir_all(&db_item).unwrap();
+    let manifest = db_item.join("MANIFEST.md");
+    std::fs::write(&manifest, "- original path: /old\n").unwrap();
+    vault.run(["reindex"]).assert_ok();
+    assert!(
+        vault
+            .run(["status"])
+            .stdout
+            .contains("index: 2 rows · in step")
+    );
+    std::fs::write(&manifest, "lost provenance").unwrap();
+    for _ in 0..2 {
+        let out = vault.run(["reindex"]);
+        out.assert_ok();
+        assert!(
+            out.stdout.contains(&format!("unreadable {name}:")),
+            "{}",
+            out.stdout
+        );
+        let ledger = qshelf::ledger::Ledger::open_readonly(&vault.root).unwrap();
+        let rows = ledger.all().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].item, format!("@inventory:held:{name}"));
+        assert!(vault.run(["status"]).stdout.contains("1 unreadable"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_directory_and_same_spelling_inventory_have_separate_identities() {
+    let vault = TestVault::new("inventory-prefix-collision");
+    let name = held_with_inventory(&vault);
+    let key = format!("@inventory:held:{name}");
+    vault.write("legacy.txt", "real item");
+    vault
+        .run(["put", "legacy.txt", "--reason", "legacy name"])
+        .assert_ok();
+    let legacy = vault.only_item("inbox");
+    std::fs::rename(
+        vault.item_dir("inbox", &legacy),
+        vault.item_dir("inbox", &key),
+    )
+    .unwrap();
+    let escaped = format!("./{key}");
+    let markdown = vault
+        .index()
+        .replace(&format!(" · {name} · "), &format!(" · {key} · "))
+        .replace(&format!(" · {legacy} · "), &format!(" · {escaped} · "));
+    std::fs::write(vault.root.join("INDEX.md"), markdown).unwrap();
+    vault.run(["reindex"]).assert_ok();
+    assert_markdown_drift(&vault, false);
+    assert!(
+        vault
+            .run(["status"])
+            .stdout
+            .contains("index: 2 rows · in step")
+    );
+    let blocked = vault.run(["restore", &key]);
+    assert_eq!(blocked.code, 2, "{}", blocked.stderr);
+    assert!(blocked.stderr.contains("item-name-invalid"));
+    assert!(!vault.work.join("legacy.txt").exists());
+    vault.run(["restore", &escaped]).assert_ok();
+    assert_eq!(
+        std::fs::read_to_string(vault.work.join("legacy.txt")).unwrap(),
+        "real item"
+    );
+    assert_eq!(vault.manifest("held", &name), "Restore by hand only");
+    assert!(
+        vault
+            .run(["status"])
+            .stdout
+            .contains("index: 2 rows · in step")
+    );
+    assert_markdown_drift(&vault, false);
+    assert!(
+        vault
+            .index()
+            .lines()
+            .any(|l| l.contains(&format!(" · {key} · ")) && l.ends_with("held"))
+    );
+}

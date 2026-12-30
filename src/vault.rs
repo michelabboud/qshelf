@@ -133,6 +133,19 @@ pub struct Item {
     pub dir: PathBuf,
 }
 
+const INVENTORY_PREFIX: &str = "@inventory:";
+
+/// A legacy Unix directory can have the exact spelling of an inventory
+/// key. Give that physical item an explicit, pasteable form. The slash
+/// can never be part of a basename, so this encoding is injective.
+pub(crate) fn physical_key(name: &str) -> String {
+    if name.starts_with(INVENTORY_PREFIX) {
+        format!("./{name}")
+    } else {
+        name.to_owned()
+    }
+}
+
 impl Item {
     pub fn manifest_path(&self) -> PathBuf {
         self.dir.join("MANIFEST.md")
@@ -160,11 +173,11 @@ impl Item {
             && text.lines().next() == Some(format!("# qshelf inventory {hash}").as_str())
         {
             return (
-                format!("@inventory:{}:{}", self.state.dir_name(), self.name),
+                format!("{INVENTORY_PREFIX}{}:{}", self.state.dir_name(), self.name),
                 inventory,
             );
         }
-        (self.name.clone(), original)
+        (physical_key(&self.name), original)
     }
 
     pub fn payload_dir(&self) -> PathBuf {
@@ -674,25 +687,34 @@ impl Vault {
     /// Accepts a bare name (`2026-08-15_repo_task_01`) or anything ending in
     /// one, so an operator can paste a path straight out of a `list` line.
     pub fn find_item(&self, needle: &str) -> Result<Item> {
-        let name = needle.trim_end_matches('/');
-        let name = Path::new(name)
+        let requested = needle.trim_end_matches('/');
+        let name = Path::new(requested)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| name.to_string());
+            .unwrap_or_else(|| requested.to_owned());
         // `Path::new("..").file_name()` is None, so the fallback above would
         // otherwise hand back the literal `..` — and `inbox/..` IS a directory,
         // which would make the vault root itself look like an item to every
         // verb including the deleting one.
-        if name.starts_with("@inventory:")
-            || name.is_empty()
-            || name == "."
-            || name == ".."
-            || name.contains('/')
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            return Err(Error::refused_str(laws::ITEM_NAME_INVALID, name));
+        }
+        // A pasted inventory key must never authorize a physical item.
+        // Allow an explicit ./name or an exact path inside this vault
+        // for legacy directories. Never redirect a path to another state.
+        let explicit_path = name.starts_with(INVENTORY_PREFIX) && requested != physical_key(&name);
+        if explicit_path
+            && !State::ALL
+                .iter()
+                .any(|&s| self.state_dir(s).join(&name) == Path::new(requested))
         {
             return Err(Error::refused_str(laws::ITEM_NAME_INVALID, name));
         }
         for state in State::ALL {
             let dir = self.state_dir(state).join(&name);
+            if explicit_path && dir != Path::new(requested) {
+                continue;
+            }
             // A symlink is not an item, for the same reason it is not a
             // quarantine target: it is not the thing it points at.
             if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {

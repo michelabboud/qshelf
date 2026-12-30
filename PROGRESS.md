@@ -2,7 +2,9 @@
 
 **Resumed, 2026-12-09:** the macOS pause (2026-10-03, Michel: "pause the macos version for now") was lifted at Michel's word in the 2026-12-09 backlog approval ("all approved please go ahead"). [Report 0006](docs/reports/0006-macos-concurrency-open-finding.md) is resolved: lead 1 confirmed in CI logs and fixed in the harness, lead 2 refuted by the lanes passing, and the follow-on platform assumptions (temp_dir-as-/tmp, non-UTF-8 creation, /var canonicalization, the `mode_t` compile) fixed as measured. The macOS CI jobs are green, debug and release.
 
-**Current version:** 0.5.9 (2026-12-29) covers opaque mounts, manual recovery inventories and directory flush regression tests. See ADRs 0015 and 0016.
+**Current version** 0.5.10 (2026-12-30). See [catalog identities](docs/adr/0017-catalog-identity.md) and [platform metadata](docs/adr/0018-platform-metadata.md).
+
+**Previous:** 0.5.9 (2026-12-29) covers opaque mounts, manual recovery inventories and directory flush regression tests. See ADRs 0015 and 0016.
 
 **Previous:** 0.5.8 (2026-12-29) addresses Rust 1.101 lint failures in CI run 52496122465.
 

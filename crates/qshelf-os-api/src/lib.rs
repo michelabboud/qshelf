@@ -229,6 +229,16 @@ pub fn is_fat_family(fs_name: &str) -> bool {
     )
 }
 
+/// Block-backed FUSE types may carry a driver subtype. The driver name
+/// alone does not establish the filesystem stored on the device.
+pub fn is_fuse_block(fs_name: &str) -> bool {
+    fs_name
+        .trim()
+        .split('.')
+        .next()
+        .is_some_and(|base| base.eq_ignore_ascii_case("fuseblk"))
+}
+
 /// Whether a filesystem type name is held in memory: its contents are
 /// gone at the next reboot, so a vault — the only copy of what it holds —
 /// must not be created there.
@@ -296,6 +306,16 @@ mod fat_family_tests {
 #[cfg(test)]
 mod fs_class_tests {
     use super::*;
+
+    #[test]
+    fn fuse_block_driver_subtypes_are_distinct_from_network_fuse() {
+        for name in ["fuseblk", " FUSEBLK.NTFS ", "fuseblk.exfat"] {
+            assert!(is_fuse_block(name));
+        }
+        for name in ["fuse.sshfs", "fuseblkx", "ntfs"] {
+            assert!(!is_fuse_block(name));
+        }
+    }
 
     #[test]
     fn ram_backed_filesystems_are_named() {

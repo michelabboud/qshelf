@@ -897,7 +897,7 @@ fn mount_type_with_udev(
         }
     }
     let (_, fs, dev) = best?;
-    if fs == "fuseblk"
+    if qshelf_os_api::is_fuse_block(&fs)
         && let Some((major, minor)) = dev.split_once(':')
         && let (Ok(major), Ok(minor)) = (major.parse::<u32>(), minor.parse::<u32>())
         && major != 0
@@ -1350,17 +1350,20 @@ pub fn has_extended_acl(path: &Path) -> io::Result<bool> {
         fn acl_free(acl: *mut c_void) -> c_int;
     }
 
-    let path = CString::new(path.as_os_str().as_bytes())
+    let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
-    // SAFETY: path remains a live C string for the call. Darwin returns
+    // SAFETY: c_path remains a live C string for the call. Darwin returns
     // either a null pointer or an ACL that the caller releases once.
-    let acl = unsafe { acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED) };
+    let acl = unsafe { acl_get_link_np(c_path.as_ptr(), ACL_TYPE_EXTENDED) };
     if acl.is_null() {
         let err = io::Error::last_os_error();
         // A missing FILESEC_ACL property is ENOENT. Filesystems without
         // support for extended security have no ACL to report either.
         return match err.raw_os_error() {
-            Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP) => Ok(false),
+            // A missing leaf also returns ENOENT. Distinguish it with a
+            // no-follow stat, including when the leaf is a dangling link.
+            Some(libc::ENOENT) => std::fs::symlink_metadata(path).map(|_| false),
+            Some(libc::ENOTSUP | libc::EOPNOTSUPP) => Ok(false),
             _ => Err(err),
         };
     }
@@ -1384,25 +1387,58 @@ pub fn has_extended_acl(path: &Path) -> io::Result<bool> {
 /// What a byte copy would not carry for `path`: xattrs, an ACL, extra
 /// hard links, sparseness. Never follows a final symlink.
 pub fn extras_of(path: &Path) -> io::Result<EntryExtras> {
+    let (extras, uncertainty) = extras_with_acl_status(path)?;
+    match uncertainty {
+        Some(error) => Err(error),
+        None => Ok(extras),
+    }
+}
+
+/// A separate ACL probe can fail after we have already read the xattrs
+/// and file layout. In that case the second value is the probe error,
+/// and the ACL bit in the partial record is unknown. Callers must report it.
+pub fn extras_with_acl_status(path: &Path) -> io::Result<(EntryExtras, Option<io::Error>)> {
     let meta = std::fs::symlink_metadata(path)?;
     let xattrs = xattr_names(path)?;
     #[cfg(target_os = "macos")]
-    let acl = has_extended_acl(path)?;
+    let acl = has_extended_acl(path);
     // Linux stores POSIX ACLs as these two xattrs.
     #[cfg(not(target_os = "macos"))]
-    let acl = xattrs
+    let acl = Ok(xattrs
         .iter()
-        .any(|n| n == "system.posix_acl_access" || n == "system.posix_acl_default");
+        .any(|n| n == "system.posix_acl_access" || n == "system.posix_acl_default"));
+    Ok(combine_extras(&meta, xattrs, acl))
+}
+
+fn combine_extras(
+    meta: &std::fs::Metadata,
+    xattrs: Vec<String>,
+    acl: io::Result<bool>,
+) -> (EntryExtras, Option<io::Error>) {
+    let (acl, uncertainty) = match acl {
+        Ok(present) => (present, None),
+        Err(error) => (false, Some(error)),
+    };
+    let (hard_links, sparse) = file_layout(meta);
+    (
+        EntryExtras {
+            xattrs,
+            acl,
+            hard_links,
+            sparse,
+        },
+        uncertainty,
+    )
+}
+
+/// Information available from a no-follow stat alone. A cross-device copy
+/// can report these losses even when neither xattrs nor ACLs are readable.
+pub fn file_layout(meta: &std::fs::Metadata) -> (Option<u64>, bool) {
     let is_file = meta.file_type().is_file();
     let hard_links = (is_file && meta.nlink() > 1).then_some(meta.nlink());
     // st_blocks is in 512-byte units on every Unix qshelf supports.
     let sparse = is_file && meta.blocks().saturating_mul(512) < meta.size();
-    Ok(EntryExtras {
-        xattrs,
-        acl,
-        hard_links,
-        sparse,
-    })
+    (hard_links, sparse)
 }
 
 /// Copy every extended attribute of `src` onto `dst` (neither followed if
@@ -1849,6 +1885,49 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_absent_path_is_not_an_empty_acl() {
+        let dir = scratch("missing-acl");
+        let path = dir.join("missing");
+        assert_eq!(
+            has_extended_acl(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        std::fs::write(&path, b"x").unwrap();
+        // A test parent may supply inherited rules. Strip them on this fixture only.
+        assert!(
+            std::process::Command::new("/bin/chmod")
+                .arg("-N")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(!has_extended_acl(&path).unwrap());
+    }
+
+    #[test]
+    fn acl_failure_preserves_independent_metadata_and_reports_uncertainty() {
+        let dir = scratch("acl-failure");
+        let src = dir.join("src");
+        let file = std::fs::File::create_new(&src).unwrap();
+        file.set_len(1 << 20).unwrap();
+        std::fs::hard_link(&src, dir.join("linked")).unwrap();
+        let meta = file.metadata().unwrap();
+        let (extras, uncertainty) = combine_extras(
+            &meta,
+            vec!["user.comment".into()],
+            Err(io::ErrorKind::PermissionDenied.into()),
+        );
+        assert_eq!(uncertainty.unwrap().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(extras.xattrs, ["user.comment"]);
+        assert_eq!(extras.hard_links, Some(2));
+        // Some filesystems allocate the entire file on set_len. The
+        // independent observation must survive either way.
+        assert_eq!(extras.sparse, extras_of(&src).unwrap().sparse);
+    }
+
     #[test]
     fn hard_links_are_reported_as_extras() {
         let dir = scratch("links");
@@ -2043,6 +2122,18 @@ garbage line with too few fields
             });
             assert_eq!(kind.as_deref(), Some(expected));
         }
+    }
+
+    #[test]
+    fn fuse_block_subtypes_still_consult_the_selected_device() {
+        let mounts = "21 20 8:7 / /usb rw - fuseblk.ntfs /dev/sda7 rw";
+        let kind = super::mount_type_with_udev(mounts, "/usb/vault", |major, minor| {
+            assert_eq!((major, minor), (8, 7));
+            Some("E:ID_FS_TYPE=exfat\n".into())
+        });
+        assert_eq!(kind.as_deref(), Some("exfat"));
+        let unknown = super::mount_type_with_udev(mounts, "/usb/vault", |_, _| None);
+        assert_eq!(unknown.as_deref(), Some("fuseblk.ntfs"));
     }
 
     #[test]

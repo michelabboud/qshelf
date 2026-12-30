@@ -27,10 +27,15 @@ pub use qshelf_os_api::{
 /// driver name. WSL reports Windows drives as drvfs or 9p with a drvfs
 /// tag. The Linux probe normalizes the latter before this check.
 pub(crate) fn opaque_local_volume(name: &str) -> bool {
-    matches!(
-        name.trim().to_ascii_lowercase().as_str(),
-        "drvfs" | "fuseblk"
-    )
+    name.trim().eq_ignore_ascii_case("drvfs") || qshelf_os_api::is_fuse_block(name)
+}
+
+// Windows reads the DACL with capture_security, outside extras_of.
+#[cfg(windows)]
+pub(crate) fn extras_with_acl_status(
+    path: &std::path::Path,
+) -> std::io::Result<(EntryExtras, Option<std::io::Error>)> {
+    extras_of(path).map(|extras| (extras, None))
 }
 
 // Platform hooks implemented by the Unix and Windows crates:

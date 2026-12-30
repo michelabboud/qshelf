@@ -23,6 +23,11 @@ a new one, and the old record stays as history.
 | [0011](0011-vault-filesystem-law-binds-creation.md) | The vault filesystem law binds creation, not every open | Accepted | 2026-12-10 |
 | [0012](0012-mode-is-metadata-not-integrity.md) | A file's mode is metadata to restore, not part of the integrity gate | Accepted | 2026-12-10 |
 | [0013](0013-windows-acts-through-held-handles.md) | Windows deletes, secures and renames through held handles | Accepted (supersedes part of 0009) | 2026-12-10 |
+| [0014](0014-retention.md) | Rolling inbox retention | Accepted | 2026-12-29 |
+| [0015](0015-manual-inventory.md) | Manual inventory | Amended by 0017 | 2026-12-29 |
+| [0016](0016-opaque-local-mounts.md) | Opaque mounts | Extended by 0018 | 2026-12-29 |
+| [0017](0017-catalog-identity.md) | Catalog identity | Accepted | 2026-12-30 |
+| [0018](0018-platform-metadata.md) | Platform metadata | Accepted | 2026-12-30 |
 
 ## Format
 

@@ -693,7 +693,11 @@ fn rebuild_observed(
                     // F10: an item a concurrent lane moved mid-read fails
                     // to load from where we found it; it is not unreadable,
                     // it is elsewhere. Only forget what is really gone.
-                    if vault.find_item(&key).is_ok_and(|now| now.state != state) {
+                    if matches!(std::fs::symlink_metadata(&item.dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                        && vault
+                            .find_item(&key)
+                            .is_ok_and(|now| now.state != state && now.index_source().0 == key)
+                    {
                         continue;
                     }
                     if existing.contains_key(&key) {
@@ -747,7 +751,7 @@ fn try_record(vault: &Vault, item_name: &str, state: State, manifest_path: &Path
     let manifest = Manifest::load(manifest_path)?;
     let ledger = Ledger::open(vault.root())?;
     ledger.upsert(&Row::from_manifest_stat(
-        item_name,
+        &crate::vault::physical_key(item_name),
         state,
         &manifest,
         manifest_path,

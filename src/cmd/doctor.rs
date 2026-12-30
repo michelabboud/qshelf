@@ -182,17 +182,15 @@ fn check_root(root: &std::path::Path, checks: &mut Vec<Check>) {
         // provenance), and staging leftovers of an interrupted `qshelf db`
         // do not (they never get a row — M5). A failed scan is reported as
         // an incomplete check, never silently treated as an empty vault.
-        let mut expected: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut expected = crate::index::ExpectedRows::default();
         let mut scan_error: Option<String> = None;
         for state in State::ALL {
             match vault.items_in(state) {
                 Ok(items) => {
-                    expected.extend(
-                        items
-                            .into_iter()
-                            .filter(|item| item.manifest_path().exists())
-                            .map(|item| item.name),
-                    );
+                    for item in items {
+                        let (key, path) = item.index_source();
+                        expected.manifest(&key, &path);
+                    }
                 }
                 Err(e) => {
                     scan_error = Some(e.to_string());
@@ -202,7 +200,9 @@ fn check_root(root: &std::path::Path, checks: &mut Vec<Check>) {
         }
         match crate::cmd::db::list_copies(&vault) {
             Ok(listing) => {
-                expected.extend(listing.copies.into_iter().map(|c| c.name));
+                for copy in listing.copies {
+                    expected.add(copy.name);
+                }
                 if !listing.staging_leftovers.is_empty() {
                     push(
                         checks,
@@ -227,7 +227,7 @@ fn check_root(root: &std::path::Path, checks: &mut Vec<Check>) {
                 format!("state scan incomplete ({e}) — drift unknown"),
             ),
             None => match crate::index::rows(&vault) {
-                Ok(rows) if !crate::index::drifts(&rows, &expected) => push(
+                Ok(rows) if !expected.drifts(&rows) => push(
                     checks,
                     "INDEX.md drift",
                     Level::Pass,

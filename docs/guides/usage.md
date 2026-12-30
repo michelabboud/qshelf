@@ -89,9 +89,9 @@ you can move its contents out. `qshelf doctor` names your filesystem and
 warns on network or passthrough mounts it cannot vouch for.
 On Linux, new vaults also refuse Windows drives mounted via WSL
 (`drvfs`, including host drives identified under `9p`) and unresolved
-`fuseblk` mounts. Use a local ext4 vault or native Windows storage.
+`fuseblk` mounts and their subtypes. Use a local ext4 vault or native Windows storage.
 Existing vaults remain accessible with a warning. See ADR 0016.
-On macOS, the inventory records extended ACL presence. A copy across
+On macOS, the inventory records extended ACL presence. If the ACL query fails, qshelf warns and keeps other available metadata. A copy across
 filesystems may lose that ACL, so check destination permissions.
 The temp law likewise covers the platform's own temp roots: `/tmp` and
 the canonical system temp directory (macOS `$TMPDIR` included), plus
@@ -835,4 +835,7 @@ for the date, source checkout, author, size, reason and outcome. The catalog
 uses the identifier `@inventory:STATE:NAME`. Run `qshelf reindex` and check
 `qshelf status`. If the notes change, review them and refresh the binding.
 The catalog supplies no automatic restore path or authorization to delete.
-See ADR 0015.
+Use `./@inventory:…` for a real legacy Unix item whose name begins with
+the reserved prefix. A bare inventory key always refers to a catalog
+entry. Doctor and status accept older unambiguous name rows. For
+collisions, identify each item with its distinct catalog key. See ADR 0017.
