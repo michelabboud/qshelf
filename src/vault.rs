@@ -684,8 +684,7 @@ impl Vault {
 
     /// Find an item by directory name across every state.
     ///
-    /// Accepts a bare name (`2026-08-15_repo_task_01`) or anything ending in
-    /// one, so an operator can paste a path straight out of a `list` line.
+    /// Accepts a bare name (`2026-08-15_repo_task_01`) or an exact vault path, so an operator can paste a path straight out of a `list` line.
     pub fn find_item(&self, needle: &str) -> Result<Item> {
         self.find_item_observed(needle, || {})
     }
@@ -709,7 +708,9 @@ impl Vault {
         let exact = State::ALL
             .iter()
             .any(|&state| self.state_dir(state).join(&name) == Path::new(requested));
-        if name.starts_with(INVENTORY_PREFIX) && requested != physical_key(&name) && !exact {
+        let explicit_name = Path::new(requested) == Path::new(".").join(&name);
+        let bare = requested == name && !name.starts_with(INVENTORY_PREFIX);
+        if !exact && !explicit_name && !bare {
             return Err(Error::refused_str(laws::ITEM_NAME_INVALID, name));
         }
         let mut found: Option<Item> = None;
@@ -756,8 +757,12 @@ impl Vault {
         match fs::symlink_metadata(&dest) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(Error::io(format!("checking {}", dest.display()), e)),
-            Ok(_) => Err(Error::refused_str(laws::ITEM_STATE, &item.name)
-                .with_detail(format!("destination {} is occupied", dest.display()))),
+            Ok(_) => Err(self.explain_if_vanished(
+                item,
+                state,
+                Error::refused_str(laws::ITEM_STATE, &item.name)
+                    .with_detail(format!("destination {} is occupied", dest.display())),
+            )),
         }
     }
 
@@ -1093,6 +1098,20 @@ mod tests {
             fs::create_dir_all(root.join(state.dir_name())).unwrap();
         }
         (Vault::at_root(root.clone()), root)
+    }
+
+    #[test]
+    fn preflight_reports_a_move_after_lookup() {
+        let (vault, root) = scratch_vault("preflight-move");
+        fs::create_dir(root.join("inbox/item")).unwrap();
+        let item = vault.find_item("item").unwrap();
+        fs::rename(&item.dir, root.join("held/item")).unwrap();
+        let error = vault
+            .check_destination(&item, State::Held)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("another actor"), "{error}");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

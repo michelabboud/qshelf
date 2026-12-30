@@ -635,8 +635,8 @@ fn sql_error(doing: &str, path: &Path, e: rusqlite::Error) -> Error {
 }
 
 /// What one rebuild did, for the report line. `written` is the row count
-/// afterwards (kept + refreshed); `kept` rows were not re-read because
-/// their manifest fingerprint still matched.
+/// at the end of reconciliation. `kept` and `refreshed` count scan
+/// observations and can differ from that total after concurrent writes.
 #[derive(Debug, Default)]
 pub struct RebuildStats {
     pub written: usize,
@@ -675,7 +675,6 @@ fn rebuild_observed(
         .into_iter()
         .map(|row| (row.item.clone(), row))
         .collect();
-    let mut seen: HashSet<String> = HashSet::new();
     let mut readable = HashSet::new();
     let mut unreadable = HashSet::new();
     let mut stats = RebuildStats::default();
@@ -683,7 +682,6 @@ fn rebuild_observed(
     for state in State::ALL {
         for item in vault.items_in(state)? {
             let (key, manifest_path) = item.index_source();
-            seen.insert(key.clone());
             // Stat BEFORE reading: the fingerprint describes the bytes we
             // are about to read, so a mid-read change is caught next time.
             let stat = manifest_stat(&manifest_path);
@@ -733,27 +731,34 @@ fn rebuild_observed(
         }
         after_scan(state);
     }
-    // A damaged duplicate in a later state must not evict the good
-    // row just observed. Decide only after scanning all states.
-    for key in unreadable.difference(&readable) {
-        if let Some(snapshot) = existing.get(key) {
-            ledger.forget_if_unchanged(snapshot)?;
+    // A concurrent move into an already scanned state can hide a valid
+    // item from the walk. An unreadable duplicate in a third state also
+    // makes the operational find_item lookup ambiguous. Recheck pending
+    // removals by catalog identity across all states without treating a
+    // directory alone (or a different inventory key) as a valid manifest.
+    let mut pending: HashSet<&str> = existing
+        .keys()
+        .filter(|key| !readable.contains(*key))
+        .map(String::as_str)
+        .collect();
+    for state in State::ALL {
+        if pending.is_empty() {
+            break;
+        }
+        for item in vault.items_in(state)? {
+            let (key, path) = item.index_source();
+            if pending.contains(key.as_str()) && Manifest::load(&path).is_ok() {
+                pending.remove(key.as_str());
+            }
         }
     }
-    for (name, snapshot) in &existing {
-        // F10: an item moved from a not-yet-scanned state into an
-        // already-scanned one was seen nowhere, yet still exists. Look
-        // again before forgetting its row; the next reindex refreshes it.
-        if !seen.contains(name)
-            && !vault
-                .find_item(name)
-                .is_ok_and(|item| item.index_source().0 == *name)
-            && ledger.forget_if_unchanged(snapshot)?
-        {
+    for key in pending {
+        if ledger.forget_if_unchanged(&existing[key])? && !unreadable.contains(key) {
             stats.removed += 1;
         }
     }
-    stats.written = stats.kept + stats.refreshed;
+    stats.written = usize::try_from(ledger.count()?)
+        .map_err(|_| Error::env("derived ledger row count does not fit this platform"))?;
     Ok(stats)
 }
 
@@ -902,6 +907,35 @@ mod tests {
     }
 
     #[test]
+    fn moved_item_survives_an_unreadable_duplicate_but_a_stale_row_does_not() {
+        let vault = test_vault("duplicate-during-move");
+        let ledger = Ledger::in_memory().unwrap();
+        let held = vault.state_dir(State::Held).join("moving");
+        std::fs::create_dir(&held).unwrap();
+        std::fs::write(held.join("MANIFEST.md"), "- original path: /moving\n").unwrap();
+        rebuild(&vault, &ledger).unwrap();
+        let before = ledger.all().unwrap();
+        assert_eq!(before.len(), 1);
+        ledger.upsert(&row("stale", "db")).unwrap();
+        for name in ["moving", "stale"] {
+            std::fs::create_dir(vault.state_dir(State::Db).join(name)).unwrap();
+        }
+
+        let stats = rebuild_observed(&vault, &ledger, &mut |scanned| {
+            if scanned == State::Inbox {
+                std::fs::rename(&held, vault.state_dir(State::Inbox).join("moving")).unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(stats.unreadable.len(), 2);
+        assert_eq!(stats.written, 1);
+        assert_eq!(ledger.all().unwrap(), before);
+        rebuild(&vault, &ledger).unwrap();
+        assert_eq!(ledger.all().unwrap()[0].state, "inbox");
+        std::fs::remove_dir_all(vault.root()).unwrap();
+    }
+
+    #[test]
     fn a_repair_recorded_after_the_scan_survives_deferred_removal() {
         let vault = test_vault("concurrent-repair");
         let ledger = Ledger::open(vault.root()).unwrap();
@@ -910,11 +944,11 @@ mod tests {
         }
         let inbox = vault.state_dir(State::Inbox);
         std::fs::create_dir(inbox.join("damaged")).unwrap();
-        std::fs::write(inbox.join("damaged/MANIFEST.md"), "lost fields").unwrap();
+        std::fs::write(inbox.join("damaged").join("MANIFEST.md"), "lost fields").unwrap();
 
         let stats = rebuild_observed(&vault, &ledger, &mut |scanned| {
             if scanned == State::Inbox {
-                let path = inbox.join("damaged/MANIFEST.md");
+                let path = inbox.join("damaged").join("MANIFEST.md");
                 std::fs::write(&path, "- original path: /repaired\n").unwrap();
                 // Real second connection, as in a concurrent verb.
                 try_record(&vault, "damaged", State::Inbox, &path).unwrap();
@@ -923,6 +957,8 @@ mod tests {
         .unwrap();
         assert_eq!(stats.unreadable.len(), 1);
         assert_eq!(stats.removed, 1);
+        assert_eq!(stats.written, 1);
+        assert_eq!(stats.written, ledger.count().unwrap() as usize);
         let rows = ledger.all().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].original_path, "/repaired");

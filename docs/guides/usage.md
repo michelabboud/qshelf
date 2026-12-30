@@ -844,3 +844,7 @@ When two states contain the same physical name, qshelf refuses changes
 even with an exact item path. Inspect both manifests and preserve both
 payloads before resolving the conflict. Reindexing alone cannot resolve it.
 See ADR 0019.
+
+For an item argument, use the bare name, an explicit `./name`, or the
+exact item directory path in the selected vault. Paths from other vaults
+and partial paths such as `held/name` are refused.

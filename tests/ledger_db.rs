@@ -871,3 +871,24 @@ fn exact_hold_cannot_change_either_of_two_matching_items() {
         b"other item"
     );
 }
+
+#[test]
+fn paths_outside_this_vault_never_select_a_matching_basename() {
+    let vault = TestVault::new("foreign-path");
+    vault.write("file.txt", "data");
+    vault
+        .run(["put", "file.txt", "--reason", "keep"])
+        .assert_ok();
+    let name = vault.only_item("inbox");
+    for path in [
+        format!("held/{name}"),
+        format!("./inbox/{name}"),
+        format!("/another-vault/inbox/{name}"),
+        format!("../{name}"),
+    ] {
+        let out = vault.run(["hold", &path]);
+        assert_eq!(out.code, 2, "{}", out.stderr);
+    }
+    let item = vault.item_dir("inbox", &name);
+    vault.run(["hold", item.to_str().unwrap()]).assert_ok();
+}

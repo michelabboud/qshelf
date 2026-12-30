@@ -279,7 +279,7 @@ impl ExpectedRows {
         }
         let mut remaining = self.keys.clone();
         for row in rows {
-            let Some(name) = row.split(SEP).nth(1).map(str::trim) else {
+            let Some(name) = row_key(row) else {
                 return true;
             };
             // A canonical row wins over any legacy spelling. Never use
@@ -293,6 +293,16 @@ impl ExpectedRows {
         }
         false
     }
+}
+
+#[test]
+fn drift_includes_rows_too_short_to_update() {
+    let mut expected = ExpectedRows::default();
+    expected.add("one".to_owned());
+    for suffix in ["", " · path", " · path · reason"] {
+        assert!(expected.drifts(&[format!("2026-12-30 · one{suffix}")]));
+    }
+    assert!(!expected.drifts(&["2026-12-30 · one · path · reason · held".into()]));
 }
 
 /// Whether INDEX.md's rows disagree with `expected`: different name

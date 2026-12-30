@@ -46,3 +46,15 @@ hold. Check all states before selection, recheck the first match when
 a second appears, and preflight the destination before mutation.
 Compare every column of stale SQLite rows before removing them. Replace
 old physical aliases in the same transaction as the new record.
+
+Neon 7884 and Astra 7890 identified further reconciliation cases.
+Reject paths that would select a different vault or state by basename.
+Use the same row parser for drift and status updates. Check all states
+for a moved readable manifest before eviction and report the final
+SQLite count. Use native path components in the Windows repair fixture.
+The platform API tests directly cover fuseblk subtypes and CIFS even
+when the integration fixture is on an unsuitable volume.
+
+Neon 7891 found a misleading preflight message if another command moved
+the item immediately after lookup. Reuse the existing move diagnosis
+and exercise the transition between lookup and destination inspection.
