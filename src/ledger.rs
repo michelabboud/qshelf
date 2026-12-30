@@ -668,6 +668,15 @@ fn rebuild_observed(
     ledger: &Ledger,
     after_scan: &mut dyn FnMut(State),
 ) -> Result<RebuildStats> {
+    rebuild_with_recheck(vault, ledger, after_scan, &mut |_| {})
+}
+
+fn rebuild_with_recheck(
+    vault: &Vault,
+    ledger: &Ledger,
+    after_scan: &mut dyn FnMut(State),
+    before_recheck: &mut dyn FnMut(State),
+) -> Result<RebuildStats> {
     use std::collections::{HashMap, HashSet};
 
     let existing: HashMap<String, Row> = ledger
@@ -748,7 +757,16 @@ fn rebuild_observed(
         for item in vault.items_in(state)? {
             let (key, path) = item.index_source();
             if pending.contains(key.as_str()) {
+                before_recheck(state);
                 match Manifest::load(&path) {
+                    // A second move can race the recheck too. Defer this
+                    // row to the next scan if the directory itself vanished.
+                    Err(_)
+                        if matches!(std::fs::symlink_metadata(&item.dir),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound) =>
+                    {
+                        pending.remove(key.as_str());
+                    }
                     Ok(_) => {
                         pending.remove(key.as_str());
                     }
@@ -912,6 +930,61 @@ mod tests {
             std::fs::create_dir(root.join(state.dir_name())).unwrap();
         }
         Vault::at_root(root)
+    }
+
+    #[test]
+    fn second_move_during_recheck_does_not_report_a_broken_manifest() {
+        let vault = test_vault("second-move");
+        let ledger = Ledger::in_memory().unwrap();
+        let db = vault.state_dir(State::Db).join("moving");
+        let held = vault.state_dir(State::Held).join("moving");
+        let closed = vault.state_dir(State::Closed).join("moving");
+        std::fs::create_dir(&db).unwrap();
+        std::fs::write(db.join("MANIFEST.md"), "- original path: /moving\n").unwrap();
+        ledger.upsert(&row("moving", "db")).unwrap();
+        let stats = rebuild_with_recheck(
+            &vault,
+            &ledger,
+            &mut |state| {
+                if state == State::Held {
+                    std::fs::rename(&db, &held).unwrap();
+                }
+            },
+            &mut |state| {
+                if state == State::Held {
+                    std::fs::rename(&held, &closed).unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert!(closed.is_dir());
+        assert!(stats.unreadable.is_empty());
+        assert_eq!(stats.removed, 0);
+        assert_eq!(stats.written, 1);
+        std::fs::remove_dir_all(vault.root()).unwrap();
+    }
+
+    #[test]
+    fn deferred_removal_compares_the_initial_snapshot_after_another_repair() {
+        let vault = test_vault("changed-before-delete");
+        let ledger = Ledger::open(vault.root()).unwrap();
+        let item = vault.state_dir(State::Inbox).join("damaged");
+        std::fs::create_dir(&item).unwrap();
+        let path = item.join("MANIFEST.md");
+        std::fs::write(&path, "damaged").unwrap();
+        ledger.upsert(&row("damaged", "inbox")).unwrap();
+        let stats = rebuild_observed(&vault, &ledger, &mut |state| {
+            if state == State::Inbox {
+                std::fs::write(&path, "- original path: /repaired\n").unwrap();
+                try_record(&vault, "damaged", state, &path).unwrap();
+                std::fs::write(&path, "changed again").unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(stats.unreadable.len(), 1);
+        assert_eq!(ledger.all().unwrap()[0].original_path, "/repaired");
+        drop(ledger);
+        std::fs::remove_dir_all(vault.root()).unwrap();
     }
 
     #[test]

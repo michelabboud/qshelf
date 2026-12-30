@@ -708,10 +708,10 @@ impl Vault {
         let exact = State::ALL
             .iter()
             .any(|&state| self.state_dir(state).join(&name) == Path::new(requested));
-        let explicit_name = Path::new(requested) == Path::new(".").join(&name);
+        let explicit_name = needle.strip_prefix("./") == Some(name.as_str());
         let bare = requested == name && !name.starts_with(INVENTORY_PREFIX);
         if !exact && !explicit_name && !bare {
-            return Err(Error::refused_str(laws::ITEM_NAME_INVALID, name));
+            return Err(Error::refused_str(laws::ITEM_NAME_INVALID, needle));
         }
         let mut found: Option<Item> = None;
         for state in State::ALL {

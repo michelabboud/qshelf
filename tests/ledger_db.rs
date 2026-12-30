@@ -885,8 +885,12 @@ fn paths_outside_this_vault_never_select_a_matching_basename() {
         format!("./inbox/{name}"),
         format!("/another-vault/inbox/{name}"),
         format!("../{name}"),
+        format!("././{name}"),
+        format!("./{name}/."),
+        format!("./{name}/"),
     ] {
         let out = vault.run(["hold", &path]);
+        assert!(out.stderr.contains(&path), "{}", out.stderr);
         assert_eq!(out.code, 2, "{}", out.stderr);
     }
     let item = vault.item_dir("inbox", &name);

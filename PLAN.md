@@ -65,3 +65,11 @@ A move to closed does not prove a restore reached its destination.
 Tell the operator to inspect the manifest. A fresh Linux run passed
 376 tests and strict workspace Clippy. An earlier scratch run under
 /tmp correctly hit the vault placement refusal in two doctor cases.
+
+Neon 7899 and Astra 7900 prompted checks for a second move during
+reconciliation, a repaired row whose manifest changes again, and
+noncanonical relative names. The explicit ./name form is a vault key,
+not a path relative to the working directory. Reject additional path
+components, show the rejected argument, and defer ledger removal if
+the enumerated directory has disappeared. Fresh Linux verification
+passed 378 tests and strict Clippy.
