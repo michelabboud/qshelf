@@ -81,3 +81,10 @@ in item refusals so an input cannot add a second diagnostic line.
 The first test expected a literal line break by mistake. With the
 escaped output assertion corrected, all 378 Linux tests and strict
 workspace Clippy passed. Cargo also reported manifest advisories.
+
+Astra 7908 reproduced a move back into a scanned state beside a damaged
+duplicate. Give only vanished keys a bounded retry across all states.
+Protect the old row if movement continues during that retry. Keep real
+parse errors separate from missing files. The new backward-move
+regression and 378 other tests passed in an isolated Linux workspace.
+Read-only doctor and status checks found 1,105 indexed items and no drift.

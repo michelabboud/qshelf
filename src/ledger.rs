@@ -750,37 +750,49 @@ fn rebuild_with_recheck(
         .filter(|key| !readable.contains(*key))
         .map(String::as_str)
         .collect();
-    let mut vanished = HashSet::new();
-    for state in State::ALL {
-        if pending.is_empty() {
-            break;
-        }
-        for item in vault.items_in(state)? {
-            let (key, path) = item.index_source();
-            if pending.contains(key.as_str()) {
+    // A move during reconciliation can land behind the cursor. Give
+    // only those keys one more pass, then defer still-moving rows.
+    let mut retry = HashSet::new();
+    for attempt in 0..2 {
+        for state in State::ALL {
+            if pending.is_empty() || (attempt == 1 && retry.is_empty()) {
+                break;
+            }
+            for item in vault.items_in(state)? {
+                let (key, path) = item.index_source();
+                if !pending.contains(key.as_str()) || (attempt == 1 && !retry.contains(&key)) {
+                    continue;
+                }
                 before_recheck(state);
                 match Manifest::load(&path) {
-                    // Keep looking in later states. If no destination
-                    // can be observed, defer eviction to the next scan.
-                    Err(_)
-                        if matches!(std::fs::symlink_metadata(&item.dir),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound) =>
-                    {
-                        vanished.insert(key);
-                    }
                     Ok(_) => {
                         pending.remove(key.as_str());
+                        retry.remove(&key);
                     }
-                    Err(error) if unreadable.insert(key.clone()) => {
-                        stats.unreadable.push(format!("{key}: {error}"));
+                    Err(error) => {
+                        let moved = matches!(std::fs::symlink_metadata(&item.dir),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+                        if moved {
+                            if attempt == 0 {
+                                retry.insert(key.clone());
+                            } else {
+                                pending.remove(key.as_str());
+                            }
+                            if matches!(&error, Error::Io {source, ..} if source.kind() == std::io::ErrorKind::NotFound)
+                            {
+                                continue;
+                            }
+                        }
+                        if unreadable.insert(key.clone()) {
+                            stats.unreadable.push(format!("{key}: {error}"));
+                        }
                     }
-                    Err(_) => {}
                 }
             }
         }
     }
     for key in pending {
-        if vanished.contains(key) && !unreadable.contains(key) {
+        if retry.contains(key) && !unreadable.contains(key) {
             continue;
         }
         if ledger.forget_if_unchanged(&existing[key])? && !unreadable.contains(key) {
@@ -977,6 +989,41 @@ mod tests {
             assert_eq!(stats.written, usize::from(!damaged));
             std::fs::remove_dir_all(vault.root()).unwrap();
         }
+    }
+
+    #[test]
+    fn backward_second_move_keeps_the_readable_row_beside_a_damaged_duplicate() {
+        let vault = test_vault("backward-second-move");
+        let ledger = Ledger::in_memory().unwrap();
+        let db = vault.state_dir(State::Db).join("moving");
+        let held = vault.state_dir(State::Held).join("moving");
+        let inbox = vault.state_dir(State::Inbox).join("moving");
+        let closed = vault.state_dir(State::Closed).join("moving");
+        std::fs::create_dir(&db).unwrap();
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::write(db.join("MANIFEST.md"), "- original path: /moving\n").unwrap();
+        std::fs::write(closed.join("MANIFEST.md"), "damaged").unwrap();
+        ledger.upsert(&row("moving", "db")).unwrap();
+        let stats = rebuild_with_recheck(
+            &vault,
+            &ledger,
+            &mut |state| {
+                if state == State::Held {
+                    std::fs::rename(&db, &held).unwrap();
+                }
+            },
+            &mut |state| {
+                if state == State::Held {
+                    std::fs::rename(&held, &inbox).unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert!(inbox.is_dir());
+        assert_eq!(stats.unreadable.len(), 1);
+        assert_eq!(stats.removed, 0);
+        assert_eq!(stats.written, 1);
+        std::fs::remove_dir_all(vault.root()).unwrap();
     }
 
     #[test]
