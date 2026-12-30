@@ -58,3 +58,10 @@ when the integration fixture is on an unsuitable volume.
 Neon 7891 found a misleading preflight message if another command moved
 the item immediately after lookup. Reuse the existing move diagnosis
 and exercise the transition between lookup and destination inspection.
+
+Astra 7898 found two misleading concurrent outcomes. Report a newly
+discovered damaged manifest as unreadable during the second scan.
+A move to closed does not prove a restore reached its destination.
+Tell the operator to inspect the manifest. A fresh Linux run passed
+376 tests and strict workspace Clippy. An earlier scratch run under
+/tmp correctly hit the vault placement refusal in two doctor cases.

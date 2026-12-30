@@ -747,8 +747,16 @@ fn rebuild_observed(
         }
         for item in vault.items_in(state)? {
             let (key, path) = item.index_source();
-            if pending.contains(key.as_str()) && Manifest::load(&path).is_ok() {
-                pending.remove(key.as_str());
+            if pending.contains(key.as_str()) {
+                match Manifest::load(&path) {
+                    Ok(_) => {
+                        pending.remove(key.as_str());
+                    }
+                    Err(error) if unreadable.insert(key.clone()) => {
+                        stats.unreadable.push(format!("{key}: {error}"));
+                    }
+                    Err(_) => {}
+                }
             }
         }
     }
@@ -904,6 +912,27 @@ mod tests {
             std::fs::create_dir(root.join(state.dir_name())).unwrap();
         }
         Vault::at_root(root)
+    }
+
+    #[test]
+    fn damaged_manifest_moving_behind_the_scan_is_reported_not_missing() {
+        let vault = test_vault("damaged-move");
+        let ledger = Ledger::in_memory().unwrap();
+        let db = vault.state_dir(State::Db).join("moving");
+        std::fs::create_dir(&db).unwrap();
+        std::fs::write(db.join("MANIFEST.md"), "damaged").unwrap();
+        ledger.upsert(&row("moving", "db")).unwrap();
+        let stats = rebuild_observed(&vault, &ledger, &mut |scanned| {
+            if scanned == State::Held {
+                std::fs::rename(&db, vault.state_dir(State::Held).join("moving")).unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(stats.removed, 0);
+        assert_eq!(stats.unreadable.len(), 1);
+        assert!(stats.unreadable[0].contains("moving"));
+        assert_eq!(stats.written, 0);
+        std::fs::remove_dir_all(vault.root()).unwrap();
     }
 
     #[test]

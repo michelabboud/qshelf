@@ -935,7 +935,7 @@ impl Vault {
         match found {
             Some(now) if *now == intended => format!(
                 "{} is already in {}/ — another actor moved it there while this command was running. \
-                 Nothing was changed here; the move you asked for has effectively already happened.",
+                 Inspect the manifest to verify the outcome before retrying.",
                 item.name,
                 now.dir_name()
             ),
@@ -1105,12 +1105,14 @@ mod tests {
         let (vault, root) = scratch_vault("preflight-move");
         fs::create_dir(root.join("inbox/item")).unwrap();
         let item = vault.find_item("item").unwrap();
-        fs::rename(&item.dir, root.join("held/item")).unwrap();
+        fs::rename(&item.dir, root.join("closed/item")).unwrap();
         let error = vault
-            .check_destination(&item, State::Held)
+            .check_destination(&item, State::Closed)
             .unwrap_err()
             .to_string();
         assert!(error.contains("another actor"), "{error}");
+        assert!(error.contains("verify the outcome"), "{error}");
+        assert!(!error.contains("already happened"), "{error}");
         fs::remove_dir_all(root).unwrap();
     }
 
