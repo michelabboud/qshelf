@@ -73,3 +73,11 @@ not a path relative to the working directory. Reject additional path
 components, show the rejected argument, and defer ledger removal if
 the enumerated directory has disappeared. Fresh Linux verification
 passed 378 tests and strict Clippy.
+
+Neon 7901 and Astra 7904 prompted a second move with a damaged manifest.
+Recheck later destinations even if the first path vanished. If no
+destination can be observed, defer removal. Escape control characters
+in item refusals so an input cannot add a second diagnostic line.
+The first test expected a literal line break by mistake. With the
+escaped output assertion corrected, all 378 Linux tests and strict
+workspace Clippy passed. Cargo also reported manifest advisories.

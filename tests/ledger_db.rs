@@ -893,6 +893,14 @@ fn paths_outside_this_vault_never_select_a_matching_basename() {
         assert!(out.stderr.contains(&path), "{}", out.stderr);
         assert_eq!(out.code, 2, "{}", out.stderr);
     }
+    let invalid = vault.run(["hold", &format!("parent\nsecond/{name}")]);
+    assert_eq!(invalid.code, 2);
+    assert_eq!(invalid.stderr.lines().count(), 1);
+    assert!(
+        invalid.stderr.contains(r"parent\nsecond"),
+        "{}",
+        invalid.stderr
+    );
     let item = vault.item_dir("inbox", &name);
     vault.run(["hold", item.to_str().unwrap()]).assert_ok();
 }

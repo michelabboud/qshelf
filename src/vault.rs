@@ -690,6 +690,12 @@ impl Vault {
     }
 
     fn find_item_observed(&self, needle: &str, after_first: impl Fn()) -> Result<Item> {
+        if needle.chars().any(char::is_control) {
+            return Err(Error::refused_str(
+                laws::ITEM_NAME_INVALID,
+                needle.escape_debug().to_string(),
+            ));
+        }
         let requested = needle.trim_end_matches('/');
         let name = Path::new(requested)
             .file_name()

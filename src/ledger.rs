@@ -750,6 +750,7 @@ fn rebuild_with_recheck(
         .filter(|key| !readable.contains(*key))
         .map(String::as_str)
         .collect();
+    let mut vanished = HashSet::new();
     for state in State::ALL {
         if pending.is_empty() {
             break;
@@ -759,13 +760,13 @@ fn rebuild_with_recheck(
             if pending.contains(key.as_str()) {
                 before_recheck(state);
                 match Manifest::load(&path) {
-                    // A second move can race the recheck too. Defer this
-                    // row to the next scan if the directory itself vanished.
+                    // Keep looking in later states. If no destination
+                    // can be observed, defer eviction to the next scan.
                     Err(_)
                         if matches!(std::fs::symlink_metadata(&item.dir),
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound) =>
                     {
-                        pending.remove(key.as_str());
+                        vanished.insert(key);
                     }
                     Ok(_) => {
                         pending.remove(key.as_str());
@@ -779,6 +780,9 @@ fn rebuild_with_recheck(
         }
     }
     for key in pending {
+        if vanished.contains(key) && !unreadable.contains(key) {
+            continue;
+        }
         if ledger.forget_if_unchanged(&existing[key])? && !unreadable.contains(key) {
             stats.removed += 1;
         }
@@ -934,34 +938,45 @@ mod tests {
 
     #[test]
     fn second_move_during_recheck_does_not_report_a_broken_manifest() {
-        let vault = test_vault("second-move");
-        let ledger = Ledger::in_memory().unwrap();
-        let db = vault.state_dir(State::Db).join("moving");
-        let held = vault.state_dir(State::Held).join("moving");
-        let closed = vault.state_dir(State::Closed).join("moving");
-        std::fs::create_dir(&db).unwrap();
-        std::fs::write(db.join("MANIFEST.md"), "- original path: /moving\n").unwrap();
-        ledger.upsert(&row("moving", "db")).unwrap();
-        let stats = rebuild_with_recheck(
-            &vault,
-            &ledger,
-            &mut |state| {
-                if state == State::Held {
-                    std::fs::rename(&db, &held).unwrap();
-                }
-            },
-            &mut |state| {
-                if state == State::Held {
-                    std::fs::rename(&held, &closed).unwrap();
-                }
-            },
-        )
-        .unwrap();
-        assert!(closed.is_dir());
-        assert!(stats.unreadable.is_empty());
-        assert_eq!(stats.removed, 0);
-        assert_eq!(stats.written, 1);
-        std::fs::remove_dir_all(vault.root()).unwrap();
+        for damaged in [true, false] {
+            let vault = test_vault(if damaged {
+                "damaged-second-move"
+            } else {
+                "second-move"
+            });
+            let ledger = Ledger::in_memory().unwrap();
+            let db = vault.state_dir(State::Db).join("moving");
+            let held = vault.state_dir(State::Held).join("moving");
+            let closed = vault.state_dir(State::Closed).join("moving");
+            std::fs::create_dir(&db).unwrap();
+            let contents = if damaged {
+                "damaged"
+            } else {
+                "- original path: /moving\n"
+            };
+            std::fs::write(db.join("MANIFEST.md"), contents).unwrap();
+            ledger.upsert(&row("moving", "db")).unwrap();
+            let stats = rebuild_with_recheck(
+                &vault,
+                &ledger,
+                &mut |state| {
+                    if state == State::Held {
+                        std::fs::rename(&db, &held).unwrap();
+                    }
+                },
+                &mut |state| {
+                    if state == State::Held {
+                        std::fs::rename(&held, &closed).unwrap();
+                    }
+                },
+            )
+            .unwrap();
+            assert!(closed.is_dir());
+            assert_eq!(stats.unreadable.len(), usize::from(damaged));
+            assert_eq!(stats.removed, 0);
+            assert_eq!(stats.written, usize::from(!damaged));
+            std::fs::remove_dir_all(vault.root()).unwrap();
+        }
     }
 
     #[test]
