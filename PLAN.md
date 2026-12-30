@@ -88,3 +88,9 @@ Protect the old row if movement continues during that retry. Keep real
 parse errors separate from missing files. The new backward-move
 regression and 378 other tests passed in an isolated Linux workspace.
 Read-only doctor and status checks found 1,105 indexed items and no drift.
+
+Astra 7910 cleared the backward-move correction. Neon 7911 identified
+an error classification gap. Only defer a missing manifest when its
+directory has also vanished. Parse and permission failures remain
+reportable and eligible for snapshot-checked removal, even after
+another move. Clear the retry marker when the retry budget is spent.
