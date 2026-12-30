@@ -129,6 +129,31 @@ pub fn manifest_stat(path: &Path) -> ManifestStat {
 }
 
 impl Row {
+    /// Same column order for upsert and compare-and-delete. All columns
+    /// are non-null, so ordinary SQLite equality compares the entire row.
+    fn bindings(&self) -> [&dyn rusqlite::ToSql; 18] {
+        [
+            &self.item,
+            &self.state,
+            &self.original_path,
+            &self.size,
+            &self.sha256,
+            &self.reason,
+            &self.by_whom,
+            &self.quarantined_at,
+            &self.mtime,
+            &self.outcome,
+            &self.task,
+            &self.system,
+            &self.entry_count,
+            &self.manifest_path,
+            &self.manifest_mtime_ns,
+            &self.manifest_size,
+            &self.manifest_ino,
+            &self.manifest_ctime_ns,
+        ]
+    }
+
     /// Build a row from an item's manifest. The manifest is the input, always —
     /// never the other way round.
     pub fn from_manifest(item_name: &str, state: State, manifest: &Manifest, path: &Path) -> Row {
@@ -463,26 +488,7 @@ impl Ledger {
                  manifest_size = excluded.manifest_size, \
                  manifest_ino = excluded.manifest_ino, \
                  manifest_ctime_ns = excluded.manifest_ctime_ns",
-                params![
-                    row.item,
-                    row.state,
-                    row.original_path,
-                    row.size,
-                    row.sha256,
-                    row.reason,
-                    row.by_whom,
-                    row.quarantined_at,
-                    row.mtime,
-                    row.outcome,
-                    row.task,
-                    row.system,
-                    row.entry_count,
-                    row.manifest_path,
-                    row.manifest_mtime_ns,
-                    row.manifest_size,
-                    row.manifest_ino,
-                    row.manifest_ctime_ns,
-                ],
+                &row.bindings()[..],
             )
             .map_err(|e| sql_error("writing a row to", &self.path, e))?;
         Ok(())
@@ -594,6 +600,22 @@ impl Ledger {
             .execute("DELETE FROM items WHERE item = ?1", params![item])
             .map_err(|e| sql_error("deleting a row from", &self.path, e))?;
         Ok(())
+    }
+
+    /// The scan does not hold a SQLite write lock. A different process
+    /// may have refreshed the row after the scan observed a bad or missing
+    /// manifest. Only discard the exact snapshot that was evaluated.
+    fn forget_if_unchanged(&self, row: &Row) -> Result<bool> {
+        self.connection
+            .execute(
+                "DELETE FROM items WHERE (item, state, original_path, size, sha256, reason, by_whom, \
+                 quarantined_at, mtime, outcome, task, system, entry_count, manifest_path, \
+                 manifest_mtime_ns, manifest_size, manifest_ino, manifest_ctime_ns) = \
+                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                &row.bindings()[..],
+            )
+            .map(|n| n != 0)
+            .map_err(|e| sql_error("deleting a stale row from", &self.path, e))
     }
 
     /// Empty every table, keeping the schema. The first half of `reindex`.
@@ -714,11 +736,11 @@ fn rebuild_observed(
     // A damaged duplicate in a later state must not evict the good
     // row just observed. Decide only after scanning all states.
     for key in unreadable.difference(&readable) {
-        if existing.contains_key(key) {
-            ledger.forget(key)?;
+        if let Some(snapshot) = existing.get(key) {
+            ledger.forget_if_unchanged(snapshot)?;
         }
     }
-    for name in existing.keys() {
+    for (name, snapshot) in &existing {
         // F10: an item moved from a not-yet-scanned state into an
         // already-scanned one was seen nowhere, yet still exists. Look
         // again before forgetting its row; the next reindex refreshes it.
@@ -726,8 +748,8 @@ fn rebuild_observed(
             && !vault
                 .find_item(name)
                 .is_ok_and(|item| item.index_source().0 == *name)
+            && ledger.forget_if_unchanged(snapshot)?
         {
-            ledger.forget(name)?;
             stats.removed += 1;
         }
     }
@@ -759,13 +781,33 @@ fn try_record(vault: &Vault, item_name: &str, state: State, manifest_path: &Path
     let stat = manifest_stat(manifest_path);
     let manifest = Manifest::load(manifest_path)?;
     let ledger = Ledger::open(vault.root())?;
-    ledger.upsert(&Row::from_manifest_stat(
-        &crate::vault::physical_key(item_name),
-        state,
-        &manifest,
-        manifest_path,
-        stat,
-    ))
+    let key = crate::vault::physical_key(item_name);
+    let row = Row::from_manifest_stat(&key, state, &manifest, manifest_path, stat);
+    if key == item_name {
+        return ledger.upsert(&row);
+    }
+
+    // Pre-upgrade ledgers used the raw basename for a physical directory
+    // whose name starts with @inventory:. Replace the alias atomically
+    // with its escaped key. A real inventory with that same raw key points
+    // at INVENTORY.md and must survive. Match the exact path tail even if
+    // the owner has moved the vault or changed the item's state.
+    let transaction = ledger
+        .connection
+        .unchecked_transaction()
+        .map_err(|e| sql_error("starting a key upgrade in", &ledger.path, e))?;
+    ledger.upsert(&row)?;
+    let sep = std::path::MAIN_SEPARATOR;
+    let suffix = format!("{sep}{item_name}{sep}MANIFEST.md");
+    transaction
+        .execute(
+            "DELETE FROM items WHERE item = ?1 AND substr(manifest_path, -length(?2)) = ?2",
+            params![item_name, suffix],
+        )
+        .map_err(|e| sql_error("removing a legacy key from", &ledger.path, e))?;
+    transaction
+        .commit()
+        .map_err(|e| sql_error("committing a key upgrade in", &ledger.path, e))
 }
 
 #[cfg(test)]
@@ -844,6 +886,94 @@ mod tests {
             ledger.all().unwrap().iter().any(|r| r.item == name),
             "its row survives until the next reindex refreshes it"
         );
+    }
+
+    fn test_vault(case: &str) -> Vault {
+        let base = std::env::current_dir()
+            .unwrap()
+            .join("target/ledger-unit-tests");
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.join(format!("{case}-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        for state in State::ALL {
+            std::fs::create_dir(root.join(state.dir_name())).unwrap();
+        }
+        Vault::at_root(root)
+    }
+
+    #[test]
+    fn a_repair_recorded_after_the_scan_survives_deferred_removal() {
+        let vault = test_vault("concurrent-repair");
+        let ledger = Ledger::open(vault.root()).unwrap();
+        for name in ["damaged", "missing"] {
+            ledger.upsert(&row(name, "inbox")).unwrap();
+        }
+        let inbox = vault.state_dir(State::Inbox);
+        std::fs::create_dir(inbox.join("damaged")).unwrap();
+        std::fs::write(inbox.join("damaged/MANIFEST.md"), "lost fields").unwrap();
+
+        let stats = rebuild_observed(&vault, &ledger, &mut |scanned| {
+            if scanned == State::Inbox {
+                let path = inbox.join("damaged/MANIFEST.md");
+                std::fs::write(&path, "- original path: /repaired\n").unwrap();
+                // Real second connection, as in a concurrent verb.
+                try_record(&vault, "damaged", State::Inbox, &path).unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(stats.unreadable.len(), 1);
+        assert_eq!(stats.removed, 1);
+        let rows = ledger.all().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].original_path, "/repaired");
+        assert!(ledger.matches_disk(&vault).unwrap());
+        drop(ledger);
+        std::fs::remove_dir_all(vault.root()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn physical_key_upgrade_replaces_only_the_old_manifest_alias() {
+        let vault = test_vault("physical-key-upgrade");
+        let ledger = Ledger::open(vault.root()).unwrap();
+        let name = "@inventory:held:shared";
+        let inbox = vault.state_dir(State::Inbox).join(name);
+        std::fs::create_dir(&inbox).unwrap();
+        let path = inbox.join("MANIFEST.md");
+        std::fs::write(&path, "- original path: /legacy\n").unwrap();
+        let old = Row::from_manifest(name, State::Inbox, &Manifest::load(&path).unwrap(), &path);
+        ledger.upsert(&old).unwrap();
+
+        let item = vault.find_item(&format!("./{name}")).unwrap();
+        let held = vault.move_to(&item, State::Held).unwrap();
+        try_record(&vault, name, State::Held, &held.manifest_path()).unwrap();
+        let current = ledger.all().unwrap();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].item, format!("./{name}"));
+        assert_eq!(current[0].state, "held");
+        assert!(ledger.matches_disk(&vault).unwrap());
+
+        // A read-only inventory has the same key as the obsolete row,
+        // but a different manifest path. Updating the physical item must
+        // leave the independent inventory untouched.
+        let mut inventory = row(name, "held");
+        inventory.manifest_path = vault
+            .state_dir(State::Held)
+            .join("shared/INVENTORY.md")
+            .display()
+            .to_string();
+        ledger.upsert(&inventory).unwrap();
+        let closed = vault.move_to(&held, State::Closed).unwrap();
+        try_record(&vault, name, State::Closed, &closed.manifest_path()).unwrap();
+        let rows = ledger.all().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains(&inventory));
+        assert!(
+            rows.iter()
+                .any(|r| r.item == format!("./{name}") && r.state == "closed")
+        );
+        drop(ledger);
+        std::fs::remove_dir_all(vault.root()).unwrap();
     }
 
     /// F9: a ledger that cannot be opened for a reason other than its

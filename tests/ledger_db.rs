@@ -810,3 +810,64 @@ fn legacy_hold_emits_a_usable_restore_and_preserves_truncated_rows() {
         "keep"
     );
 }
+
+#[test]
+fn exact_close_preserves_payload_when_destination_is_occupied() {
+    for directory in [true, false] {
+        let vault = TestVault::new(if directory {
+            "occupied-dir"
+        } else {
+            "occupied-file"
+        });
+        vault.write("file.txt", "data");
+        vault
+            .run(["put", "file.txt", "--reason", "keep"])
+            .assert_ok();
+        let name = vault.only_item("inbox");
+        let db = vault.item_dir("db", &name);
+        std::fs::rename(vault.item_dir("inbox", &name), &db).unwrap();
+        let closed = vault.item_dir("closed", &name);
+        if directory {
+            std::fs::create_dir(&closed).unwrap();
+        } else {
+            std::fs::write(&closed, "occupied").unwrap();
+        }
+        let manifest = db.join("MANIFEST.md");
+        let before = std::fs::read(&manifest).unwrap();
+        let result = vault.run([
+            "close",
+            db.to_str().unwrap(),
+            "--outcome",
+            "deleted",
+            "--approved",
+            "Michel test only",
+        ]);
+        assert_ne!(result.code, 0);
+        assert_eq!(std::fs::read(db.join("payload/file.txt")).unwrap(), b"data");
+        assert_eq!(std::fs::read(manifest).unwrap(), before);
+    }
+}
+
+#[test]
+fn exact_hold_cannot_change_either_of_two_matching_items() {
+    let vault = TestVault::new("occupied-hold");
+    vault.write("keep.txt", "keep");
+    vault
+        .run(["put", "keep.txt", "--reason", "preserve"])
+        .assert_ok();
+    let name = vault.only_item("inbox");
+    let inbox = vault.item_dir("inbox", &name);
+    let db = vault.item_dir("db", &name);
+    std::fs::create_dir(&db).unwrap();
+    std::fs::write(db.join("MANIFEST.md"), "other item").unwrap();
+    let manifest = inbox.join("MANIFEST.md");
+    let before = std::fs::read(&manifest).unwrap();
+    let result = vault.run(["hold", inbox.to_str().unwrap()]);
+    assert_eq!(result.code, 2, "{}", result.stderr);
+    assert!(result.stderr.contains("item-name-invalid"));
+    assert_eq!(std::fs::read(manifest).unwrap(), before);
+    assert_eq!(
+        std::fs::read(db.join("MANIFEST.md")).unwrap(),
+        b"other item"
+    );
+}

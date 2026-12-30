@@ -39,3 +39,10 @@ workspace passed 366 tests and strict Clippy in a clean target directory.
 An earlier run shared build output with the failing baseline. Its results
 are excluded. A short lookup now refuses duplicate physical names, and a
 valid row survives repeated rebuilds beside an unreadable duplicate.
+
+Astra 7882 found that exact paths bypassed the uniqueness guard. Two
+tests on 4d0d8c2 reproduced a lost fixture and a successful ambiguous
+hold. Check all states before selection, recheck the first match when
+a second appears, and preflight the destination before mutation.
+Compare every column of stale SQLite rows before removing them. Replace
+old physical aliases in the same transaction as the new record.

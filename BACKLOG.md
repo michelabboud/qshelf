@@ -30,9 +30,9 @@ or by Michel's word.
 
 ## Review of the 0.5.10 candidate
 
-2026-12-30, Astra 7875. High impact, uncommon legacy layout, due now.
+2026-12-30, Astra 7875. High impact, uncommon legacy layout, addressed in 0.5.10.
 Two states holding different payloads under one basename could make
 the short form of a deletion request select the wrong item. Refuse
-ambiguous names and require an exact path. Exercise both payloads.
+ambiguous names even with an exact path. Exercise both payloads.
 Also keep a readable row beside a broken duplicate, preserve truncated
 Markdown, update unambiguous legacy rows and print a usable undo command.

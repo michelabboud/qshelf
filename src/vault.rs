@@ -687,6 +687,10 @@ impl Vault {
     /// Accepts a bare name (`2026-08-15_repo_task_01`) or anything ending in
     /// one, so an operator can paste a path straight out of a `list` line.
     pub fn find_item(&self, needle: &str) -> Result<Item> {
+        self.find_item_observed(needle, || {})
+    }
+
+    fn find_item_observed(&self, needle: &str, after_first: impl Fn()) -> Result<Item> {
         let requested = needle.trim_end_matches('/');
         let name = Path::new(requested)
             .file_name()
@@ -708,23 +712,27 @@ impl Vault {
         if name.starts_with(INVENTORY_PREFIX) && requested != physical_key(&name) && !exact {
             return Err(Error::refused_str(laws::ITEM_NAME_INVALID, name));
         }
-        let mut found = None;
+        let mut found: Option<Item> = None;
         for state in State::ALL {
             let dir = self.state_dir(state).join(&name);
-            if exact && dir != Path::new(requested) {
-                continue;
-            }
             // Do not resolve an ambiguous short name by state order.
             // An inaccessible state cannot establish uniqueness either.
             match fs::symlink_metadata(&dir) {
                 Ok(meta) if meta.is_dir() => {
-                    if found.is_some() {
-                        return Err(
-                            Error::refused_str(laws::ITEM_NAME_INVALID, name).with_detail(
-                                "multiple states match this name, use the exact item path",
+                    if let Some(first) = &found {
+                        match fs::symlink_metadata(&first.dir) {
+                            Ok(meta) if meta.is_dir() => return Err(
+                                Error::refused_str(laws::ITEM_NAME_INVALID, name).with_detail(
+                                    "multiple states match this name, resolve the conflict before retrying",
+                                ),
                             ),
-                        );
+                            Err(e) if e.kind() != std::io::ErrorKind::NotFound =>
+                                return Err(Error::io(format!("checking {}", first.dir.display()), e)),
+                            _ => return Err(Error::refused_str(laws::ITEM_STATE, name)
+                                .with_detail("another actor moved the item during lookup, retry")),
+                        }
                     }
+                    after_first();
                     found = Some(Item {
                         name: name.clone(),
                         state,
@@ -736,7 +744,21 @@ impl Vault {
                 Err(e) => return Err(Error::io(format!("checking {}", dir.display()), e)),
             }
         }
-        found.ok_or_else(|| Error::refused_str(laws::ITEM_MUST_EXIST, name))
+        found
+            .filter(|item| !exact || item.dir == Path::new(requested))
+            .ok_or_else(|| Error::refused_str(laws::ITEM_MUST_EXIST, name))
+    }
+
+    /// Refuse known collisions before changing the manifest or payload.
+    /// The final no-replace move still handles later racing occupants.
+    pub(crate) fn check_destination(&self, item: &Item, state: State) -> Result<()> {
+        let dest = self.state_dir(state).join(&item.name);
+        match fs::symlink_metadata(&dest) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::io(format!("checking {}", dest.display()), e)),
+            Ok(_) => Err(Error::refused_str(laws::ITEM_STATE, &item.name)
+                .with_detail(format!("destination {} is occupied", dest.display()))),
+        }
     }
 
     /// Claim a fresh item directory under `inbox/`.
@@ -1071,6 +1093,20 @@ mod tests {
             fs::create_dir_all(root.join(state.dir_name())).unwrap();
         }
         (Vault::at_root(root.clone()), root)
+    }
+
+    #[test]
+    fn lookup_reports_a_concurrent_move_instead_of_a_duplicate() {
+        let (vault, root) = scratch_vault("lookup-move");
+        fs::create_dir(root.join("inbox/item")).unwrap();
+        let error = vault
+            .find_item_observed("item", || {
+                fs::rename(root.join("inbox/item"), root.join("held/item")).unwrap();
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("another actor"), "{error}");
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// F4: a manifest-less directory at the destination while the item is

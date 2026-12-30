@@ -33,6 +33,7 @@ pub fn hold(ctx: &Ctx, item_name: &str) -> Result<()> {
             .with_detail("closed items are finished; they do not go back to held"));
     }
 
+    ctx.vault.check_destination(&item, State::Held)?;
     let outcome = format!("held {}", manifest::today());
     Manifest::set_outcome(&item.manifest_path(), &outcome, None)
         .map_err(|e| ctx.vault.explain_if_vanished(&item, State::Held, e))?;
@@ -91,6 +92,7 @@ pub(super) fn close_checked(
             Error::refused_str(laws::ITEM_STATE, &item.name).with_detail("it is already closed")
         );
     }
+    ctx.vault.check_destination(&item, State::Closed)?;
     // Refuse before reading anything else if the manifest is unreadable: an
     // item whose provenance cannot be read is never one we delete.
     if let Some(candidate) = guard {

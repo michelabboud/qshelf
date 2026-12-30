@@ -11,6 +11,10 @@ of truth and the git tag derived from it.
 
 - Doctor and status agree on manual inventories. Reindex reports
   unreadable items even with a same-named inventory in another state.
+- Refuse changes to duplicate physical names even by exact path. Check
+  for an occupied destination before changing records or moving payloads.
+- Keep concurrently repaired rows during deferred cleanup and remove
+  obsolete physical aliases when recording a legacy item.
 - Address legacy Unix names beginning with `@inventory:` using `./`.
 - Apply opaque block-mount checks to FUSE subtypes. Keep other metadata
   and report the uncertainty when a macOS ACL query fails.

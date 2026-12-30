@@ -37,6 +37,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             .with_detail("closed items have no payload left to restore"));
     }
 
+    ctx.vault.check_destination(&item, State::Closed)?;
     let manifest = Manifest::load(&item.manifest_path())?;
     let payload = item.payload_dir();
     // R8: the guard comes BEFORE the walk. `describe_payload_dir` on a missing
